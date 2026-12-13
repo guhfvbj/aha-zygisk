@@ -3,6 +3,7 @@ project(protohub_zygisk LANGUAGES CXX)
 
 add_library(protohub_zygisk SHARED
     zygisk_entry.cpp
+    scope.hpp
 )
 
 target_compile_features(protohub_zygisk PRIVATE cxx_std_17)
@@ -29,4 +30,4 @@ target_link_options(protohub_zygisk PRIVATE
 )
 
 find_library(LOG_LIB log)
-target_link_libraries(protohub_zygisk PRIVATE ${LOG_LIB} dl)
+target_link_libraries(protohub_zygisk PRIVATE ${LOG_LIB})

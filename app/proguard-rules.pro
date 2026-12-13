@@ -1,6 +1,9 @@
 -keep class com.protohub.zygisk.ZygiskEntry { *; }
 -keep class com.protohub.zygisk.RuntimeBootstrap { *; }
 -keep class com.protohub.zygisk.runtime.** { *; }
+-keep class com.protohub.zygisk.capture.** { *; }
+-keep class com.protohub.zygisk.bridge.** { *; }
+-keep class com.protohub.zygisk.probe.** { *; }
 -keep class com.protohub.zygisk.sample.** { *; }
 
 -keep class org.json.** { *; }

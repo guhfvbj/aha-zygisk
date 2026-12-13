@@ -4,6 +4,9 @@ import android.app.Application;
 import android.content.Context;
 import android.os.Build;
 
+import com.protohub.zygisk.bridge.CompositeProtocolExecutor;
+import com.protohub.zygisk.bridge.HostClientRegistry;
+import com.protohub.zygisk.probe.TrafficProbePlugin;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
 import com.protohub.zygisk.runtime.HostPlugin;
 import com.protohub.zygisk.runtime.PluginRegistry;
@@ -30,6 +33,7 @@ public final class RuntimeBootstrap {
     private static final CopyOnWriteArrayList<HostPlugin> ATTACHED_PLUGINS =
             new CopyOnWriteArrayList<>();
 
+    private static final TrafficProbePlugin TRAFFIC_PROBE_PLUGIN = new TrafficProbePlugin();
     private static volatile AppRuntimeContext activeContext;
 
     static {
@@ -39,7 +43,20 @@ public final class RuntimeBootstrap {
     private RuntimeBootstrap() {}
 
     private static void registerBuiltInPlugins() {
+        REGISTRY.register(TRAFFIC_PROBE_PLUGIN);
         REGISTRY.register(new SampleNoopPlugin());
+    }
+
+    public static TrafficProbePlugin getTrafficProbePlugin() {
+        return TRAFFIC_PROBE_PLUGIN;
+    }
+
+    public static HostClientRegistry getClientRegistry() {
+        return TRAFFIC_PROBE_PLUGIN.getClientRegistry();
+    }
+
+    public static CompositeProtocolExecutor getProtocolExecutor() {
+        return TRAFFIC_PROBE_PLUGIN.getProtocolExecutor();
     }
 
     public static PluginRegistry getRegistry() {

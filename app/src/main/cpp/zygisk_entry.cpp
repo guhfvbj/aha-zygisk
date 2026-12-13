@@ -1,12 +1,10 @@
 #include <android/log.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -15,32 +13,34 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
+#include "scope.hpp"
 #include "zygisk.hpp"
 
 namespace {
 
 constexpr const char *kLogTag = "ProtoHubZygisk";
-constexpr const char *kDexRelPath = "dex/classes.dex";
-constexpr const char *kScopeRelPath = "scope.conf";
-constexpr const char *kModActiveDir = "/data/adb/modules/protohub_zygisk";
-constexpr const char *kModUpdateDir = "/data/adb/modules_update/protohub_zygisk";
+using protohub::kMaxProcessNameLen;
+using protohub::kMaxScopeBytes;
+using protohub::kMaxScopeEntries;
+
+constexpr const char *kDisablePath = "/data/adb/modules/protohub_zygisk/disable";
+constexpr const char *kRemovePath = "/data/adb/modules/protohub_zygisk/remove";
+constexpr const char *kScopePath = "/data/adb/modules/protohub_zygisk/scope.conf";
+constexpr const char *kDexPath = "/data/adb/modules/protohub_zygisk/dex/classes.dex";
 constexpr const char *kEntryClassName = "com.protohub.zygisk.ZygiskEntry";
 constexpr const char *kEntryMethodName = "onZygiskLoad";
 constexpr const char *kEntryMethodSig = "(Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/reflect/Method;)V";
 
 constexpr uint32_t kCompanionMagic = 0x50485A53u; // "PHZS"
-constexpr size_t kMaxProcessNameLen = 255u;
-constexpr size_t kMaxScopeBytes = 64u * 1024u;
-constexpr size_t kMaxScopeEntries = 256u;
 constexpr size_t kMaxDexBytes = 16u * 1024u * 1024u;
 constexpr int kCompanionSocketTimeoutMs = 1000;
 
 constexpr uint32_t kReplyModeError = 0u;
 constexpr uint32_t kReplyModeNotScoped = 1u;
 constexpr uint32_t kReplyModeMemfd = 2u;
-constexpr uint32_t kReplyModeInline = 3u;
 
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
@@ -50,6 +50,9 @@ constexpr uint32_t kReplyModeInline = 3u;
 #endif
 #ifndef F_ADD_SEALS
 #define F_ADD_SEALS 1033
+#endif
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
 #endif
 #ifndef F_SEAL_SEAL
 #define F_SEAL_SEAL 0x0001
@@ -67,6 +70,8 @@ constexpr uint32_t kReplyModeInline = 3u;
 #define MSG_CMSG_CLOEXEC 0x40000000
 #endif
 
+constexpr int kRequiredSeals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
+
 struct CompanionRequestHeader {
     uint32_t magic;
     uint32_t nameLen;
@@ -77,23 +82,19 @@ struct CompanionReply {
     uint32_t mode;
 };
 
-enum class CompanionOutcome : uint8_t {
-    kLoaded = 0,
-    kNotScoped = 1,
-    kTransportFailed = 2,
-};
+static_assert(sizeof(CompanionRequestHeader) == 8 && sizeof(CompanionReply) == 8);
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, kLogTag, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, kLogTag, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, kLogTag, __VA_ARGS__)
 
-void setSocketTimeoutMs(int fd, int timeoutMs) {
-    if (fd < 0) return;
+bool setSocketTimeoutMs(int fd, int timeoutMs) {
+    if (fd < 0) return false;
     struct timeval tv {};
     tv.tv_sec = timeoutMs / 1000;
     tv.tv_usec = (timeoutMs % 1000) * 1000;
-    (void) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void) setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0
+            && setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
 }
 
 bool readFileExact(int fd, void *buf, size_t len) {
@@ -161,117 +162,51 @@ bool sendSocketExact(int sock, const void *buf, size_t len) {
 }
 
 bool isValidDexMagic(const void *buf, size_t size) {
-    return buf != nullptr && size >= 8 && memcmp(buf, "dex\n", 4) == 0;
+    if (!buf || size < 8 || memcmp(buf, "dex\n", 4) != 0) return false;
+    const auto *bytes = static_cast<const uint8_t *>(buf);
+    for (size_t i = 4; i < 7; ++i) {
+        if (bytes[i] < '0' || bytes[i] > '9') return false;
+    }
+    return bytes[7] == 0;
 }
 
-bool pathExists(const char *path) {
+// Read only the published generation. A staged update can have a different native ABI.
+bool moduleEnabled() {
     struct stat st {};
-    return path != nullptr && stat(path, &st) == 0;
+    if (lstat(kDisablePath, &st) == 0 || errno != ENOENT) return false;
+    return lstat(kRemovePath, &st) != 0 && errno == ENOENT;
 }
 
-bool isActiveModuleDisabledOrRemoved() {
-    char flagBuf[256];
-    snprintf(flagBuf, sizeof(flagBuf), "%s/disable", kModActiveDir);
-    if (pathExists(flagBuf)) return true;
-    snprintf(flagBuf, sizeof(flagBuf), "%s/remove", kModActiveDir);
-    return pathExists(flagBuf);
+bool sameFile(const struct stat &a, const struct stat &b) {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size
+            && a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec
+            && a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
 }
 
-bool isAsciiSpace(char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f';
-}
-
-// Parse scope.conf content in place into an array of trimmed non-empty NUL-terminated entries.
-// Lines starting with '#' and inline '#' comments are stripped.
-size_t parseScopeBufferInPlace(char *buf, size_t len, const char **outEntries, size_t maxEntries) {
-    size_t count = 0;
-    size_t pos = 0;
-    while (pos < len && count < maxEntries) {
-        size_t lineStart = pos;
-        while (pos < len && buf[pos] != '\n') {
-            pos++;
-        }
-        size_t lineEnd = pos;
-        if (pos < len && buf[pos] == '\n') {
-            pos++;
-        }
-
-        // Strip inline or full-line '#' comments.
-        for (size_t i = lineStart; i < lineEnd; i++) {
-            if (buf[i] == '#') {
-                lineEnd = i;
-                break;
-            }
-        }
-
-        while (lineStart < lineEnd && isAsciiSpace(buf[lineStart])) {
-            lineStart++;
-        }
-        while (lineEnd > lineStart && isAsciiSpace(buf[lineEnd - 1])) {
-            lineEnd--;
-        }
-
-        size_t entryLen = lineEnd - lineStart;
-        if (entryLen == 0 || entryLen > kMaxProcessNameLen) {
-            continue;
-        }
-
-        buf[lineEnd] = '\0';
-        outEntries[count++] = buf + lineStart;
-    }
-    return count;
-}
-
-bool matchProcessInScopeBuffer(char *mutableBuf, size_t len, const char *procName) {
-    if (mutableBuf == nullptr || len == 0 || procName == nullptr || procName[0] == '\0') {
-        return false;
-    }
-    const char *entries[kMaxScopeEntries];
-    size_t count = parseScopeBufferInPlace(mutableBuf, len, entries, kMaxScopeEntries);
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(entries[i], procName) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool resolveModuleFilePath(char *outBuf, size_t outCap, const char *relPath, void *selfSym) {
-    if (outBuf == nullptr || outCap < 64 || relPath == nullptr) return false;
-
-    if (isActiveModuleDisabledOrRemoved()) {
-        return false;
-    }
-
-    // 1. Prefer modules_update so freshly flashed DEX / scope.conf take effect without rebooting.
-    snprintf(outBuf, outCap, "%s/%s", kModUpdateDir, relPath);
-    if (pathExists(outBuf)) {
-        return true;
-    }
-
-    // 2. Active module directory (/data/adb/modules/protohub_zygisk/<relPath>).
-    snprintf(outBuf, outCap, "%s/%s", kModActiveDir, relPath);
-    if (pathExists(outBuf)) {
-        return true;
-    }
-
-    // 3. Fallback relative to companion .so location on disk (when not loaded from memfd).
-    Dl_info dlInfo {};
-    if (dladdr(selfSym, &dlInfo) != 0 && dlInfo.dli_fname != nullptr) {
-        const char *marker = strstr(dlInfo.dli_fname, "/zygisk/");
-        if (marker != nullptr) {
-            size_t prefixLen = static_cast<size_t>(marker - dlInfo.dli_fname) + 1u;
-            size_t relLen = strlen(relPath);
-            if (prefixLen + relLen + 1u <= outCap) {
-                memcpy(outBuf, dlInfo.dli_fname, prefixLen);
-                memcpy(outBuf + prefixLen, relPath, relLen + 1u);
-                if (pathExists(outBuf)) {
-                    return true;
-                }
+// A changed or partially written file cannot be published under an earlier cache key.
+uint8_t *readSnapshot(const char *path, const struct stat &expected) {
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return nullptr;
+    struct stat observed {};
+    uint8_t *buf = nullptr;
+    if (fstat(fd, &observed) == 0 && S_ISREG(observed.st_mode) && sameFile(expected, observed)) {
+        size_t size = static_cast<size_t>(expected.st_size);
+        buf = static_cast<uint8_t *>(malloc(size + 1u));
+        if (buf != nullptr) {
+            buf[size] = 0;
+            if (!readFileExact(fd, buf, size) || fstat(fd, &observed) != 0
+                    || !sameFile(expected, observed) || lstat(path, &observed) != 0
+                    || !sameFile(expected, observed)) {
+                free(buf);
+                buf = nullptr;
             }
         }
     }
-    return false;
+    close(fd);
+    return buf;
 }
 
 int createSealedMemfdFromBuffer(const uint8_t *data, size_t size) {
@@ -289,7 +224,10 @@ int createSealedMemfdFromBuffer(const uint8_t *data, size_t size) {
         return -1;
     }
     // Seal the anonymous RAM-backed descriptor immutable before sharing via SCM_RIGHTS.
-    (void) fcntl(mfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL);
+    if (fcntl(mfd, F_ADD_SEALS, kRequiredSeals) != 0) {
+        close(mfd);
+        return -1;
+    }
     return mfd;
 #else
     (void) data;
@@ -347,66 +285,29 @@ bool recvReplyWithFd(int sock, CompanionReply &reply, int &outFd) {
     do {
         recvd = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
     } while (recvd < 0 && errno == EINTR);
-    if (recvd != static_cast<ssize_t>(sizeof(reply))) {
-        return false;
-    }
-
-    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET
-                && cmsg->cmsg_type == SCM_RIGHTS
-                && cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            memcpy(&outFd, CMSG_DATA(cmsg), sizeof(int));
-            break;
+    if (recvd <= 0) return false;
+    bool valid = recvd == static_cast<ssize_t>(sizeof(reply))
+            && (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) == 0;
+    // Even a short reply can transfer descriptors. The caller closes the first one on failure.
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS
+                || cmsg->cmsg_len < CMSG_LEN(sizeof(int))) {
+            valid = false;
+            continue;
+        }
+        size_t bytes = cmsg->cmsg_len - CMSG_LEN(0);
+        for (size_t off = 0; off + sizeof(int) <= bytes; off += sizeof(int)) {
+            int fd = -1;
+            memcpy(&fd, reinterpret_cast<const uint8_t *>(CMSG_DATA(cmsg)) + off, sizeof(fd));
+            if (outFd < 0) {
+                outFd = fd;
+            } else {
+                close(fd);
+                valid = false;
+            }
         }
     }
-    return true;
-}
-
-uint8_t *readDexFileAlloc(int fd, size_t &outSize) {
-    outSize = 0;
-    if (fd < 0) return nullptr;
-    struct stat st {};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        return nullptr;
-    }
-    if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > kMaxDexBytes) {
-        return nullptr;
-    }
-    const auto sz = static_cast<size_t>(st.st_size);
-    auto *buf = static_cast<uint8_t *>(malloc(sz));
-    if (buf == nullptr) {
-        return nullptr;
-    }
-    if (!readFileExact(fd, buf, sz) || !isValidDexMagic(buf, sz)) {
-        free(buf);
-        return nullptr;
-    }
-    outSize = sz;
-    return buf;
-}
-
-char *readTextFileAlloc(int fd, size_t maxBytes, size_t &outSize) {
-    outSize = 0;
-    if (fd < 0) return nullptr;
-    struct stat st {};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        return nullptr;
-    }
-    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > maxBytes) {
-        return nullptr;
-    }
-    const auto sz = static_cast<size_t>(st.st_size);
-    auto *buf = static_cast<char *>(malloc(sz + 1u));
-    if (buf == nullptr) {
-        return nullptr;
-    }
-    if (sz > 0 && !readFileExact(fd, buf, sz)) {
-        free(buf);
-        return nullptr;
-    }
-    buf[sz] = '\0';
-    outSize = sz;
-    return buf;
+    return valid;
 }
 
 bool clearJniException(JNIEnv *env, const char *step) {
@@ -444,129 +345,59 @@ struct DlcloseGuard {
     }
 };
 
-// Companion-side stat-validated scope.conf cache for rebootless whitelist updates.
 struct CompanionScopeCache {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    bool loaded = false;
-    dev_t dev = 0;
-    ino_t ino = 0;
-    size_t file_size = 0;
-    time_t mtime_sec = 0;
-    long mtime_nsec = 0;
-    char *raw_buf = nullptr;
-    const char **entries = nullptr;
-    size_t entry_count = 0;
+    struct stat stamp {};
+    char *raw = nullptr;
+    const char *entries[kMaxScopeEntries] {};
+    size_t count = 0;
 };
 
-// Companion-side stat-validated sealed memfd cache for rebootless DEX hot updates.
 struct CompanionMemfdCache {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    struct stat stamp {};
     int mfd = -1;
-    size_t size = 0;
-    dev_t dev = 0;
-    ino_t ino = 0;
-    time_t mtime_sec = 0;
-    long mtime_nsec = 0;
 };
 
 CompanionScopeCache g_scope_cache;
 CompanionMemfdCache g_dex_cache;
 
-void resetScopeCacheLocked() {
-    free(g_scope_cache.entries);
-    free(g_scope_cache.raw_buf);
-    g_scope_cache.entries = nullptr;
-    g_scope_cache.raw_buf = nullptr;
-    g_scope_cache.entry_count = 0;
-    g_scope_cache.loaded = false;
-    g_scope_cache.dev = 0;
-    g_scope_cache.ino = 0;
-    g_scope_cache.file_size = 0;
-    g_scope_cache.mtime_sec = 0;
-    g_scope_cache.mtime_nsec = 0;
-}
-
-bool isProcessScopedInCompanion(const char *procName, void *selfSym) {
-    if (procName == nullptr || procName[0] == '\0') {
-        return false;
-    }
-
-    char scopePath[512];
-    if (!resolveModuleFilePath(scopePath, sizeof(scopePath), kScopeRelPath, selfSym)) {
-        pthread_mutex_lock(&g_scope_cache.mu);
-        resetScopeCacheLocked();
-        pthread_mutex_unlock(&g_scope_cache.mu);
-        return false;
-    }
-
+bool isProcessScopedInCompanion(const char *procName) {
+    auto &cache = g_scope_cache;
+    pthread_mutex_lock(&cache.mu);
     struct stat st {};
-    if (stat(scopePath, &st) != 0 || !S_ISREG(st.st_mode)
-            || st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxScopeBytes) {
-        pthread_mutex_lock(&g_scope_cache.mu);
-        resetScopeCacheLocked();
-        pthread_mutex_unlock(&g_scope_cache.mu);
-        return false;
-    }
-
-    bool matched = false;
-    pthread_mutex_lock(&g_scope_cache.mu);
-
-    bool cacheHit = (g_scope_cache.loaded
-            && g_scope_cache.dev == st.st_dev
-            && g_scope_cache.ino == st.st_ino
-            && g_scope_cache.file_size == static_cast<size_t>(st.st_size)
-            && g_scope_cache.mtime_sec == st.st_mtim.tv_sec
-            && g_scope_cache.mtime_nsec == st.st_mtim.tv_nsec);
-
-    if (!cacheHit) {
-        int fd;
-        do {
-            fd = open(scopePath, O_RDONLY | O_CLOEXEC);
-        } while (fd < 0 && errno == EINTR);
-        if (fd >= 0) {
-            size_t fileBytes = 0;
-            char *raw = readTextFileAlloc(fd, kMaxScopeBytes, fileBytes);
-            close(fd);
+    bool previouslyActive = cache.count > 0;
+    bool valid = moduleEnabled() && lstat(kScopePath, &st) == 0 && S_ISREG(st.st_mode)
+            && st.st_size >= 0 && static_cast<uint64_t>(st.st_size) <= kMaxScopeBytes;
+    if (!valid || cache.raw == nullptr || !sameFile(cache.stamp, st)) {
+        free(cache.raw);
+        cache.raw = nullptr;
+        cache.count = 0;
+        if (valid) {
+            char *raw = reinterpret_cast<char *>(readSnapshot(kScopePath, st));
             if (raw != nullptr) {
-                const char *tmpEntries[kMaxScopeEntries];
-                size_t count = parseScopeBufferInPlace(raw, fileBytes, tmpEntries, kMaxScopeEntries);
-                const char **entriesCopy = nullptr;
-                bool allocOk = true;
-                if (count > 0) {
-                    entriesCopy = static_cast<const char **>(malloc(count * sizeof(const char *)));
-                    if (entriesCopy != nullptr) {
-                        memcpy(entriesCopy, tmpEntries, count * sizeof(const char *));
-                    } else {
-                        allocOk = false;
-                    }
-                }
-                if (allocOk) {
-                    resetScopeCacheLocked();
-                    g_scope_cache.raw_buf = raw;
-                    g_scope_cache.entries = entriesCopy;
-                    g_scope_cache.entry_count = count;
-                    g_scope_cache.loaded = true;
-                    g_scope_cache.dev = st.st_dev;
-                    g_scope_cache.ino = st.st_ino;
-                    g_scope_cache.file_size = static_cast<size_t>(st.st_size);
-                    g_scope_cache.mtime_sec = st.st_mtim.tv_sec;
-                    g_scope_cache.mtime_nsec = st.st_mtim.tv_nsec;
-                    LOGI("companion refreshed scope.conf (%zu entries) from %s", count, scopePath);
-                } else {
-                    free(raw);
-                }
+                // A malformed file has an empty result until its metadata changes.
+                protohub::parseScope(raw, static_cast<size_t>(st.st_size), cache.entries, cache.count);
+                cache.raw = raw;
+                cache.stamp = st;
             }
         }
     }
-
-    for (size_t i = 0; i < g_scope_cache.entry_count; i++) {
-        if (strcmp(g_scope_cache.entries[i], procName) == 0) {
+    bool matched = false;
+    for (size_t i = 0; i < cache.count; ++i) {
+        if (strcmp(cache.entries[i], procName) == 0) {
             matched = true;
             break;
         }
     }
-
-    pthread_mutex_unlock(&g_scope_cache.mu);
+    bool retired = previouslyActive && cache.count == 0;
+    pthread_mutex_unlock(&cache.mu);
+    if (retired) {
+        pthread_mutex_lock(&g_dex_cache.mu);
+        if (g_dex_cache.mfd >= 0) close(g_dex_cache.mfd);
+        g_dex_cache.mfd = -1;
+        pthread_mutex_unlock(&g_dex_cache.mu);
+    }
     return matched;
 }
 
@@ -576,53 +407,24 @@ jobject createJvmOwnedDirectBufferFromRaw(JNIEnv *env, const void *srcPtr, jsize
         return nullptr;
     }
 
-    // Fast path: copy directly from memfd mmap view into a JVM-owned DirectByteBuffer
-    // without allocating an intermediate Java byte[] array.
     jmethodID allocDirect = env->GetStaticMethodID(bbCls, "allocateDirect", "(I)Ljava/nio/ByteBuffer;");
+    if (clearJniException(env, nullptr) || !allocDirect) return nullptr;
     jmethodID putBuf = env->GetMethodID(bbCls, "put", "(Ljava/nio/ByteBuffer;)Ljava/nio/ByteBuffer;");
+    if (clearJniException(env, nullptr) || !putBuf) return nullptr;
     jclass bufferCls = env->FindClass("java/nio/Buffer");
-    jmethodID rewindMid = (bufferCls != nullptr)
-            ? env->GetMethodID(bufferCls, "rewind", "()Ljava/nio/Buffer;")
-            : nullptr;
+    if (clearJniException(env, nullptr) || !bufferCls) return nullptr;
+    jmethodID rewindMid = env->GetMethodID(bufferCls, "rewind", "()Ljava/nio/Buffer;");
+    if (clearJniException(env, nullptr) || !rewindMid) return nullptr;
 
-    if (!clearJniException(env, nullptr)
-            && allocDirect != nullptr
-            && putBuf != nullptr
-            && rewindMid != nullptr) {
-        jobject srcView = env->NewDirectByteBuffer(const_cast<void *>(srcPtr), len);
-        jobject dstBuf = env->CallStaticObjectMethod(bbCls, allocDirect, len);
-        if (!clearJniException(env, nullptr) && srcView != nullptr && dstBuf != nullptr) {
-            env->CallObjectMethod(dstBuf, putBuf, srcView);
-            if (!clearJniException(env, nullptr)) {
-                env->CallObjectMethod(dstBuf, rewindMid);
-                if (!clearJniException(env, nullptr)) {
-                    env->DeleteLocalRef(srcView);
-                    return dstBuf;
-                }
-            }
-        }
-        clearJniException(env, nullptr);
-        if (srcView != nullptr) env->DeleteLocalRef(srcView);
-    }
-
-    // Fallback: Java byte[] + ByteBuffer.wrap(byte[])
-    jbyteArray arr = env->NewByteArray(len);
-    if (clearJniException(env, "NewByteArray") || arr == nullptr) {
-        return nullptr;
-    }
-    env->SetByteArrayRegion(arr, 0, len, static_cast<const jbyte *>(srcPtr));
-    if (clearJniException(env, "SetByteArrayRegion")) {
-        return nullptr;
-    }
-    jmethodID wrapMid = env->GetStaticMethodID(bbCls, "wrap", "([B)Ljava/nio/ByteBuffer;");
-    if (clearJniException(env, "GetStaticMethodID(wrap)") || wrapMid == nullptr) {
-        return nullptr;
-    }
-    jobject heapBuf = env->CallStaticObjectMethod(bbCls, wrapMid, arr);
-    if (clearJniException(env, "ByteBuffer.wrap")) {
-        return nullptr;
-    }
-    return heapBuf;
+    jobject srcView = env->NewDirectByteBuffer(const_cast<void *>(srcPtr), len);
+    if (clearJniException(env, nullptr) || !srcView) return nullptr;
+    jobject dstBuf = env->CallStaticObjectMethod(bbCls, allocDirect, len);
+    if (clearJniException(env, nullptr) || !dstBuf) return nullptr;
+    env->CallObjectMethod(dstBuf, putBuf, srcView);
+    env->DeleteLocalRef(srcView);
+    if (clearJniException(env, nullptr)) return nullptr;
+    env->CallObjectMethod(dstBuf, rewindMid);
+    return clearJniException(env, nullptr) ? nullptr : dstBuf;
 }
 
 jobject reflectCurrentApplicationMethod(JNIEnv *env) {
@@ -662,43 +464,22 @@ public:
         }
 
         const char *niceName = env_->GetStringUTFChars(args->nice_name, nullptr);
-        size_t nameLen = 0;
-        if (niceName != nullptr) {
-            nameLen = strlen(niceName);
-            if (nameLen > 0 && nameLen <= kMaxProcessNameLen) {
-                memcpy(process_name_, niceName, nameLen + 1u);
-            } else {
-                process_name_[0] = '\0';
-            }
-            env_->ReleaseStringUTFChars(args->nice_name, niceName);
-        }
-
-        if (process_name_[0] == '\0') {
+        if (niceName == nullptr) {
+            clearJniException(env_, nullptr);
             api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
+        size_t nameLen = strlen(niceName);
+        bool valid = protohub::validProcessName(niceName, nameLen);
+        if (valid) memcpy(process_name_, niceName, nameLen + 1u);
+        env_->ReleaseStringUTFChars(args->nice_name, niceName);
 
-        CompanionOutcome outcome = queryScopeAndLoadDexViaCompanion(process_name_, nameLen);
-        if (outcome == CompanionOutcome::kNotScoped) {
-            api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
-            return;
-        }
-        if (outcome == CompanionOutcome::kTransportFailed) {
-            if (!loadScopedDexViaModuleDir(process_name_)) {
-                api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
-                return;
-            }
-        }
-
-        if (dex_ptr_ == nullptr || dex_size_ == 0) {
-            LOGE("payload dex unavailable for %s; unloading", process_name_);
+        if (!valid || !queryScopeAndLoadDexViaCompanion(process_name_, nameLen)) {
             api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
         is_target_ = true;
-        LOGI("preAppSpecialize matched %s (dex=%zu bytes, transport=%s)",
-                process_name_, dex_size_, dex_is_mmap_ ? "sealed-memfd" : "buffer");
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
@@ -721,139 +502,44 @@ private:
     char process_name_[kMaxProcessNameLen + 1] = {};
     void *dex_ptr_ = nullptr;
     size_t dex_size_ = 0;
-    bool dex_is_mmap_ = false;
 
     void releaseDexMapping() {
-        if (dex_ptr_ != nullptr) {
-            if (dex_is_mmap_) {
-                munmap(dex_ptr_, dex_size_);
-            } else {
-                free(dex_ptr_);
-            }
-            dex_ptr_ = nullptr;
-            dex_size_ = 0;
-            dex_is_mmap_ = false;
-        }
+        if (dex_ptr_ != nullptr) munmap(dex_ptr_, dex_size_);
+        dex_ptr_ = nullptr;
+        dex_size_ = 0;
     }
 
-    CompanionOutcome queryScopeAndLoadDexViaCompanion(const char *procName, size_t nameLen) {
+    bool queryScopeAndLoadDexViaCompanion(const char *procName, size_t nameLen) {
         int cfd = api_->connectCompanion();
-        if (cfd < 0) {
-            return CompanionOutcome::kTransportFailed;
+        if (cfd < 0) return false;
+        if (!setSocketTimeoutMs(cfd, kCompanionSocketTimeoutMs)) {
+            close(cfd);
+            return false;
         }
-        setSocketTimeoutMs(cfd, kCompanionSocketTimeoutMs);
 
         CompanionRequestHeader req {kCompanionMagic, static_cast<uint32_t>(nameLen)};
-        if (!sendSocketExact(cfd, &req, sizeof(req))
-                || !sendSocketExact(cfd, procName, nameLen)) {
-            close(cfd);
-            return CompanionOutcome::kTransportFailed;
-        }
-
         CompanionReply reply {};
         int recvFd = -1;
-        if (!recvReplyWithFd(cfd, reply, recvFd)) {
-            if (recvFd >= 0) close(recvFd);
-            close(cfd);
-            return CompanionOutcome::kTransportFailed;
-        }
-
-        if (reply.mode == kReplyModeNotScoped) {
-            if (recvFd >= 0) close(recvFd);
-            close(cfd);
-            return CompanionOutcome::kNotScoped;
-        }
-
-        if (reply.size == 0 || reply.size > kMaxDexBytes) {
-            if (recvFd >= 0) close(recvFd);
-            close(cfd);
-            return CompanionOutcome::kTransportFailed;
-        }
-
-        if (reply.mode == kReplyModeMemfd && recvFd >= 0) {
-            close(cfd);
-            struct stat st {};
-            bool statOk = (fstat(recvFd, &st) == 0 && static_cast<uint64_t>(st.st_size) == reply.size);
-            void *mapped = statOk
-                    ? mmap(nullptr, reply.size, PROT_READ, MAP_PRIVATE, recvFd, 0)
-                    : MAP_FAILED;
-            // Close memfd immediately before preAppSpecialize returns (zero open FDs across specialize).
-            close(recvFd);
-
-            if (mapped == MAP_FAILED) {
-                LOGW("mmap on companion memfd failed (errno=%d)", errno);
-                return CompanionOutcome::kTransportFailed;
-            }
-            if (!isValidDexMagic(mapped, reply.size)) {
-                munmap(mapped, reply.size);
-                return CompanionOutcome::kTransportFailed;
-            }
-            dex_ptr_ = mapped;
-            dex_size_ = reply.size;
-            dex_is_mmap_ = true;
-            return CompanionOutcome::kLoaded;
-        }
-
-        if (recvFd >= 0) close(recvFd);
-
-        if (reply.mode == kReplyModeInline) {
-            auto *buf = static_cast<uint8_t *>(malloc(reply.size));
-            bool ok = (buf != nullptr)
-                    && recvSocketExact(cfd, buf, reply.size)
-                    && isValidDexMagic(buf, reply.size);
-            close(cfd);
-            if (!ok) {
-                free(buf);
-                return CompanionOutcome::kTransportFailed;
-            }
-            dex_ptr_ = buf;
-            dex_size_ = reply.size;
-            dex_is_mmap_ = false;
-            return CompanionOutcome::kLoaded;
-        }
-
+        bool ok = sendSocketExact(cfd, &req, sizeof(req)) && sendSocketExact(cfd, procName, nameLen)
+                && recvReplyWithFd(cfd, reply, recvFd);
         close(cfd);
-        return CompanionOutcome::kTransportFailed;
-    }
+        if (recvFd < 0) return false;
 
-    bool loadScopedDexViaModuleDir(const char *procName) {
-        int dirFd = api_->getModuleDir();
-        if (dirFd < 0) return false;
-
-        int scopeFd;
-        do {
-            scopeFd = openat(dirFd, kScopeRelPath, O_RDONLY | O_CLOEXEC);
-        } while (scopeFd < 0 && errno == EINTR);
-        if (scopeFd < 0) {
-            close(dirFd);
+        struct stat st {};
+        int seals = fcntl(recvFd, F_GET_SEALS);
+        ok = ok && reply.mode == kReplyModeMemfd && reply.size > 0 && reply.size <= kMaxDexBytes
+                && seals >= 0 && (seals & kRequiredSeals) == kRequiredSeals
+                && fstat(recvFd, &st) == 0 && S_ISREG(st.st_mode)
+                && static_cast<uint64_t>(st.st_size) == reply.size;
+        void *mapped = ok ? mmap(nullptr, reply.size, PROT_READ, MAP_PRIVATE, recvFd, 0) : MAP_FAILED;
+        close(recvFd);
+        if (mapped == MAP_FAILED) return false;
+        if (!isValidDexMagic(mapped, reply.size)) {
+            munmap(mapped, reply.size);
             return false;
         }
-
-        size_t scopeLen = 0;
-        char *scopeBuf = readTextFileAlloc(scopeFd, kMaxScopeBytes, scopeLen);
-        close(scopeFd);
-        bool matched = (scopeBuf != nullptr && matchProcessInScopeBuffer(scopeBuf, scopeLen, procName));
-        free(scopeBuf);
-        if (!matched) {
-            close(dirFd);
-            return false;
-        }
-
-        int dexFd;
-        do {
-            dexFd = openat(dirFd, kDexRelPath, O_RDONLY | O_CLOEXEC);
-        } while (dexFd < 0 && errno == EINTR);
-        close(dirFd);
-        if (dexFd < 0) return false;
-
-        size_t sz = 0;
-        uint8_t *buf = readDexFileAlloc(dexFd, sz);
-        close(dexFd);
-        if (buf == nullptr) return false;
-
-        dex_ptr_ = buf;
-        dex_size_ = sz;
-        dex_is_mmap_ = false;
+        dex_ptr_ = mapped;
+        dex_size_ = reply.size;
         return true;
     }
 
@@ -863,6 +549,11 @@ private:
             return;
         }
         LocalFrameGuard frame(env_, 64);
+        if (!frame.active) {
+            clearJniException(env_, nullptr);
+            releaseDexMapping();
+            return;
+        }
         const auto len = static_cast<jsize>(dex_size_);
 
         jobject byteBuf = createJvmOwnedDirectBufferFromRaw(env_, dex_ptr_, len);
@@ -884,7 +575,7 @@ private:
             return;
         }
         jobject sysCl = env_->CallStaticObjectMethod(clCls, getSysCl);
-        if (clearJniException(env_, "CallStaticObjectMethod(getSystemClassLoader)")) {
+        if (clearJniException(env_, "CallStaticObjectMethod(getSystemClassLoader)") || !sysCl) {
             return;
         }
 
@@ -923,10 +614,9 @@ private:
         }
 
         jstring procNameStr = env_->NewStringUTF(process_name_);
-        if (clearJniException(env_, "NewStringUTF(processName)")) {
-            procNameStr = nullptr;
-        }
+        if (clearJniException(env_, "NewStringUTF(processName)") || !procNameStr) return;
         jobject curAppMethod = reflectCurrentApplicationMethod(env_);
+        if (!curAppMethod) return;
 
         env_->CallStaticVoidMethod(entryCls, onLoadMid, byteBuf, procNameStr, curAppMethod);
         if (clearJniException(env_, "ZygiskEntry.onZygiskLoad")) {
@@ -938,7 +628,7 @@ private:
 };
 
 void companionHandler(int clientFd) {
-    setSocketTimeoutMs(clientFd, kCompanionSocketTimeoutMs);
+    if (!setSocketTimeoutMs(clientFd, kCompanionSocketTimeoutMs)) return;
 
     CompanionRequestHeader req {};
     if (!recvSocketExact(clientFd, &req, sizeof(req))
@@ -951,100 +641,47 @@ void companionHandler(int clientFd) {
     }
 
     char procName[kMaxProcessNameLen + 1];
-    if (!recvSocketExact(clientFd, procName, req.nameLen)) {
+    if (!recvSocketExact(clientFd, procName, req.nameLen)
+            || !protohub::validProcessName(procName, req.nameLen)) {
         CompanionReply err {0u, kReplyModeError};
         sendReplyWithFd(clientFd, err, -1);
         return;
     }
     procName[req.nameLen] = '\0';
 
-    void *selfSym = reinterpret_cast<void *>(&companionHandler);
-    if (!isProcessScopedInCompanion(procName, selfSym)) {
-        CompanionReply notScoped {0u, kReplyModeNotScoped};
-        sendReplyWithFd(clientFd, notScoped, -1);
-        return;
-    }
-
-    char dexPath[512];
-    if (!resolveModuleFilePath(dexPath, sizeof(dexPath), kDexRelPath, selfSym)) {
-        LOGE("companion could not locate %s", kDexRelPath);
-        CompanionReply err {0u, kReplyModeError};
-        sendReplyWithFd(clientFd, err, -1);
-        return;
-    }
-
-    struct stat st {};
-    if (stat(dexPath, &st) != 0 || !S_ISREG(st.st_mode)
-            || st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > kMaxDexBytes) {
-        LOGE("companion invalid dex stat for %s", dexPath);
-        CompanionReply err {0u, kReplyModeError};
-        sendReplyWithFd(clientFd, err, -1);
+    if (!isProcessScopedInCompanion(procName)) {
+        sendReplyWithFd(clientFd, {0u, kReplyModeNotScoped}, -1);
         return;
     }
 
     int dupMemfd = -1;
-    size_t dexSize = 0;
-    uint8_t *fallbackInline = nullptr;
-
-    pthread_mutex_lock(&g_dex_cache.mu);
-    bool cacheHit = (g_dex_cache.mfd >= 0
-            && g_dex_cache.dev == st.st_dev
-            && g_dex_cache.ino == st.st_ino
-            && g_dex_cache.size == static_cast<size_t>(st.st_size)
-            && g_dex_cache.mtime_sec == st.st_mtim.tv_sec
-            && g_dex_cache.mtime_nsec == st.st_mtim.tv_nsec);
-
-    if (cacheHit) {
-        dupMemfd = fcntl(g_dex_cache.mfd, F_DUPFD_CLOEXEC, 0);
-        dexSize = g_dex_cache.size;
-    } else {
-        int fd;
-        do {
-            fd = open(dexPath, O_RDONLY | O_CLOEXEC);
-        } while (fd < 0 && errno == EINTR);
-        if (fd >= 0) {
-            uint8_t *raw = readDexFileAlloc(fd, dexSize);
-            close(fd);
-            if (raw != nullptr) {
-                int newMfd = createSealedMemfdFromBuffer(raw, dexSize);
-                if (newMfd >= 0) {
-                    if (g_dex_cache.mfd >= 0) close(g_dex_cache.mfd);
-                    g_dex_cache.mfd = newMfd;
-                    g_dex_cache.size = dexSize;
-                    g_dex_cache.dev = st.st_dev;
-                    g_dex_cache.ino = st.st_ino;
-                    g_dex_cache.mtime_sec = st.st_mtim.tv_sec;
-                    g_dex_cache.mtime_nsec = st.st_mtim.tv_nsec;
-                    dupMemfd = fcntl(g_dex_cache.mfd, F_DUPFD_CLOEXEC, 0);
-                    free(raw);
-                    LOGI("companion refreshed sealed memfd (%zu bytes) from %s", dexSize, dexPath);
-                } else {
-                    // Kernel without memfd_create: fall back to inline stream over Unix socket.
-                    fallbackInline = raw;
-                }
+    auto &cache = g_dex_cache;
+    pthread_mutex_lock(&cache.mu);
+    struct stat st {};
+    bool valid = lstat(kDexPath, &st) == 0 && S_ISREG(st.st_mode)
+            && st.st_size > 0 && static_cast<uint64_t>(st.st_size) <= kMaxDexBytes;
+    if (!valid || cache.mfd < 0 || !sameFile(cache.stamp, st)) {
+        if (cache.mfd >= 0) close(cache.mfd);
+        cache.mfd = -1;
+        if (valid) {
+            size_t size = static_cast<size_t>(st.st_size);
+            uint8_t *raw = readSnapshot(kDexPath, st);
+            if (isValidDexMagic(raw, size)) {
+                cache.mfd = createSealedMemfdFromBuffer(raw, size);
+                cache.stamp = st;
             }
+            free(raw);
         }
     }
-    pthread_mutex_unlock(&g_dex_cache.mu);
+    if (cache.mfd >= 0) dupMemfd = fcntl(cache.mfd, F_DUPFD_CLOEXEC, 0);
+    pthread_mutex_unlock(&cache.mu);
 
-    if (dupMemfd >= 0 && dexSize > 0) {
-        CompanionReply ok {static_cast<uint32_t>(dexSize), kReplyModeMemfd};
-        sendReplyWithFd(clientFd, ok, dupMemfd);
-        close(dupMemfd);
+    if (dupMemfd < 0) {
+        sendReplyWithFd(clientFd, {0u, kReplyModeError}, -1);
         return;
     }
-
-    if (fallbackInline != nullptr && dexSize > 0) {
-        CompanionReply ok {static_cast<uint32_t>(dexSize), kReplyModeInline};
-        if (sendReplyWithFd(clientFd, ok, -1)) {
-            sendSocketExact(clientFd, fallbackInline, dexSize);
-        }
-        free(fallbackInline);
-        return;
-    }
-
-    CompanionReply err {0u, kReplyModeError};
-    sendReplyWithFd(clientFd, err, -1);
+    sendReplyWithFd(clientFd, {static_cast<uint32_t>(st.st_size), kReplyModeMemfd}, dupMemfd);
+    close(dupMemfd);
 }
 
 } // namespace

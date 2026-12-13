@@ -1,52 +1,59 @@
-# ProtoHub Zygisk Runtime Container
+# ProtoHub Zygisk Runtime
 
-`protohub-zygisk` 是一个面向 Android 9–17（API 28–37）的**独立、零 ART Hook、零 APK 依赖的多进程 Zygisk 运行时容器**，也是 ProtoHub 端侧协议自动化体系的底层底座。
-
----
-
-## 项目目标
-
-以独立的零 ART Hook Zygisk 容器为端侧底层，在日常使用手机的过程中，将常用 Android 应用逐步**自动蒸馏为结构化协议接口**，并通过 **MCP（Model Context Protocol）或其他统一工具协议**暴露为可直接调用的工具集，供个人 AI 助手使用。
-
-核心架构边界遵循「端侧宿主轻薄、控制与分析在进程外」：
-- **宿主进程内（Zygisk 容器）**：仅承担极低开销的只读网络栈探测采集与轻量协议执行桥（复用宿主原生网络客户端与会话上下文），不在宿主进程内运行 MCP 服务端或大模型推理。
-- **宿主进程外（控制与分析面）**：承担本地流量轮转存储、AI 自主分析与契约更新，以及标准 MCP / 统一工具协议网关。
-
-> 完整架构设计、整体技术路线、生命周期时序与资源预算请参阅 [docs/01-architecture-and-roadmap.md](docs/01-architecture-and-roadmap.md)。
+`protohub-zygisk` 是一个面向 Android 9–17（API 28–37）的**独立、零 ART Hook、零 APK 依赖的 Zygisk 静默流量采集与协议桥运行时底座**。
 
 ---
 
-## 整体技术路线
+## 总体目标与架构定位
+
+- **总体目标**：以本独立零 ART Hook Zygisk 容器为端侧底层，在用户日常正常使用常用 Android 应用的过程中静默采集高信噪比原始流量，经由进程外离线/异步 AI 蒸馏流水线自动归约为结构化协议契约，并最终通过 **MCP（Model Context Protocol）或其他统一工具协议**暴露为可直接调用的工具集，供个人 AI 助手使用。
+- **架构分工原则（端侧宿主轻薄、控制与分析在进程外）**：
+  - **宿主进程内（Zygisk 容器）**：仅承担零 ART Hook 的纯 Java 网络栈只读探测采集、精准冗余筛选、异步 NDJSON 轮转导出，以及基于弱引用客户端注册表的轻量协议执行桥；**绝不**在宿主进程内运行 MCP 服务端或大模型推理。
+  - **宿主进程外（控制面与分析面）**：由离线/异步蒸馏脚本（如 `tools/distill_ndjson.py`）、大模型语义分析流水线与独立 MCP / HTTP JSON-RPC 统一工具网关承担契约归约、漂移更新与工具暴露。
+
+> 完整架构设计与技术路线请参阅 [docs/01-architecture-and-roadmap.md](docs/01-architecture-and-roadmap.md)。
+
+---
+
+## 整体技术路线闭环
 
 ```text
-日常使用常用 App ──► Zygisk 零 ART Hook 静默探测（纯 Java 责任链只读观测 + 非阻塞异步导出）
+日常使用常用 App ──► 零 ART Hook 多栈网络探测器（OkHttp / Retrofit / MTOP，预留 HttpGroup 扩展）
                           │
-                          ▼  （初期 Demo 不做脱敏，本地单机受控轮转保留完整原始报文；后期再补脱敏治理）
-                 AI 自主分析与协议蒸馏（确定性聚类 + LLM 语义归纳 -> 识别意图、参数与响应结构）
+                          ▼  热路径噪音预过滤 + 跨层去重 + 精准冗余采样 + 轻量前台 Activity 标记
+                 非阻塞有界队列 -> 单线程按需休眠异步导出原始 NDJSON (.jsonl)（带磁盘配额轮转）
                           │
-                          ▼  （宿主 App 升级引发接口变化时自动重新分析并更新工具定义）
-               声明式协议契约 & 工具定义 ──► 进程外 MCP / 统一工具网关 ──► 个人 AI 助手调用
-                                                        │
-                                                        ▼（按需本地 IPC 调度）
-                                            宿主内轻量协议执行桥（复用原生网络栈与会话上下文）
+                          ▼  （初期 Demo 保留完整原始报文便于无损分析；管线预留脱敏处理器扩展口）
+                 进程外离线 / 异步蒸馏（tools/distill_ndjson.py + LLM 语义分析 -> 声明式协议契约）
+                          │
+                          ▼
+               进程外统一工具网关（MCP / HTTP JSON-RPC）──► 个人 AI 助手调用
+                          │
+                          ▼（按需调度）
+               宿主内轻量协议执行桥（WeakReference 客户端注册表 + OkHttp/MTOP 反射执行器）
 ```
-
-1. **端侧通用容器底座**：基于 Zygisk API v5、`scope.conf` 多进程白名单、`sealed memfd` + `SCM_RIGHTS`、立即 `dlclose` 与免重启 DEX 热更机制，零外部框架依赖、零 ART 反优化开销地承载多应用托管。
-2. **日常静默流量探测**：依托 `ObjectGraphScanner` 与 `ChainProxySupport` 纯 Java 机制，在白名单目标进程内静默适配 OkHttp / Retrofit / MTOP / HttpGroup 等主流网络责任链，以非阻塞有界队列异步读取流量内容并导出到本地轮转目录，不干扰前台操作、不额外唤醒后台应用。
-3. **数据脱敏策略**：初期 Demo **不做脱敏**，在单机本地受控轮转目录保留完整原始请求与响应报文，便于 AI 无损分析会话字段、分页游标与嵌套业务结构；端到端链路跑通后再引入可配置脱敏与敏感域过滤。
-4. **AI 自主分析与工具暴露**：进程外离线/异步 AI 管线消费本地原始流量，自动归纳业务意图、参数角色与响应 Schema，生成并持续更新声明式协议契约；进程外网关优先通过 MCP（预留 HTTP JSON-RPC 等扩展协议）将工具暴露给 AI，运行时按需调用宿主内轻量执行桥返回结构化结果。
 
 ---
 
-## 核心工程特性
+## 核心工程能力
 
-- **零外部框架依赖，零 APK 安装**：以标准 Zygisk 模块刷机包交付（`zygisk/<abi>.so` + `dex/classes.dex` + `scope.conf`），不依赖 Xposed/LSPosed 等外部框架，兼容 Magisk、KernelSU、SukiSU Ultra、APatch 与 Zygisk Next / ReZygisk。
-- **零 ART Hook，保留原生 JIT/AOT 性能**：不修改任何 `ArtMethod`，不触发 ART 反优化（deoptimization）与全局方法分发开销，宿主应用保持原有启动速度与运行吞吐。
-- **严格多进程隔离与零常驻开销**：
-  - `system_server`、`child zygote` 以及未命中 `scope.conf` 白名单的进程在 `preAppSpecialize` / `preServerSpecialize` 立即调用 `DLCLOSE_MODULE_LIBRARY` 卸载，不消耗内存与线程；
-  - 命中目标的进程在 `postAppSpecialize` 完成 `InMemoryDexClassLoader` 加载并移交 Java 入口后，由 RAII 守卫强制 `dlclose` 卸载原生 `.so`，进程内原生常驻占用为 0。
-- **免重启 DEX 与白名单热更新**：Root Companion 对 `scope.conf` 与 `dex/classes.dex` 实施 `stat(dev, ino, size, mtime)` 校验缓存，并通过不可变封存 `memfd` + `SCM_RIGHTS` 分发 DEX；首次安装或 `.so` 变更仅需重启一次，后续 Java 插件与 `scope.conf` 更新均在目标进程下次冷启动时免重启生效。
-- **现代构建配置**：对齐 AGP `9.4.0`、Gradle `9.7.1`、Compile SDK `37`、NDK `28.2.13676358`，启用 `-DANDROID_STL=none`、`-fno-exceptions -fno-rtti`、`-Wl,-z,max-page-size=16384`（16KB 页对齐），直接经 `d8` 输出单 `classes.dex`。
+- **严谨的 Native 加载与单真源配置（`app/src/main/cpp/`）**：
+  - `scope.hpp` 实施严格的 Android 进程名语法校验（拒绝非法字符、超长项与超额条目）；
+  - Root Companion 仅以活跃目录 `/data/adb/modules/protohub_zygisk/` 为唯一真源，通过 `O_NOFOLLOW` + 双 `stat` 快照读取、空作用域自动回收 DEX 缓存、`F_GET_SEALS` 全量封存校验与 `SCM_RIGHTS` 传递不可变 `memfd`；
+  - 非白名单进程、`system_server`、`child zygote` 在 `preAppSpecialize`/`preServerSpecialize` 立即 `DLCLOSE_MODULE_LIBRARY` 卸载；白名单进程在 `postAppSpecialize` 完成 `InMemoryDexClassLoader` 移交后由 `DlcloseGuard` 强制卸载 `.so`，常驻原生映射数为 0。
+- **多栈零 ART Hook 网络探测（`probe/`）**：
+  - `TrafficProbePlugin` 统一调度 `RetrofitNetworkProbe`（支持常规与 R8 混淆结构特征识别并自动联动底层 OkHttp）、`OkHttpNetworkProbe`（`CopyOnWriteArrayList` 原子挂入纯 Java `Interceptor` 动态代理，使用 `Response.peekBody` 非破坏读取响应流）与 `MtopNetworkProbe`（`AbstractFilterManager` `beforeFilters`/`afterFilters` 动态代理包装与 `getName()` 透传），并开放 `NetworkProbe` 接口供后续接入 `HttpGroup` 等框架。
+  - 启动期仅执行有限次低频延迟重扫以覆盖懒加载客户端，扫完即退，不留常驻高频轮询线程。
+- **低功耗高效率采集与精准冗余（`capture/`）**：
+  - `TrafficNoiseFilter` 在热路径直接剔除图片/音视频/字体/静态前端资源、埋点/心跳/日志上报、非业务二进制与超限大包；
+  - `PreciseRedundancySampler` 融合跨层去重窗口、按归一化端点与参数键分组、有限份对照样本保留、**非 2xx 错误预留槽位**、**新响应结构指纹预留槽位**与重复计数抑制；
+  - `PageContextTracker` 通过 `ActivityLifecycleCallbacks` 轻量记录前台 Activity 与时间偏移（零视图遍历）；
+  - `RotatingNdjsonWriter` 通过有界队列 + 单线程阻塞休眠异步输出原始 `.jsonl` 分片，并强制执行单分片上限与总磁盘配额淘汰；`CaptureRecordProcessor` 预留后期可配置脱敏扩展口。
+- **弱引用客户端注册表与轻量协议执行桥（`bridge/`）**：
+  - `HostClientRegistry` 仅以 `WeakReference` 登记存活宿主客户端，不阻碍 GC；
+  - `CompositeProtocolExecutor`、`OkHttpProtocolExecutor` 与 `MtopProtocolExecutor` 提供声明式 `ProtocolRequest` -> `ProtocolResponse` 纯 Java 执行能力。
+- **离线 NDJSON 蒸馏辅助工具（`tools/distill_ndjson.py`）**：
+  - 仅依赖 Python 标准库，汇总 `.jsonl` 原始流量，自动归约请求参数角色（必填/选填/常量/枚举候选/分页候选）、响应 JSON Schema 树、错误变体与 MCP 友好的工具契约草案。
 
 ---
 
@@ -56,47 +63,40 @@
 protohub-zygisk/
 ├── README.md
 ├── docs/
-│   └── 01-architecture-and-roadmap.md          # 总体目标、技术路线、架构设计与资源预算
-├── build.gradle.kts                            # 根工程 Gradle 插件声明
-├── settings.gradle.kts                         # 工程名称与模块注册
-├── gradle.properties                           # Gradle / AndroidX 构建参数
-├── gradlew / gradlew.bat                       # Gradle 9.7.1 Wrapper
+│   └── 01-architecture-and-roadmap.md
+├── build.gradle.kts / settings.gradle.kts / gradle.properties / gradlew*
 ├── gradle/
-│   ├── libs.versions.toml                      # 统一版本目录（AGP 9.4.0 / JUnit 4）
+│   ├── libs.versions.toml
 │   └── wrapper/
-│       ├── gradle-wrapper.jar
-│       └── gradle-wrapper.properties
 ├── app/
-│   ├── build.gradle.kts                        # 纯库编译 -> 单 classes.dex -> Zygisk ZIP 打包
+│   ├── build.gradle.kts                        # SingleArtifact.AAR 提取 + JavaExec d8.jar 打包
 │   ├── proguard-rules.pro                      # R8 保留规则
 │   └── src/
 │       ├── main/
 │       │   ├── cpp/
-│       │   │   ├── CMakeLists.txt              # C++17 无 STL、16KB 页对齐构建脚本
-│       │   │   ├── zygisk.hpp                  # 官方 Zygisk API v5 头文件
-│       │   │   └── zygisk_entry.cpp            # 多进程白名单、Companion 协议与 memfd 加载器
+│       │   │   ├── CMakeLists.txt
+│       │   │   ├── scope.hpp                   # 严格 scope.conf 进程名解析器
+│       │   │   ├── zygisk.hpp                  # Zygisk API v5 头文件
+│       │   │   └── zygisk_entry.cpp            # Companion 单真源缓存 + sealed memfd 加载器
 │       │   └── java/com/protohub/zygisk/
-│       │       ├── ZygiskEntry.java            # Native 移交入口与 Application 就绪等待
-│       │       ├── RuntimeBootstrap.java       # 插件调度与 Application 替换重绑
-│       │       ├── runtime/
-│       │       │   ├── AppRuntimeContext.java  # 进程上下文与轻量反射缓存辅助
-│       │       │   ├── HostPlugin.java         # 插件 SPI 接口
-│       │       │   ├── PluginRegistry.java     # 线程安全插件注册与进程路由表
-│       │       │   ├── ChainProxySupport.java  # 纯 Java 动态代理与 CopyOnWriteArrayList 工具
-│       │       │   ├── ObjectGraphScanner.java # 带深度/节点/时间预算的轻量对象发现器
-│       │       │   └── RuntimeLogger.java      # 有界环形内存日志 + Logcat 封装
-│       │       └── sample/
-│       │           └── SampleNoopPlugin.java   # 最小零依赖示例插件
-│       └── test/java/com/protohub/zygisk/
-│           ├── PluginRegistryTest.java         # 路由表与示例插件单元测试
-│           ├── ChainProxySupportTest.java      # 动态代理与 COW 原子替换单元测试
-│           ├── ObjectGraphScannerTest.java     # 对象扫描深度/节点预算与防环测试
-│           └── RuntimeLoggerTest.java          # 有界环形覆盖与截断测试
+│       │       ├── ZygiskEntry.java
+│       │       ├── RuntimeBootstrap.java
+│       │       ├── runtime/                    # AppRuntimeContext / HostPlugin / PluginRegistry / ChainProxySupport / ObjectGraphScanner / RuntimeLogger
+│       │       ├── capture/                    # CaptureRecord / TrafficNoiseFilter / EndpointNormalizer / PreciseRedundancySampler / PageContextTracker / CaptureRecordProcessor / CaptureSink / RotatingNdjsonWriter / CapturePipeline
+│       │       ├── bridge/                     # HostClientRegistry / ProtocolRequest / ProtocolResponse / HostProtocolExecutor / OkHttpProtocolExecutor / MtopProtocolExecutor / CompositeProtocolExecutor
+│       │       ├── probe/                      # NetworkProbe / OkHttpNetworkProbe / RetrofitNetworkProbe / MtopNetworkProbe / TrafficProbePlugin
+│       │       └── sample/                     # SampleNoopPlugin
+│       └── test/
+│           ├── cpp/scope_test.cpp
+│           └── java/com/protohub/zygisk/       # 7 组离线 JUnit 4 单元测试
+├── tools/
+│   ├── distill_ndjson.py                       # 零第三方依赖离线 NDJSON 蒸馏脚本
+│   └── tests/test_distill_ndjson.py            # Python unittest 测试集
 └── zygisk-module/
-    ├── module.prop                             # 模块元信息（与 app/build.gradle.kts 强校验）
-    ├── scope.conf                              # 目标进程白名单模板（默认不启用任何第三方应用）
-    ├── customize.sh                            # 安装校验、用户配置保留与免重启热同步脚本
-    ├── action.sh                               # Root 管理器一键诊断、热同步与目标重载脚本
+    ├── module.prop                             # v0.2.0 / versionCode=2
+    ├── scope.conf                              # 默认空白名单模板
+    ├── customize.sh                            # mktemp+chmod+mv 原子热发布 + 活跃 scope.conf 保护
+    ├── action.sh                               # 只读诊断（版本/DEX/作用域校验/进程 .so 映射核验）
     └── META-INF/com/google/android/
         ├── update-binary
         └── updater-script
@@ -104,63 +104,44 @@ protohub-zygisk/
 
 ---
 
-## 配置目标进程白名单（`scope.conf`）
+## 原始 NDJSON 输出格式与离线蒸馏脚本用法
 
-模块默认附带的 [`zygisk-module/scope.conf`](zygisk-module/scope.conf) 不启用任何第三方应用，所有示例行均以 `#` 注释。
+端侧捕获样本默认写入目标应用私有目录 `.../files/protohub_captures/capture-<ts>-<seq>.jsonl`，每行为一条完整原始 JSON 记录（包含 `timestamp_ms`、`package_name`、`stack`、`method`、`url`、`endpoint_key`、`query_params`、`request_headers`、`request_body`、`status_code`、`response_headers`、`response_body`、`page_activity`、`page_offset_ms`、`schema_fingerprint`、`sample_reason`、`duplicate_suppressed_count` 等字段）。
 
-刷入模块后，可通过 Root Shell 编辑设备上的 `/data/adb/modules/protohub_zygisk/scope.conf`：
+导出 `.jsonl` 文件或目录到本地后，可直接运行离线蒸馏工具生成契约草案：
 
-```ini
-# 每行填写一个精确的 Android 进程名（与 Zygote nice_name 一致）
-# 支持 '#' 整行注释与行内注释，自动忽略空行与首尾空白
-com.example.demo
-com.example.demo:worker   # 支持独立子进程配置
+```bash
+# 对单个文件或整个目录执行离线蒸馏并输出契约草案 JSON
+python3 tools/distill_ndjson.py /path/to/protohub_captures -o contracts-draft.json
+
+# 运行 Python 离线单元测试
+python3 -m unittest discover -s tools/tests -v
 ```
-
-保存后**无需重启设备**，Root Companion 在目标应用下次冷启动时自动通过 `stat` 感知变更并刷新缓存。
-
-> 注：若刚执行过免重启刷机热更且设备尚未重启，`/data/adb/modules_update/protohub_zygisk/scope.conf` 当前优先于活跃目录生效，后续底座打磨时会优化为按最新修改时间择优读取。
 
 ---
 
-## 外部构建机编译与测试
+## 配置白名单（`scope.conf`）
 
-请在配置好 JDK 21、Android SDK（API 37 + build-tools）与 NDK `28.2.13676358` 的 Windows / Linux 构建机上执行以下命令（确保 `local.properties` 已配置 `sdk.dir` 或已导出 `ANDROID_HOME`）：
+刷入模块后，编辑活跃目录下的 `/data/adb/modules/protohub_zygisk/scope.conf`（每行一个精确 Android 进程名，支持 `#` 注释，保存后下次冷启动自动生效，升级刷包时绝不覆盖用户活跃配置）：
 
-### 1. 运行离线 JUnit 4 单元测试
-
-```bash
-# Linux / macOS
-./gradlew :app:testDebugUnitTest
-
-# Windows (PowerShell / CMD)
-.\gradlew.bat :app:testDebugUnitTest
+```ini
+com.example.demo
+com.example.demo:worker
 ```
 
-### 2. 构建独立 Zygisk 刷机包（零 APK）
+---
+
+## 外部构建机编译与验证
+
+在配置好 JDK 21、Android SDK（API 37，自动兼容 `platforms/android-37` 与 `platforms/android-37.0` 目录布局）及 NDK `28.2.13676358` 的 Windows / Linux 构建机上执行：
 
 ```bash
-# 构建 Debug 刷机包
-./gradlew :app:assembleZygiskDebug
+# 运行离线 JUnit 4 单元测试（Windows 使用 .\gradlew.bat）
+./gradlew :app:testDebugUnitTest
 
-# 构建 Release 刷机包（启用 R8 混淆裁剪 + RelWithDebInfo 原生产物）
+# 打包 Debug / Release 独立 Zygisk 刷机包（零 APK）
+./gradlew :app:assembleZygiskDebug
 ./gradlew :app:assembleZygiskRelease
 ```
 
-产物路径：
-- `app/build/outputs/zygisk/protohub-zygisk-v0.1.0-debug.zip`
-- `app/build/outputs/zygisk/protohub-zygisk-v0.1.0-release.zip`
-
----
-
-## 刷入与免重启热更新流程
-
-1. **首次刷入**：在 SukiSU Ultra / KernelSU / APatch / Magisk 管理器中刷入生成的 ZIP 包，并**重启一次设备**以让 Zygisk 注册 `zygisk/<abi>.so`。
-2. **配置作用域**：向 `/data/adb/modules/protohub_zygisk/scope.conf` 添加需要托管的进程名。
-3. **免重启热更新**：当仅修改 Java 逻辑（原生 `.so` 的 SHA-256 未变更）并重新刷入新 ZIP 时：
-   - `customize.sh` 自动保留设备已有的自定义 `scope.conf`，并将新 `dex/classes.dex`、`action.sh`、`module.prop` 原子同步至 `/data/adb/modules/protohub_zygisk/`；
-   - 无需重启设备，强行停止并重新启动目标应用（或在 Root 管理器中点击模块 **Action** 按钮）即可加载新版 DEX。
-4. **日志查看**：
-   ```bash
-   adb logcat -s ProtoHubZygisk
-   ```
+产物位于 `app/build/outputs/zygisk/protohub-zygisk-v0.2.0-{debug,release}.zip`。首次安装或 `.so` 变更需重启一次；仅更新 Java 逻辑且双 ABI `.so` 哈希一致时，`customize.sh` 自动原子热同步 `dex/classes.dex`，无需重启即可在目标应用下次冷启动时生效。

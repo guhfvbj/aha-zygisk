@@ -1,0 +1,11 @@
+.gradle/
+build/
+app/build/
+app/.cxx/
+local.properties
+*.bak
+archive/
+*.log.txt
+.DS_Store
+dist/
+*.zip

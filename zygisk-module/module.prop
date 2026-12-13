@@ -1,0 +1,6 @@
+id=protohub_zygisk
+name=ProtoHub Runtime Container (Zygisk)
+version=v0.1.0
+versionCode=1
+author=ProtoHub
+description=Standalone zero-ART-hook Zygisk runtime container with multi-process scope whitelist, sealed memfd DEX loading, and rebootless hot-update support.

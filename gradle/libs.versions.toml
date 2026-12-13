@@ -1,0 +1,13 @@
+[versions]
+agp = "9.4.0"
+androidxAnnotation = "1.10.0"
+junit = "4.13.2"
+orgJson = "20240303"
+
+[plugins]
+android-library = { id = "com.android.library", version.ref = "agp" }
+
+[libraries]
+androidx-annotation = { group = "androidx.annotation", name = "annotation", version.ref = "androidxAnnotation" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
+org-json = { group = "org.json", name = "json", version.ref = "orgJson" }

@@ -5,16 +5,14 @@ import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
 import com.protohub.zygisk.runtime.ObjectGraphScanner;
 import com.protohub.zygisk.runtime.RuntimeLogger;
+import com.protohub.zygisk.runtime.WeakIdentitySet;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -29,8 +27,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class RetrofitNetworkProbe implements NetworkProbe {
 
     private final OkHttpNetworkProbe okHttpProbe;
-    private final Set<Object> discoveredRetrofits =
-            Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    private final WeakIdentitySet<Object> discoveredRetrofits = new WeakIdentitySet<>();
     private final CopyOnWriteArrayList<ObjectGraphScanner.RootProvider> rootProviders =
             new CopyOnWriteArrayList<>();
 

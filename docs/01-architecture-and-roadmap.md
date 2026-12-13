@@ -1,161 +1,157 @@
-# 01. ProtoHub 独立零 ART Hook Zygisk 运行时容器架构与技术路线
+# 01. ProtoHub 独立零 ART Hook Zygisk 运行时容器系统架构与技术路线
 
-本文档阐述 `protohub-zygisk` 的总体产品目标、端侧与进程外架构分工、零 ART Hook 多栈网络探测与精准冗余采集设计、弱引用协议执行桥底座、原生与 Java 生命周期时序以及资源预算红线。
+本文档为 `protohub-zygisk`（`v0.2.0`）正式开发体系的总览规格，定义项目的总体目标、端侧/进程外职责边界、全仓库模块依赖矩阵、线程与锁模型、强弱引用所有权边界、资源预算红线与故障降级策略。
+
+相关专题文档：
+- [02. Native Zygisk 加载器与 Companion 协议详尽规格](02-native-loader-and-protocol.md)
+- [03. 零 ART Hook 网络探测与精准冗余采集详尽规格](03-probes-and-capture-spec.md)
+- [04. 宿主执行桥、离线蒸馏与 MCP 网关接入详尽规格](04-host-bridge-and-distillation.md)
+- [05. 正式开发、构建、测试与真机联调手册](05-build-test-and-dev-guide.md)
 
 ---
 
-## 1. 总体目标与架构分工原则
+## 1. 总体目标与端侧/进程外边界
 
-### 1.1 总体目标
-`protohub-zygisk` 面向个人 Android 设备构建一套**低功耗、零 ART Hook、多应用隔离的端侧协议采集与执行底座**：
-- 在用户日常正常使用常用 Android 应用的过程中，以无感、只读、精准冗余的方式静默采集高信噪比原始网络交互流量；
-- 通过进程外离线/异步分析与 AI 蒸馏流水线，将高频业务交互自动归约为声明式结构化协议契约与工具定义，并在宿主应用升级导致接口漂移时持续增量更新；
-- 最终通过 **MCP（Model Context Protocol）或其他统一工具协议**将常用应用能力暴露为标准工具集，供个人 AI 助手稳定调用。
+### 1.1 总体产品目标
+`protohub-zygisk` 致力于在 Android 9–17（API 28–37）设备上构建一套**独立、零 ART Hook、零 APK 依赖、低功耗且多应用隔离的端侧流量采集与轻量协议执行底座**：
+1. 在用户日常正常使用手机内常用应用的过程中，在白名单目标进程内以纯 Java 机制静默观测主流网络栈责任链，经过热路径噪音剔除与精准冗余采样后，异步导出高信噪比的原始 NDJSON（`.jsonl`）流量样本；
+2. 由宿主进程外的离线/异步蒸馏流水线（以 `tools/distill_ndjson.py` 为确定性预处理入口，结合大模型语义分析）将原始报文归约为声明式协议契约与工具定义，并在宿主应用升级发生接口漂移时自动增量更新；
+3. 由进程外统一工具协议网关（优先支持标准 MCP / Model Context Protocol，同时预留 HTTP JSON-RPC 等通用协议）向个人 AI 助手暴露结构化工具集，并在调用时按需调度端侧轻量协议执行桥复用宿主原生网络客户端与会话上下文。
 
-### 1.2 核心分工：端侧宿主轻薄、控制与分析在进程外
+### 1.2 架构分工原则：端侧宿主轻薄、控制与分析在进程外
 
-| 运行位置 | 承载组件 | 核心职责 | 明确边界 |
+| 运行域 | 承载位置 | 承担职责 | 明确禁止 |
 | --- | --- | --- | --- |
-| **宿主进程内（Zygisk 容器）** | `libprotohub_zygisk.so`（加载后即卸载）+ `InMemoryDexClassLoader` Java 运行时（`probe/`、`capture/`、`bridge/`） | 1. 零 ART Hook 多栈网络只读探测；<br>2. 热路径噪音过滤、跨层去重、精准冗余采样与异步 NDJSON 轮转落盘；<br>3. 维护弱引用宿主客户端注册表与轻量声明式协议执行桥。 | 不在宿主进程内运行 MCP 服务端、大模型推理、复杂聚类分析或常驻高频轮询定时器。 |
-| **宿主进程外（控制面与分析面）** | `tools/distill_ndjson.py`、离线/异步 AI 蒸馏管线、统一工具网关（MCP / HTTP JSON-RPC） | 1. 消费本地轮转 `.jsonl` 原始流量，归约参数角色、响应 Schema 与错误变体；<br>2. 结合 LLM 生成与增量更新声明式契约及工具定义；<br>3. 对个人 AI 助手暴露标准工具，并按需调度端侧执行桥。 | 不修改系统框架，不对非白名单应用产生任何常驻占用。 |
+| **Native 加载层** | Zygote 分叉后的应用进程 + Root Companion Daemon | 校验 `scope.conf` 白名单、传输 `sealed memfd` DEX、移交 `InMemoryDexClassLoader` 并立即 `dlclose` 卸载 `.so` | 不驻留 `.so`、不留跨 `preAppSpecialize` 打开 FD、不在非目标进程执行任何逻辑 |
+| **Java 端侧容器层** | 白名单目标应用进程内（JVM） | 多栈零 ART Hook 网络探测、热路径噪音过滤、精准冗余采样、异步 NDJSON 轮转落盘、弱引用客户端登记与声明式协议执行桥 | **严禁**内置 MCP 服务端、大模型推理、复杂全局聚类、常驻高频轮询定时器或持久 WakeLock |
+| **进程外控制与分析面** | 独立工具脚本 / 守护服务 / 个人工作站 | 原始 `.jsonl` 归约与蒸馏、大模型语义契约生成、接口漂移追踪、MCP / HTTP JSON-RPC 网关暴露与按需调度 | 不依赖外部 Hook 框架，不修改系统框架服务 |
 
-### 1.3 核心工程原则
-1. **零外部框架依赖与零 APK 分发**：基于标准 `SingleArtifact.AAR` 提取 `classes.jar` 与双 ABI `.so`，经 `d8.jar` 编译单 `classes.dex` 并打包为标准 Zygisk 模块 ZIP，直接兼容 Magisk / KernelSU / SukiSU Ultra / APatch 与 Zygisk Next / ReZygisk。
-2. **零 ART Hook，保留原生 JIT/AOT 性能**：不修改任何 `ArtMethod`，避免触发 ART 反优化开销与跨大版本 ART 内部结构兼容风险。
-3. **严格多进程隔离与单真源配置**：Companion 仅以活跃目录 `/data/adb/modules/protohub_zygisk/` 为唯一真源；所有非白名单进程、`system_server`、`child zygote` 立即卸载；白名单进程在完成 `InMemoryDexClassLoader` 移交后同样通过 `DLCLOSE_MODULE_LIBRARY` 卸载 `.so`。
-4. **免重启原子热更新**：`customize.sh` 采用同目录 `mktemp + chmod + mv` 原子替换发布 `dex/classes.dex` 且绝不覆盖用户活跃 `scope.conf`；Companion 通过双 `stat` 快照读取与 `F_GET_SEALS` 校验保障热更一致性，并在作用域清空时自动回收 DEX 缓存。
-
----
-
-## 2. 端到端协议自动转换技术路线
+### 1.3 整体技术路线闭环
 
 ```mermaid
 flowchart LR
-    subgraph OnDevice["宿主进程内（零 ART Hook，低功耗轻薄）"]
-        APP["日常使用常用 App"] --> PROBES["多栈网络探测器<br/>(OkHttp / Retrofit / MTOP / 可扩展 HttpGroup)"]
-        PROBES --> FILTER["TrafficNoiseFilter<br/>热路径噪音剔除"]
-        FILTER --> SAMPLER["PreciseRedundancySampler<br/>跨层去重 + 精准冗余采样"]
-        PAGE["PageContextTracker<br/>前台 Activity 轻量标记"] --> SAMPLER
-        SAMPLER --> PROC["CaptureRecordProcessor<br/>（初期直通，预留脱敏扩展口）"]
-        PROC --> WRITER["RotatingNdjsonWriter<br/>有界队列 + 单线程休眠写盘"]
-        REG["HostClientRegistry<br/>WeakReference 存活客户端"]
-        EXEC["CompositeProtocolExecutor<br/>OkHttp / MTOP 轻量反射执行桥"]
-        PROBES -.-> REG
-        REG --> EXEC
+    subgraph Root["Root Companion（单真源活跃目录）"]
+        SC["/data/adb/modules/protohub_zygisk/scope.conf"]
+        DX["/data/adb/modules/protohub_zygisk/dex/classes.dex"]
+        CM["CompanionScopeCache + CompanionMemfdCache"]
+        SC --> CM
+        DX --> CM
     end
 
-    subgraph OutOfProc["宿主进程外（离线/异步蒸馏与统一工具暴露）"]
-        NDJSON["本地轮转原始 .jsonl 文件<br/>（初期完整保留原始报文，后期接入脱敏治理）"]
-        DISTILL["离线 / 异步蒸馏管线<br/>(tools/distill_ndjson.py + LLM 语义分析)"]
+    subgraph AppProc["目标应用进程（零 ART Hook，.so 加载即卸载）"]
+        NATIVE["libprotohub_zygisk.so<br/>preAppSpecialize -> postAppSpecialize -> dlclose"]
+        BOOT["ZygiskEntry -> RuntimeBootstrap -> PluginRegistry"]
+        PROBE["TrafficProbePlugin<br/>(Retrofit / OkHttp / MTOP / 可扩展 NetworkProbe)"]
+        CAP["CapturePipeline<br/>NoiseFilter -> PageTracker -> Sampler -> Processor -> RotatingNdjsonWriter"]
+        REG["HostClientRegistry (WeakReference)"]
+        BRIDGE["CompositeProtocolExecutor<br/>(OkHttpProtocolExecutor / MtopProtocolExecutor)"]
+        NATIVE --> BOOT --> PROBE
+        PROBE --> CAP
+        PROBE -.-> REG --> BRIDGE
+    end
+
+    subgraph OutOfProc["进程外控制与分析面"]
+        JSONL["私有目录轮转原始 .jsonl 分片<br/>（初期保留完整原始报文，后期接入脱敏治理）"]
+        DISTILL["tools/distill_ndjson.py + LLM 语义蒸馏"]
         CONTRACT["声明式协议契约 & 工具定义"]
-        GW["统一工具协议网关<br/>(优先标准 MCP，预留 HTTP JSON-RPC)"]
+        GW["统一工具网关（MCP / HTTP JSON-RPC）"]
         AI["个人 AI 助手"]
-        NDJSON --> DISTILL --> CONTRACT --> GW <--> AI
+        JSONL --> DISTILL --> CONTRACT --> GW <--> AI
     end
 
-    WRITER --> NDJSON
-    GW <-.->|"按需轻量 IPC 调度"| EXEC
+    CM <-->|"Unix Socket + SCM_RIGHTS"| NATIVE
+    CAP --> JSONL
+    GW <-.->|"按需轻量 IPC 调度"| BRIDGE
 ```
 
 ---
 
-## 3. 已落地核心模块架构
+## 2. 模块与包依赖矩阵
 
-### 3.1 Native 多进程白名单与安全传输层（`app/src/main/cpp/`）
-- **`scope.hpp`**：独立无依赖头文件（配 `app/src/test/cpp/scope_test.cpp` 单测），严格校验 Android 包名与可选 `:suffix` 进程名语法、长度（≤ 255 字节）、文件大小（≤ 64 KiB）与条目上限（≤ 256 条），拒绝含空字节或非法通配符的异常配置。
-- **`zygisk_entry.cpp`**：
-  - `preServerSpecialize`、`child zygote` 及未命中 `scope.conf` 的进程直接 `DLCLOSE_MODULE_LIBRARY` 卸载；凡用户显式写入活跃 `scope.conf` 的进程均正常接入。
-  - Root Companion 仅读取活跃目录 `/data/adb/modules/protohub_zygisk/scope.conf` 与 `dex/classes.dex`，使用 `O_NOFOLLOW | O_NONBLOCK` 打开并在读前后执行双 `stat` 快照一致性比对；当作用域由非空变为空时主动关闭并释放缓存的 `memfd`。
-  - 客户端通过 `recvmsg(MSG_CMSG_CLOEXEC)` 接收 `memfd` 后，校验 `F_GET_SEALS` 包含 `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL` 及有效 `dex\n` 魔数，只读 `mmap` 后立即 `close(fd)`（跨 `preAppSpecialize` 零 FD 残留）。
-  - `postAppSpecialize` 将映射零中间数组拷入 JVM `DirectByteBuffer` 并立即 `munmap`，经 `InMemoryDexClassLoader` 调用 `ZygiskEntry.onZygiskLoad(ByteBuffer, String, Method)` 后由 `DlcloseGuard` 强制 `dlclose` 卸载 `.so`。
+全仓库代码划分为 Native、Java（5 个子包 + 2 个根入口类）、刷机模板与离线工具四个部分，依赖方向严格单向无环：
 
-### 3.2 多栈零 ART Hook 网络探测器（`com.protohub.zygisk.probe`）
-- **`NetworkProbe` SPI 与 `TrafficProbePlugin`**：实现 `HostPlugin` 并内置注册于 `RuntimeBootstrap`，启动后执行一次有界对象图扫描加有限次低频延迟重扫（默认 `1.5s / 3s / 6s / 10s` 四轮后线程自动退出），覆盖宿主懒加载的网络客户端。
-- **`RetrofitNetworkProbe`**：同时支持标准 `retrofit2.Retrofit` 与 R8 混淆构建（通过 `Map` 缓存 + `baseUrl` + `callFactory` 组合结构特征识别），登记 Retrofit 实例并抽取底层 `OkHttpClient` 联动挂接。
-- **`OkHttpNetworkProbe`**：发现存活 `OkHttpClient`（直接扫描或来自 Retrofit/注册表），经 `ChainProxySupport.appendWithCopyOnWriteList` 原子挂入纯 Java `Interceptor` 动态代理（无缝兼容 `Collections.unmodifiableList` 字段），通过 `Response.peekBody(long)` 非破坏读取响应体，绝不消费宿主响应流，并跳过 `isOneShot()` 流式上传体。
-- **`MtopNetworkProbe`**：扫描 `Mtop.instanceMap` -> `MtopConfig` -> `AbstractFilterManager`，以全接口 `Proxy` + `CopyOnWriteArrayList` 原子替换 `ExecuteCallBeforeFilter` / `ExecuteCallbackAfterFilter`（完整透传 `getName()` 与返回值），通过 `WeakHashMap` 无泄漏关联请求耗时。
-- 后续扩展 `HttpGroup` 或其他私有网络框架时，仅需新增一个 `NetworkProbe` 实现并调用 `TrafficProbePlugin.registerProbe(...)`。
-
-### 3.3 精准冗余采集与原始 NDJSON 导出管线（`com.protohub.zygisk.capture`）
-- **热路径噪音过滤（`TrafficNoiseFilter`）**：在进入体克隆与入队之前零正则快速剔除静态资源（图片、音视频、字体、JS/CSS/WASM/压缩包）、埋点/心跳/日志上报端点、非业务二进制类型与超限大包。
-- **端点归一化与轻量结构指纹（`EndpointNormalizer`）**：将路径中的数字 ID、UUID 与长随机 Token 归一化为 `{id}` / `{uuid}` / `{token}`，并对响应 JSON 执行有界递归下降形态遍历（忽略易变标量值，仅对键集合与值类型计算 FNV-1a 64-bit 结构指纹）。
-- **精准冗余采样与跨层去重（`PreciseRedundancySampler`）**：
-  - 维护固定容量的跨层去重时间窗，合并同一请求在多层探测器中的重复观测；
-  - 按 `(endpointKey, sortedParamKeys)` 维护有界 LRU 分组表，每组保留有限份输入有差异的对照样本（覆盖分页游标与不同查询条件），精确抑制重复请求并累计 `duplicate_suppressed_count`；
-  - 在普通 2xx 配额满后，仍为**非 2xx 错误状态**与**新出现的响应结构变体**分别保留独立预留槽位，保障下游蒸馏样本高信噪比且完整覆盖边界行为。
-- **轻量页面上下文与原始异步导出（`PageContextTracker` + `CaptureRecordProcessor` + `RotatingNdjsonWriter`）**：
-  - `PageContextTracker` 仅监听 `ActivityLifecycleCallbacks`，主线程零视图遍历，为记录附加 `page_activity` 与 `page_offset_ms`；
-  - 初期 Demo 使用 `CaptureRecordProcessor.PASSTHROUGH` 完整保留原始头、参数与正文（不做脱敏），以保障离线分析无损还原会话与分页语义；后期可配置脱敏与敏感域排除可直接插入该处理器接口，无需改动探测器或写盘器；
-  - `RotatingNdjsonWriter` 采用有界 `ArrayBlockingQueue` + 单线程阻塞休眠（`queue.take()`，零空转轮询、零 WakeLock），按单文件字节上限自动切分 `.jsonl` 并按总字节/文件数硬配额自动淘汰最旧分片。
-
-### 3.4 弱引用客户端注册表与轻量协议执行桥（`com.protohub.zygisk.bridge`）
-- **`HostClientRegistry`**：全部以 `WeakReference` 保存探测到的 `OkHttpClient` / `Retrofit` / `Mtop` 实例，按对象同一性去重并自动清理已回收条目，绝不阻碍宿主 GC。
-- **`ProtocolRequest` / `ProtocolResponse` / `HostProtocolExecutor`**：定义与传输栈解耦的声明式请求/响应模型，提供 `OkHttpProtocolExecutor`（兼容 OkHttp 3/4 `RequestBody.create` 签名）、`MtopProtocolExecutor` 与 `CompositeProtocolExecutor`，供进程外统一工具网关按需复用宿主原生客户端与会话上下文发起请求。
-
-### 3.5 进程外离线 NDJSON 蒸馏原型（`tools/distill_ndjson.py`）
-- 纯 Python 标准库实现，消费端侧导出的 `.jsonl` 原始流量文件或目录，按 `(package_name, endpoint_key)` 聚合请求：
-  - 推断查询参数与 JSON 请求体字段的角色（`required`/`optional`、`constant_value`、`enum_candidates`、`pagination_candidate` 与类型集合）；
-  - 递归合并 2xx 响应为带字段出现率（`presence_ratio`）与可空性（`nullable`）的 JSON Schema 树；
-  - 独立汇总非 2xx 错误变体及其错误响应结构；
-  - 生成可直接交给大模型细化或由 MCP 网关消费的声明式工具契约草案 JSON。
+| 模块 / 包 | 核心源码文件 | 直接依赖 | 职责摘要 |
+| --- | --- | --- | --- |
+| **Native (`app/src/main/cpp/`)** | `zygisk.hpp`、`scope.hpp`、`zygisk_entry.cpp`、`CMakeLists.txt` | POSIX/Linux libc、`liblog`、JNI（零 C++ STL） | 多进程白名单校验、双 `stat` 快照读取、`sealed memfd` 缓存与传输、`InMemoryDexClassLoader` 移交与自动 `dlclose` |
+| **根入口 (`com.protohub.zygisk`)** | `ZygiskEntry`、`RuntimeBootstrap` | `runtime`、`probe`、`bridge`、`sample`、`BuildConfig` | JNI 静态入口、保活 DEX `ByteBuffer`、等待真实 `Application`、注册内置插件、监听延迟 `Application` 替换 |
+| **核心运行时 (`com.protohub.zygisk.runtime`)** | `AppRuntimeContext`、`HostPlugin`、`PluginRegistry`、`ChainProxySupport`、`ObjectGraphScanner`、`RuntimeLogger`、`WeakIdentitySet` | 仅 JDK & Android SDK API 28+ | 进程上下文与反射缓存、插件 SPI 与路由、纯 Java 全接口动态代理与 COW 原子替换、有界 BFS 对象扫描、环形日志、弱引用身份集合 |
+| **流量采集 (`com.protohub.zygisk.capture`)** | `CaptureRecord`、`TrafficNoiseFilter`、`EndpointNormalizer`、`PreciseRedundancySampler`、`PageContextTracker`、`CaptureRecordProcessor`、`CaptureSink`、`RotatingNdjsonWriter`、`CapturePipeline` | `runtime.RuntimeLogger`、Android `ActivityLifecycleCallbacks` | 热路径噪音预过滤、路径归一化与 JSON 结构指纹、跨层去重与精准冗余采样、前台页面上下文、非阻塞异步 NDJSON 轮转落盘 |
+| **宿主桥接 (`com.protohub.zygisk.bridge`)** | `HostClientRegistry`、`ProtocolRequest`、`ProtocolResponse`、`HostProtocolExecutor`、`OkHttpProtocolExecutor`、`MtopProtocolExecutor`、`CompositeProtocolExecutor` | `runtime.AppRuntimeContext` | 弱引用宿主网络客户端注册表、声明式请求/响应模型、纯 Java 反射执行 OkHttp（v3/v4）与 MTOP |
+| **网络探测 (`com.protohub.zygisk.probe`)** | `NetworkProbe`、`OkHttpNetworkProbe`、`RetrofitNetworkProbe`、`MtopNetworkProbe`、`TrafficProbePlugin` | `runtime`、`capture`、`bridge` | 多栈零 ART Hook 客户端发现、非破坏只读观测挂接、有限次延迟重扫、插件生命周期编排 |
+| **示例插件 (`com.protohub.zygisk.sample`)** | `SampleNoopPlugin` | `runtime` | 零第三方依赖最小参考插件 |
+| **刷机模板 (`zygisk-module/`)** | `module.prop`、`scope.conf`、`customize.sh`、`action.sh`、`META-INF/...` | `/system/bin/sh`、`awk`、`sha256sum`、`mktemp` | 安装校验、活跃 `scope.conf` 保护、原子热同步发布与只读运行态诊断 |
+| **离线工具 (`tools/`)** | `distill_ndjson.py`、`tests/test_distill_ndjson.py` | Python 3 标准库 | 原始 `.jsonl` 聚合、参数角色推断、响应 Schema 树归并、错误变体汇总与 MCP 工具契约草案输出 |
 
 ---
 
-## 4. Native 与 Java 生命周期时序
+## 3. 线程模型、锁粒度与对象所有权边界
 
-```mermaid
-sequenceDiagram
-    participant Z as Zygote / App Process
-    participant N as libprotohub_zygisk.so
-    participant C as Root Companion Daemon
-    participant J as ZygiskEntry / RuntimeBootstrap
-    participant P as TrafficProbePlugin
+### 3.1 线程模型
 
-    Z->>N: preAppSpecialize(args)
-    N->>C: connectCompanion() + [Magic, nameLen, nice_name]
-    C->>C: 单真源双 stat 快照读取活跃 scope.conf
-    alt 未命中白名单或模块禁用
-        C-->>N: NotScoped
-        N->>Z: DLCLOSE_MODULE_LIBRARY & return
-    else 命中白名单
-        C->>C: 双 stat 校验刷新 sealed memfd
-        C-->>N: Memfd + SCM_RIGHTS(fd)
-        N->>N: 校验 F_GET_SEALS + mmap + 立即 close(fd)
-    end
+| 线程名称 | 所属类 | 类型 / 优先级 | 生命周期与退出条件 | 稳态驻留 |
+| --- | --- | --- | --- | --- |
+| `protohub-app-wait` | `ZygiskEntry` | Daemon / 默认 | 每 `150ms` 轮询 `resolveCurrentApplication()`，最多 `200` 轮（`30s`）；命中真实 `Application`（跳过前 `30` 轮 Stub 宽限）后移交 `RuntimeBootstrap.start` 并立即退出 | **否（退出）** |
+| `protohub-app-watch` | `RuntimeBootstrap` | Daemon / 默认 | 每 `2000ms` 巡检 1 次 `Application` 替换，固定 `6` 轮（约 `12s`）或无挂载插件时退出 | **否（退出）** |
+| `protohub-probe-rescan` | `TrafficProbePlugin` | Daemon / 默认 | 按 `[1500ms, 3000ms, 6000ms, 10000ms]` 执行 4 轮延迟重扫捕获懒加载客户端，跑完或 `onDetach()` 中断即退出 | **否（退出）** |
+| `protohub-ndjson-writer` | `RotatingNdjsonWriter` | Daemon / `Thread.MIN_PRIORITY` | 首次有采样记录 `offer()` 时懒启动；无事件时阻塞在 `ArrayBlockingQueue.take()` 完全休眠；`close()` 时收到 `STOP_SENTINEL` 刷盘退出 | **仅在产生捕获后按需休眠（0 空转）** |
 
-    Z->>N: postAppSpecialize(args)
-    N->>N: DirectByteBuffer 拷贝 + 立即 munmap
-    N->>J: InMemoryDexClassLoader -> ZygiskEntry.onZygiskLoad(buf, proc, curAppMethod)
-    N->>Z: DlcloseGuard -> DLCLOSE_MODULE_LIBRARY（.so 彻底卸载）
+> 关键约束：对于未命中 `scope.conf` 的进程，上述线程数恒为 **0**；对于命中的进程，在启动窗口（约 20.5 秒）结束后，除按需休眠的 `protohub-ndjson-writer` 外，其余守护线程全部自然终止。
 
-    J->>J: protohub-app-wait 等待真实 Application 就绪
-    J->>P: RuntimeBootstrap 路由并调用 onAttach(AppRuntimeContext)
-    P->>P: 挂载 PageContextTracker + 启动单轮探测 + 有限次延迟重扫后退出
-    opt 宿主替换 Application
-        J->>P: 调用 onApplicationReplaced(updatedContext)
-    end
-```
+### 3.2 锁粒度与死锁防护
+所有锁均保持单一职责、极短临界区且**绝不在持锁期间执行外部回调或 I/O**：
+
+| 锁对象 | 所属组件 | 保护状态 | 持锁特性 |
+| --- | --- | --- | --- |
+| `g_scope_cache.mu` | `zygisk_entry.cpp` (Companion) | `CompanionScopeCache` | 仅在锁内更新白名单快照与匹配；当需要清理 DEX 缓存时**先释放 `g_scope_cache.mu` 再获取 `g_dex_cache.mu`**，杜绝嵌套锁 |
+| `g_dex_cache.mu` | `zygisk_entry.cpp` (Companion) | `CompanionMemfdCache` | 仅保护 `memfd` 刷新与 `F_DUPFD_CLOEXEC` 复制 |
+| `PluginRegistry.lock` | `PluginRegistry` | `pluginsById` | 路由匹配时先拷贝快照再在锁外遍历 |
+| `WeakIdentitySet.lock` | `WeakIdentitySet` | `ReferenceQueue` + `HashSet<IdentityKey>` | O(1) 队列回收与身份查找，不调用目标对象的 `equals`/`hashCode` |
+| `HostClientRegistry.lock` | `HostClientRegistry` | `EnumMap<ClientType, List<WeakSlot>>` | 仅做弱引用清理与列表拷贝，绝不调用宿主客户端方法 |
+| `PreciseRedundancySampler.lock` | `PreciseRedundancySampler` | `groups` LRU + `recentCrossLayer` | 仅做内存哈希判定与计数更新，不执行网络/磁盘操作 |
+| `RuntimeLogger.ring` | `RuntimeLogger` | `ArrayDeque<String>` | 仅保护环形入队与快照拷贝；`Listener` 通知在锁外经 `CopyOnWriteArrayList` 遍历 |
+| `MtopNetworkProbe.startTimestampsByCtx` | `MtopNetworkProbe` | `Collections.synchronizedMap(new WeakHashMap<>())` | 单次 O(1) `put`/`remove` 记录时间戳 |
+
+### 3.3 对象所有权（强引用 vs 弱引用边界）
+
+| 引用关系 | 持有方 | 引用强度 | 设计理由 |
+| --- | --- | --- | --- |
+| `keepAliveDexBuffer` | `ZygiskEntry` | **强引用** | 防止 `InMemoryDexClassLoader` 底层 `DirectByteBuffer` 在运行期被 GC 回收导致类定义失效 |
+| `activeContext` / `Application` | `RuntimeBootstrap` / `AppRuntimeContext` | **强引用** | 仅持有当前活跃的进程级 `Application`（宿主自身进程全局单实例），发生替换时覆盖旧引用 |
+| 已发现/已挂载宿主客户端（`OkHttpClient`、`Retrofit`、`FilterManager`） | `OkHttpNetworkProbe` / `RetrofitNetworkProbe` / `MtopNetworkProbe` | **弱引用（`WeakIdentitySet`）** | 宿主重建或销毁网络客户端时旧对象可被 GC 立即回收，零内存滞留 |
+| 供协议桥复用的宿主客户端 | `HostClientRegistry` | **弱引用（`WeakReference`）** | 防止短生命周期客户端被桥接层滞留，每次查询/注册自动清理已回收条目 |
+| MTOP 在途请求上下文耗时映射 | `MtopNetworkProbe` | **弱引用键（`WeakHashMap`）** | 即使请求异常中断未走到 `doAfter`，`MtopContext` 仍可随请求结束被正常 GC |
+| `FIELD_CACHE` / `METHOD_CACHE` | `AppRuntimeContext` | 强引用 `Class<?>` 键（受宿主类加载器生命周期约束） | 仅缓存少量已解析的 `Field`/`Method` 反射句柄，消除热路径重复父类遍历 |
 
 ---
 
-## 5. 内存、线程与功耗预算红线
+## 4. 内存、CPU、磁盘与唤醒预算表
 
-| 指标维度 | 预算红线 | 工程保障机制 |
+| 资源维度 | 默认预算上限 | 源码配置常量 / 实现位置 |
 | --- | --- | --- |
-| **非目标进程开销** | 0 线程、0 Java 加载、0 `.so` 常驻 | `preAppSpecialize` 单次 Companion 判定未命中即 `DLCLOSE_MODULE_LIBRARY` |
-| **目标进程原生常驻** | 0 个常驻模块 `.so` 映射、0 个跨阶段泄漏 FD | `memfd` 校验封存后即 `mmap + close`；`postAppSpecialize` 拷入 `DirectByteBuffer` 后即 `munmap` 并强制 `dlclose` |
-| **后台线程约束** | 探测重扫线程有限次执行后退出；写盘器最多 1 个阻塞休眠守护线程 | 禁止常驻高频轮询定时器与 WakeLock；无采集事件时写盘线程在 `queue.take()` 完全休眠 |
-| **内存与队列封顶** | `RuntimeLogger` 默认 512 行 × 1024 字符；采样分组表默认 128 组 LRU；写盘队列默认 256 条 | 全部缓存与队列采用硬容量上限，背压时非阻塞丢弃并计数 |
-| **对象图扫描预算** | 默认 `maxDepth = 4`、`maxNodes = 256`、`maxMatches = 16`、`maxTimeMs = 50ms` | `ObjectGraphScanner` 硬性截断深度、节点数、结果数与耗时 |
-| **热路径耗时** | 同步网络回调路径仅做噪音过滤与非阻塞入队（< 0.1 ms） | 噪音直接短路返回不克隆正文；严禁在网络/主线程执行同步磁盘 I/O |
-| **本地磁盘配额** | 单分片默认 512 KiB，总配额默认 8 MiB / 32 分片 | `RotatingNdjsonWriter` 超限自动淘汰最旧分片 |
+| 非目标进程常驻开销 | 0 线程 / 0 Java 类 / 0 `.so` 映射 | `zygisk_entry.cpp` (`DLCLOSE_MODULE_LIBRARY`) |
+| 目标进程原生 `.so` 常驻 | 0 映射 / 0 跨阶段 FD | `zygisk_entry.cpp` (`DlcloseGuard` + `close(recvFd)` + `munmap`) |
+| `scope.conf` 单文件上限 | `64 KiB` / 最多 `256` 条 / 单名 ≤ `255` 字节 | `scope.hpp`: `kMaxScopeBytes`, `kMaxScopeEntries`, `kMaxProcessNameLen` |
+| DEX 载荷上限 | `16 MiB`（单 `classes.dex`） | `zygisk_entry.cpp`: `kMaxDexBytes`; `app/build.gradle.kts`: `maxDexBytes` |
+| Companion IPC 超时 | `1000 ms`（收发双超时） | `zygisk_entry.cpp`: `kCompanionSocketTimeoutMs` |
+| 内存环形日志上限 | `512` 条 × 单行 `1024` 字符（< 1 MB） | `RuntimeLogger`: `DEFAULT_CAPACITY`, `DEFAULT_MAX_LINE_LENGTH` |
+| 对象图单次扫描预算 | 深度 `4` / 节点 `256` / 匹配 `16` / 耗时 `50 ms` | `ObjectGraphScanner.ScanBudget`: `DEFAULT_MAX_*` |
+| 噪音过滤体大小上限 | 请求 `256 KiB` / 响应 `512 KiB` | `TrafficNoiseFilter`: `DEFAULT_MAX_REQUEST_BYTES`, `DEFAULT_MAX_RESPONSE_BYTES` |
+| 单条报文抓取截断上限 | OkHttp 请求 `64 KiB` / 响应 `128 KiB`；MTOP 响应 `128 KiB` | `OkHttpNetworkProbe`: `MAX_REQUEST_BODY_BYTES` / `MAX_RESPONSE_BODY_BYTES`; `MtopNetworkProbe`: `MAX_BODY_CHARS` |
+| 精准冗余分组与去重容量 | `128` 分组 LRU / `128` 跨层去重项（`1500 ms` 窗） | `PreciseRedundancySampler.Config.defaults()` |
+| 异步写盘队列与磁盘配额 | 队列 `256` 条 / 单片 `512 KiB` / 总配额 `8 MiB` / 最多 `32` 片 | `RotatingNdjsonWriter`: `DEFAULT_*` |
 
 ---
 
-## 6. 长期演进技术方向
+## 5. 故障隔离与降级策略
 
-在当前已落地的零 ART Hook 探测底座、精准冗余采集管线、弱引用执行桥与离线 NDJSON 蒸馏原型基础上，整体技术路线将围绕以下方向持续演进：
-1. **扩展网络栈覆盖**：依托 `NetworkProbe` SPI 逐步补齐 `HttpGroup` 等常见移动端网络框架适配器。
-2. **完善离线与异步 AI 蒸馏闭环**：将 `tools/distill_ndjson.py` 输出的结构化草案接入大模型语义分析，自动归纳业务意图、工具说明与响应裁剪模板，并基于结构指纹自动感知宿主升级后的接口漂移并增量更新契约。
-3. **进程外统一工具协议网关**：构建独立于宿主进程的 MCP（预留 HTTP JSON-RPC）工具网关，按需调度端侧 `HostProtocolExecutor` 执行声明式请求，向个人 AI 助手稳定暴露结构化工具集。
-4. **可配置脱敏与长期稳态治理**：在端到端闭环充分跑通后，通过 `CaptureRecordProcessor` 插件化接入可配置字段脱敏、敏感业务域排除（认证、支付、私信等）、契约变更审批与一键回滚，保障长期日常运行的隐私与稳态可靠性。
+1. **宿主网络调用绝对优先（异常隔离与透明传播）**：
+   - `OkHttpNetworkProbe` 与 `MtopNetworkProbe` 在读取请求体、响应体或提交采样记录时全部以 `try/catch (Throwable)` 隔离观测逻辑；宿主自身抛出的 `IOException` 等业务异常经 `ChainProxySupport.invokeTarget` 自动解包 `InvocationTargetException` 后原样上抛，不改变宿主重试与错误处理逻辑。
+   - `RuntimeBootstrap` 对每个 `HostPlugin` 的 `onAttach` / `onApplicationReplaced` / `onDetach` 均做独立异常隔离，单插件故障不影响其余插件与宿主运行。
+2. **背压与写盘降级**：
+   - 写盘队列（`ArrayBlockingQueue(256)`）满时 `RotatingNdjsonWriter.offer()` 立即非阻塞返回 `false` 并累加 `droppedQueueFull`，绝不阻塞宿主网络回调线程；
+   - 若外部存储不可用，`RotatingNdjsonWriter.resolveDefaultCaptureDir` 自动降级到应用私有内部存储 `getFilesDir()/protohub_captures`；单次写盘 I/O 异常会关闭损坏流并在下次写入时重新建片。
+3. **R8 混淆与宿主版本演化兼容**：
+   - `RetrofitNetworkProbe` 不强依赖类名 `retrofit2.Retrofit`，在混淆场景下通过 `Map` 缓存 + `baseUrl` + `callFactory` 组合结构特征识别并自动展开 2 层委托包装定位底层 `OkHttpClient`；
+   - `OkHttpNetworkProbe` 通过鸭子类型（`interceptors` `List` 字段 + 单参 `newCall` 方法）与同包/元素接口遍历解析 `Interceptor` 接口，并兼容 `Collections.unmodifiableList` 字段的 `CopyOnWriteArrayList` 原子替换；
+   - `OkHttpProtocolExecutor` 同时兼容 OkHttp 3（`RequestBody.create(MediaType, String)`）与 OkHttp 4（`RequestBody.create(String, MediaType)`）签名；
+   - 当宿主版本升级导致响应结构变化时，`PreciseRedundancySampler` 凭借结构指纹预留槽位自动捕获新变体，供下游 `distill_ndjson.py` 重新归约 Schema。

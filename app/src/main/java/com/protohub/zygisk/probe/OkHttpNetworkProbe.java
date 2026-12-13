@@ -7,6 +7,7 @@ import com.protohub.zygisk.runtime.AppRuntimeContext;
 import com.protohub.zygisk.runtime.ChainProxySupport;
 import com.protohub.zygisk.runtime.ObjectGraphScanner;
 import com.protohub.zygisk.runtime.RuntimeLogger;
+import com.protohub.zygisk.runtime.WeakIdentitySet;
 
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
@@ -37,8 +38,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
     private static final int MAX_REQUEST_BODY_BYTES = 64 * 1024;
     private static final int MAX_RESPONSE_BODY_BYTES = 128 * 1024;
 
-    private final Set<Object> attachedClients =
-            Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    private final WeakIdentitySet<Object> attachedClients = new WeakIdentitySet<>();
     private final CopyOnWriteArrayList<ObjectGraphScanner.RootProvider> rootProviders =
             new CopyOnWriteArrayList<>();
 

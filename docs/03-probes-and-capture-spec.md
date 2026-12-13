@@ -1,0 +1,256 @@
+# 03. 零 ART Hook 网络探测与精准冗余采集详尽规格
+
+本文档以仓库 `runtime/`、`probe/` 与 `capture/` 真实源码为依据，完整说明零 ART Hook 纯 Java 对象发现、责任链代理、多栈网络探测、热路径噪音过滤、精准冗余采样状态机、轻量页面上下文追踪、异步 NDJSON 轮转落盘以及后期脱敏扩展接口。
+
+---
+
+## 1. 纯 Java 对象发现与责任链代理基础
+
+### 1.1 有界对象图扫描器（`ObjectGraphScanner`）
+源码：[ObjectGraphScanner.java](../app/src/main/java/com/protohub/zygisk/runtime/ObjectGraphScanner.java)
+
+为避免在宿主进程内发生深度反射递归或遍历大对象导致的 CPU 抖动，扫描器采用**广度优先遍历（BFS）**并强制执行四项硬预算上限（`ObjectGraphScanner.ScanBudget`）：
+
+| 参数 | 默认常量 | 默认值 | 截断行为 |
+| --- | --- | ---: | --- |
+| 最大遍历深度 | `DEFAULT_MAX_DEPTH` | `4` | 达到 `depth >= maxDepth` 时停止向下展开子字段 |
+| 最大访问节点数 | `DEFAULT_MAX_NODES` | `256` | 访问计数达上限立即终止；入队阶段同时以 `visited.size() < maxNodes * 2` 限流 |
+| 最大命中结果数 | `DEFAULT_MAX_MATCHES` | `16` | 收集满命中即早停 |
+| 最大墙钟耗时 | `DEFAULT_MAX_TIME_MS` | `50 ms` | 每出队节点检查 `System.nanoTime() - startNs >= maxTimeNanos` |
+
+关键防护机制：
+- **对象身份去重防环**：使用 `IdentityHashMap<Object, Boolean>` 记录已访问实例，避免循环引用死循环。
+- **叶节点跳过（`isLeafType`）**：跳过原始类型、枚举、`String`、`Class`、`Boolean`、`Character`、`Number`、`Reference`、`java.lang.ClassLoader*`、`java.lang.Thread*`，以及全部 `static` 与原始类型字段。
+- **容器支持**：自动展开数组、集合与 `Map`（仅展开值并记录路径片段如 `.field`、`[idx]`、`{key}`）。
+- **自定义根节点扩展**：提供 `ObjectGraphScanner.RootProvider` 接口，允许插件或探测器补充额外根节点（如特定 DI 容器或静态持有类）。
+
+### 1.2 纯 Java 动态代理与原子替换（`ChainProxySupport`）
+源码：[ChainProxySupport.java](../app/src/main/java/com/protohub/zygisk/runtime/ChainProxySupport.java)
+
+- **全接口收集（`collectAllInterfaces`）**：沿类继承链及接口父链向上递归收集全部运行时接口（深度上限 `MAX_INTERFACE_TRAVERSAL_DEPTH = 16`），确保生成的 JDK `Proxy` 满足宿主 `instanceof` 检查与接口方法调用。
+- **标准 `Object` 方法语义**：透传 `equals`（支持拆包对比）、`hashCode`、`toString`；通过内部标记接口与 `isManagedProxy(Object)` 实现幂等防重复挂载。
+- **透明异常传播**：统一捕获并解包 `InvocationTargetException`，将真实业务异常原样抛回宿主调用方。
+- **线程安全列表修改**：
+  - `replaceWithCopyOnWriteList(...)`：先同步快照原 `List`，对匹配元素构造代理；若字段类型兼容 `CopyOnWriteArrayList`（如 `List` 接口字段），直接原子替换整个字段引用避免 `ConcurrentModificationException`；若字段声明为具体 `LinkedList`/`ArrayList`，回退至同步原地 `List.set`。
+  - `appendWithCopyOnWriteList(...)`：兼容宿主返回不可变列表（如 `Collections.unmodifiableList`）的场景，通过 `CopyOnWriteArrayList` 原子替换并追加观测拦截器。
+
+### 1.3 弱引用身份登记（`WeakIdentitySet`）
+源码：[WeakIdentitySet.java](../app/src/main/java/com/protohub/zygisk/runtime/WeakIdentitySet.java)
+
+所有探测器登记「已挂载的宿主网络客户端或过滤链管理器」时，统一使用线程安全的 `WeakIdentitySet<T>`（基于 `WeakReference` + `ReferenceQueue` + `System.identityHashCode` 与 `==` 对象身份比较），绝不以强引用滞留宿主重建或销毁的旧客户端实例。
+
+---
+
+## 2. 多栈零 ART Hook 网络探测器（`probe/`）
+
+### 2.1 统一插件调度（`TrafficProbePlugin`）
+源码：[TrafficProbePlugin.java](../app/src/main/java/com/protohub/zygisk/probe/TrafficProbePlugin.java)
+
+`TrafficProbePlugin` 实现 `HostPlugin`（`PLUGIN_ID = "protohub.traffic.probe"`），默认内置注册于 `RuntimeBootstrap`，按固定顺序协调多栈探测器：
+
+1. **`RetrofitNetworkProbe`**（优先执行，将抽取出的底层 `OkHttpClient` 先登记到 `HostClientRegistry`）；
+2. **`OkHttpNetworkProbe`**（消费已登记客户端并补扫 `Application` 及自定义 `RootProvider`）；
+3. **`MtopNetworkProbe`**（扫描 `Mtop.instanceMap` 并挂载过滤链代理）；
+4. 通过 `registerProbe(NetworkProbe)` 开放运行时追加新框架探测器（如 `HttpGroup` 或私有客户端栈）。
+
+**有限次低频延迟重扫**：
+- 首次 `onAttach` 立即执行一次有界扫描，随后启动后台守护线程 `protohub-probe-rescan`，按默认延迟序列 `DEFAULT_RESCAN_DELAYS_MS = {1500, 3000, 6000, 10000}`（单位 `ms`，总跨度 20.5 秒）共补扫 4 轮以捕获延迟初始化的懒加载客户端，结束后线程直接退出，稳态零轮询。
+- 若 `RuntimeBootstrap` 观察到宿主多阶段壳替换 `Application`，回调 `onApplicationReplaced` 重新绑定 `PageContextTracker` 并补扫一次。
+- `onDetach()` 中断重扫线程、卸载页面监听、以 `1000 ms` 超时刷盘关闭 `CapturePipeline` 并清空 `HostClientRegistry`。
+
+### 2.2 OkHttp 责任链探测器（`OkHttpNetworkProbe`）
+源码：[OkHttpNetworkProbe.java](../app/src/main/java/com/protohub/zygisk/probe/OkHttpNetworkProbe.java)
+
+- **客户端识别（`isOkHttpClient`）**：匹配精确类名 `okhttp3.OkHttpClient`，或按结构特征匹配（存在 `List` 类型实例字段 `interceptors` 且含单参 `newCall` 方法），兼容阴影打包与测试替身。
+- **拦截器接口解析（`resolveInterceptorInterface`）**：依次探测同包/内部类 `Interceptor` -> 标准 `okhttp3.Interceptor` -> 现有 `interceptors` 列表中含单参 `intercept` 方法的接口。
+- **挂载方式**：使用 `ChainProxySupport.appendWithCopyOnWriteList` 追加动态代理拦截器，并用 `WeakIdentitySet` 防止同一客户端重复挂载。
+- **热路径预过滤与非破坏读体**：
+  1. 在读取任何请求体之前，先调用 `pipeline.shouldSkipRequest(method, url, reqContentType, reqContentLength)`，命中噪音时直接 `chain.proceed(request)` 返回，零正文克隆、零 `CaptureRecord` 分配。
+  2. 请求体读取上限 `MAX_REQUEST_BODY_BYTES = 64 KiB`：先检查 `RequestBody.isOneShot()`，若为流式单次上传则跳过读取以免破坏上传流；标准 OkHttp 经 `okio.Buffer` + `writeTo(BufferedSink)` 读取，并兼容 `OutputStream` / `asString` 回退。
+  3. 响应体读取上限 `MAX_RESPONSE_BODY_BYTES = 128 KiB`：先调用 `pipeline.shouldSkipResponse(respContentType, respContentLength)`，随后严格使用 **`Response.peekBody(MAX_RESPONSE_BODY_BYTES + 1)`** 克隆前部字节，绝不消费宿主原始 `ResponseBody` 流。
+  4. 下游网络请求抛出异常时，记录 `statusCode = 0`、`error` 摘要与耗时后**原样重抛异常**；观测逻辑自身异常全部内部吞掉，绝不影响宿主正常业务。
+
+### 2.3 Retrofit 探测器（`RetrofitNetworkProbe`）
+源码：[RetrofitNetworkProbe.java](../app/src/main/java/com/protohub/zygisk/probe/RetrofitNetworkProbe.java)
+
+- **标准与 R8 混淆双识别（`isRetrofitLike`）**：匹配 `retrofit2.Retrofit`，或排除 `java.*`/`javax.*`/`android.*` 与 `OkHttpClient` 后，检查实例是否同时具备三类字段特征：
+  1. 任意 `Map` 类型字段（`serviceMethodCache`）；
+  2. URL 类字段（`java.net.URL`、`http(s)://` 字符串、类名以 `HttpUrl` 结尾，或 `toString()` 为 `http(s)://` 且含 `host()`/`url()` 方法的混淆 `HttpUrl`）；
+  3. `Call.Factory` 类字段（`OkHttpClient`、继承 `okhttp3.Call$Factory`，或含单参 `newCall` 方法的对象）。
+- **联动 OkHttp**：将发现的 Retrofit 实例按 `baseUrl` 作为 `tag` 弱引用登记至 `HostClientRegistry.ClientType.RETROFIT`，同时向下最多解包 2 层 `callFactory` 包装器提取底层 `OkHttpClient` 并直接交由 `OkHttpNetworkProbe.attachClient(...)` 挂载。
+
+### 2.4 MTOP 责任链探测器（`MtopNetworkProbe`）
+源码：[MtopNetworkProbe.java](../app/src/main/java/com/protohub/zygisk/probe/MtopNetworkProbe.java)
+
+- **实例发现（`discoverLiveMtopInstances`）**：反射读取 `mtopsdk.mtop.intf.Mtop` 静态字段 `instanceMap`（无该字段名时兜底遍历全部静态 `Map` 字段），结合 `HostClientRegistry` 已有 `MTOP` 条目汇总存活实例。
+- **责任链挂载**：沿 `Mtop -> MtopConfig (getMtopConfig / mtopConfig) -> FilterManager (filterManager / *FilterManager)` 定位 `beforeFilters` 与 `afterFilters`（字段名与 `doBefore`/`doAfter` 方法特征双路匹配），选中 `ExecuteCallBeforeFilter` 与 `ExecuteCallbackAfterFilter`，通过 `ChainProxySupport.replaceWithCopyOnWriteList` 包装为全接口只读代理（完整透传 `getName()` 与原返回值）。
+- **耗时关联与无泄漏**：以 `Collections.synchronizedMap(new WeakHashMap<>())` 记录 `MtopContext -> startNs`，`doAfter` 完成时取出计算耗时并移除；将 `apiName`/`version` 合成 `mtop://mtop.<instanceKey>/<apiName>/<version>`，读取 `requestBody`、`bytedata`/`getDataJsonObject`（上限 `MAX_BODY_CHARS = 128 KiB`）、状态码与头部后提交 `CapturePipeline`。
+
+---
+
+## 3. 精准冗余与低功耗采集管线（`capture/`）
+
+完整流转链路：
+
+```text
+网络回调线程 ──► TrafficNoiseFilter (热路径 O(1) 预过滤)
+                      │ 未过滤
+                      ▼
+                 CapturePipeline.submit()
+                      ├── 补齐 URL 解析与 PageContextTracker 前台页面上下文
+                      ├── PreciseRedundancySampler (跨层去重 + 精准冗余采样 + 计数抑制)
+                      ├── CaptureRecordProcessor (初期 PASSTHROUGH；后期脱敏扩展口)
+                      └── RotatingNdjsonWriter.offer() (非阻塞有界入队)
+                                │
+                                ▼ (后台单线程 protohub-ndjson-writer 休眠唤醒批量落盘)
+                      宿主私有目录/protohub_captures/capture-<ts>-<seq>.jsonl
+```
+
+### 3.1 热路径噪音过滤器（`TrafficNoiseFilter`）
+源码：[TrafficNoiseFilter.java](../app/src/main/java/com/protohub/zygisk/capture/TrafficNoiseFilter.java)
+
+全程零正则匹配，按极低开销顺序判断并分类计数：
+- **默认体积上限**：`DEFAULT_MAX_REQUEST_BYTES = 256 KiB`，`DEFAULT_MAX_RESPONSE_BYTES = 512 KiB`。
+- **请求预过滤（`shouldSkipRequest`）**：
+  1. 跳过空 URL、`HEAD`/`OPTIONS` 预检请求；
+  2. 跳过 `contentLength > maxRequestBytes` 的超限请求与二进制/前端静态 `Content-Type`（`image/*`、`video/*`、`audio/*`、`font/*`、`application/octet-stream`、`application/wasm`、`application/pdf`、`application/zip`、`application/gzip`、`application/vnd.android.package-archive`、`text/css`、`application/javascript`、`text/javascript`）；
+  3. 跳过静态后缀路径（图片 `.png/.jpg/.webp/.avif/.heic` 等、音视频 `.mp4/.m4s/.m3u8/.mp3` 等、字体 `.woff/.woff2/.ttf` 等、前端脚本样式 `.css/.js/.mjs/.wasm`、压缩包/安装包 `.apk/.so/.dex/.zip/.pdf` 等）；
+  4. 跳过常见埋点域名子串（`umeng.com`、`bugly.qq.com`、`sentry.io`、`crashlytics.com`、`doubleclick.net`、`googlesyndication.com`、`app-measurement.com`、`adash`、`amdc.`、`log-api.`、`metrics.`、`telemetry.`）与埋点/心跳路径段（`/log`、`/logs`、`/report`、`/beacon`、`/heartbeat`、`/ping`、`/metrics`、`/stat`、`/stats`、`/track`、`/tracking`、`/telemetry`、`/analytics`、`/crash`、`/apm`、`/monitor`、`/collect`、`/eventlog`、`/buried`、`/trace/report`）。
+- **响应预过滤（`shouldSkipResponse`）**：跳过超限响应体或二进制/静态前端 `Content-Type`。
+
+### 3.2 端点归一化与 JSON 结构指纹（`EndpointNormalizer`）
+源码：[EndpointNormalizer.java](../app/src/main/java/com/protohub/zygisk/capture/EndpointNormalizer.java)
+
+- **路径模板归一化（`normalizePath`）**：按 `/` 切分段并替换为稳定占位符：
+  - 全数字段 -> `{id}`；
+  - 标准 36 位 UUID -> `{uuid}`；
+  - 长度 ≥ 16、仅含字母/数字/`-`/`_` 且至少含 4 个数字、字母与数字合计 ≥ 12 的不透明令牌 -> `{token}`（要求含数字避免误伤长英文业务词如 `recommendations_list`）。
+- **端点键（`buildEndpointKey`）**：`<METHOD> <lower_host><normalized_path>`（例如 `GET api.example.com/v1/notes/{id}`）。
+- **有界 JSON 结构指纹（`computeStructureFingerprint`）**：
+  - 采用手写无递归失控风险的 `JsonShapeWalker`（深度上限 `MAX_JSON_FINGERPRINT_DEPTH = 6`、Token 上限 `MAX_JSON_FINGERPRINT_TOKENS = 256`、数组最多采样前 4 个元素去重合并）；
+  - 忽略标量具体值，仅按字典序记录对象键集合与值类型标记（`S`/`#`/`B`/`N`/`{...}`/`[...]`），再用 **FNV-1a 64-bit** 哈希输出 `json:<16位小写十六进制>`；非 JSON 按内容类型返回 `empty` / `xml` / `text` / `raw`。
+
+### 3.3 精准冗余采样器（`PreciseRedundancySampler`）
+源码：[PreciseRedundancySampler.java](../app/src/main/java/com/protohub/zygisk/capture/PreciseRedundancySampler.java)
+
+默认配置（`PreciseRedundancySampler.Config.defaults()`）：
+
+| 参数 | 默认值 | 说明 |
+| --- | ---: | --- |
+| `maxGroups` | `128` | 访问序 LRU 分组上限，防止长尾 URL 无限膨胀内存 |
+| `maxNormalSamplesPerGroup` | `3` | 每个端点参数组合保留的正常 2xx 对照样本上限 |
+| `maxErrorSamplesPerGroup` | `2` | 独立错误预留槽位上限（不与正常槽位竞争） |
+| `maxVariantSamplesPerGroup` | `2` | 独立响应结构变体预留槽位上限（不与正常槽位竞争） |
+| `crossLayerDedupCapacity` | `128` | 跨层去重缓存容量 |
+| `crossLayerDedupWindowMs` | `1500 ms` | 跨层重复观测判定时间窗 |
+
+**判定状态机（`evaluate(CaptureRecord)`）**：
+1. **构造键**：
+   - `groupKey = endpointKey + "|" + sortedParamKeysSignature(queryParams)`
+   - `inputSig = fnv1a64Hex(queryParams + "|" + requestBody)`
+   - `crossLayerKey = method + "|" + host + "|" + path + "|" + inputSig + "|" + statusCode`
+2. **跨层去重**：若 `crossLayerKey` 在 `1500 ms` 内已记录，直接拒绝并返回 `DROP_CROSS_LAYER_DUP`（顺带清理队首过期条目）。
+3. **非 2xx / 异常预留通道**：若 `statusCode < 200 || statusCode >= 300 || !error.isEmpty()`：
+   - 以 `errorKey = statusCode + "|" + schemaFp + "|" + error` 去重，重复则抑制计数并返回 `DROP_DUPLICATE_INPUT`；
+   - 未超 `maxErrorSamplesPerGroup` 则放行返回 **`ACCEPT_ERROR_RESERVE`**，否则 `DROP_BUDGET_FULL`。
+4. **正常 2xx 新结构变体预留通道**：若该组已有成功样本且当前 `schemaFp` 为新结构：
+   - 未超 `maxVariantSamplesPerGroup` 则即使正常槽位已满也放行返回 **`ACCEPT_VARIANT_RESERVE`**，捕捉动态字段扩展或业务切换分支。
+5. **正常 2xx 对照与重复抑制**：
+   - 以 `inputSig + "|" + schemaFp` 判重，相同输入与结构直接抑制并累计 `pendingSuppressed`，返回 `DROP_DUPLICATE_INPUT`；
+   - 有输入差异且未超 `maxNormalSamplesPerGroup` 时，首条返回 **`ACCEPT_INITIAL`**，后续返回 **`ACCEPT_CONTRAST`**，并将累计抑制数附着在 `duplicate_suppressed_count` 字段写出后清零；超限则返回 `DROP_BUDGET_FULL`。
+
+### 3.4 轻量页面上下文追踪（`PageContextTracker`）
+源码：[PageContextTracker.java](../app/src/main/java/com/protohub/zygisk/capture/PageContextTracker.java)
+
+通过 `Application.registerActivityLifecycleCallbacks` 仅监听 `onActivityResumed`（及冷启未就绪时的首个 `onActivityCreated`），写入两个 `volatile` 字段（`currentActivityName`、`lastTransitionMs`），主线程零 View 树遍历、零额外分配。采集记录通过 `snapshot(record.timestampMs)` 附上 `page_activity` 与相对切页偏移 `page_offset_ms`。
+
+---
+
+## 4. 原始 NDJSON 轮转落盘与字段 Schema
+
+### 4.1 异步轮转写盘器（`RotatingNdjsonWriter`）
+源码：[RotatingNdjsonWriter.java](../app/src/main/java/com/protohub/zygisk/capture/RotatingNdjsonWriter.java)
+
+- **默认目录解析（`resolveDefaultCaptureDir`）**：优先 `<externalFilesDir>/protohub_captures`（通常为 `/sdcard/Android/data/<pkg>/files/protohub_captures`），不可用时回退 `<filesDir>/protohub_captures`（`/data/data/<pkg>/files/protohub_captures`），无需申请额外存储权限。
+- **默认配额常量**：
+  - `DEFAULT_QUEUE_CAPACITY = 256`（`ArrayBlockingQueue`，队列满时非阻塞丢弃并累加 `droppedQueueFull`）
+  - `DEFAULT_MAX_FILE_BYTES = 512 KiB`（单分片软硬上限，写入前/后超限自动切分）
+  - `DEFAULT_MAX_TOTAL_BYTES = 8 MiB`（目录总字节上限）
+  - `DEFAULT_MAX_FILES = 32`（目录最大分片数）
+- **线程与休眠策略**：首次 `offer` 惰性拉起单个 `Thread.MIN_PRIORITY` 守护线程 `protohub-ndjson-writer`，空闲时阻塞在 `queue.take()` 零 CPU 唤醒；有数据时每批最多 `drainTo(batch, 31)` 合并写入并 `flush`。
+- **分片命名与淘汰**：分片文件名为 `capture-%013d-%04d.jsonl`（毫秒时间戳 + 单调序号），按字典序即时间序排序，超过 `maxTotalBytes` 或 `maxFiles` 时自动删除最旧非活跃分片。
+
+### 4.2 NDJSON 逐字段 Schema 表（`CaptureRecord.toJsonLine()`）
+源码：[CaptureRecord.java](../app/src/main/java/com/protohub/zygisk/capture/CaptureRecord.java)
+
+每一行为严格符合 RFC 8259 的单行 JSON 对象，包含 27 个固定字段：
+
+| 字段名 | JSON 类型 | 说明 |
+| --- | --- | --- |
+| `timestamp_ms` | integer | 请求发起时的 Unix 毫秒时间戳 |
+| `process_name` | string | 目标进程名（如 `com.example.app`） |
+| `package_name` | string | 目标应用包名 |
+| `stack` | string | 捕获来源网络栈（`okhttp` / `mtop` 等） |
+| `method` | string | 请求方法（`GET` / `POST` / `MTOP` 等） |
+| `url` | string | 完整原始请求 URL（或 MTOP 合成地址 `mtop://...`） |
+| `host` | string | 小写主机名 |
+| `path` | string | 原始请求路径（不含 query） |
+| `normalized_path` | string | 归一化路径模板（含 `{id}`/`{uuid}`/`{token}`） |
+| `endpoint_key` | string | 端点聚合键 `<METHOD> <host><normalized_path>` |
+| `query_params` | object (`string -> string[]`) | 解码后的多值查询参数映射 |
+| `request_headers` | object (`string -> string`) | 原始请求头键值对 |
+| `request_content_type` | string | 请求正文 `Content-Type` |
+| `request_body` | string | 原始请求正文文本（OkHttp 默认上限 64 KiB） |
+| `request_body_truncated` | boolean | 请求体是否因超长被截断 |
+| `status_code` | integer | HTTP/MTOP 状态码；网络异常时为 `0` |
+| `response_headers` | object (`string -> string`) | 原始响应头键值对 |
+| `response_content_type` | string | 响应正文 `Content-Type` |
+| `response_body` | string | 原始响应正文文本（默认上限 128 KiB） |
+| `response_body_truncated` | boolean | 响应体是否因超长被截断 |
+| `duration_ms` | integer | 请求端到端耗时（毫秒） |
+| `error` | string | 异常类型与消息摘要；正常响应为空串 |
+| `page_activity` | string | 请求发起时最近前台 Activity 全限定类名 |
+| `page_offset_ms` | integer | 请求相对最近切页的毫秒偏移；未知为 `-1` |
+| `schema_fingerprint` | string | 响应结构指纹（如 `json:a1b2c3d4e5f60708`） |
+| `sample_reason` | string | 采样放行原因（`ACCEPT_INITIAL` / `ACCEPT_CONTRAST` / `ACCEPT_ERROR_RESERVE` / `ACCEPT_VARIANT_RESERVE`） |
+| `duplicate_suppressed_count` | integer | 本条写出前同分组累计抑制的重复请求次数 |
+
+**真实样例行（格式化展示，实际落盘为单行）**：
+
+```json
+{
+  "timestamp_ms": 1735689601200,
+  "process_name": "com.example.shop",
+  "package_name": "com.example.shop",
+  "stack": "okhttp",
+  "method": "GET",
+  "url": "https://api.example.com/v1/items/10086?page=1&sort=hot",
+  "host": "api.example.com",
+  "path": "/v1/items/10086",
+  "normalized_path": "/v1/items/{id}",
+  "endpoint_key": "GET api.example.com/v1/items/{id}",
+  "query_params": {"page": ["1"], "sort": ["hot"]},
+  "request_headers": {"User-Agent": "ShopApp/9.0", "X-Session": "raw-demo-token"},
+  "request_content_type": "",
+  "request_body": "",
+  "request_body_truncated": false,
+  "status_code": 200,
+  "response_headers": {"Content-Type": "application/json; charset=utf-8"},
+  "response_content_type": "application/json; charset=utf-8",
+  "response_body": "{\"code\":0,\"data\":{\"id\":10086,\"title\":\"Keyboard\",\"has_more\":true}}",
+  "response_body_truncated": false,
+  "duration_ms": 42,
+  "error": "",
+  "page_activity": "com.example.shop.ui.ItemListActivity",
+  "page_offset_ms": 380,
+  "schema_fingerprint": "json:4f91a0e32d18c7b1",
+  "sample_reason": "ACCEPT_INITIAL",
+  "duplicate_suppressed_count": 0
+}
+```
+
+### 4.3 初期原始保留与后期脱敏扩展口（`CaptureRecordProcessor`）
+源码：[CaptureRecordProcessor.java](../app/src/main/java/com/protohub/zygisk/capture/CaptureRecordProcessor.java)
+
+- 初期 Demo 阶段，`TrafficProbePlugin` 默认传入 **`CaptureRecordProcessor.PASSTHROUGH`**，原样保留完整原始报文便于下游无损蒸馏协议。
+- 后期引入脱敏与敏感域过滤时，只需实现函数式接口 `CaptureRecord process(CaptureRecord record)`（返回改写后的脱敏记录，或返回 `null` 直接丢弃认证/支付/私信等敏感域记录，计数计入 `CapturePipeline.getDroppedByProcessor()`）并在构造 `TrafficProbePlugin` 时注入，无需改动采集器与写盘器代码。

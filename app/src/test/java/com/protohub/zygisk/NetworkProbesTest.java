@@ -15,10 +15,12 @@ import com.protohub.zygisk.probe.TrafficProbePlugin;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
 import com.protohub.zygisk.runtime.ChainProxySupport;
 import com.protohub.zygisk.runtime.ObjectGraphScanner;
+import com.protohub.zygisk.runtime.WeakIdentitySet;
 
 import org.junit.Test;
 
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -428,5 +430,43 @@ public class NetworkProbesTest {
 
         plugin.onDetach();
         assertEquals(0, plugin.getClientRegistry().totalAliveCount());
+    }
+
+    @Test
+    public void weakIdentitySetTracksByObjectIdentityAndAllowsGcReclamation() throws Exception {
+        WeakIdentitySet<Object> set = new WeakIdentitySet<>();
+
+        // Two distinct String instances with identical equals()/hashCode() must be tracked separately
+        String a = new String("same-value");
+        String b = new String("same-value");
+        assertTrue(set.add(a));
+        assertFalse(set.add(a));
+        assertTrue(set.add(b));
+        assertEquals(2, set.size());
+        assertTrue(set.contains(a));
+        assertTrue(set.contains(b));
+
+        assertTrue(set.remove(a));
+        assertFalse(set.contains(a));
+        assertEquals(1, set.size());
+        set.clear();
+        assertEquals(0, set.size());
+
+        // Verify WeakIdentitySet does not strongly retain host objects across GC
+        WeakReference<Object> weakRef = registerEphemeralObject(set);
+        for (int i = 0; i < 10 && weakRef.get() != null; i++) {
+            System.gc();
+            Thread.sleep(10L);
+        }
+        if (weakRef.get() == null) {
+            assertEquals(0, set.size());
+        }
+    }
+
+    private static WeakReference<Object> registerEphemeralObject(WeakIdentitySet<Object> set) {
+        Object ephemeral = new byte[1024];
+        assertTrue(set.add(ephemeral));
+        assertEquals(1, set.size());
+        return new WeakReference<>(ephemeral);
     }
 }

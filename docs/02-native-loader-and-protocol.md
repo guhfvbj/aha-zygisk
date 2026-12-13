@@ -1,0 +1,175 @@
+# 02. Native Zygisk 加载器与 Companion 协议详尽规格
+
+本文档以 [scope.hpp](../app/src/main/cpp/scope.hpp)、[zygisk_entry.cpp](../app/src/main/cpp/zygisk_entry.cpp)、[CMakeLists.txt](../app/src/main/cpp/CMakeLists.txt)、[ZygiskEntry.java](../app/src/main/java/com/protohub/zygisk/ZygiskEntry.java) 以及 [customize.sh](../zygisk-module/customize.sh) / [action.sh](../zygisk-module/action.sh) 真实实现为唯一依据，完整定义 Native 加载底座、白名单语法、Companion 二进制协议、`sealed memfd` 校验、JNI 移交与原子热发布规格。
+
+---
+
+## 1. 编译与链接约束（`CMakeLists.txt`）
+
+产物：`libprotohub_zygisk.so`（打包至刷机包 `zygisk/arm64-v8a.so` 与 `zygisk/armeabi-v7a.so`）。
+
+| 维度 | 配置值 | 工程目的 |
+| --- | --- | --- |
+| 语言标准 | `cxx_std_17`（`-std=c++17`） | 现代 C++ 类型安全与 `static_assert` |
+| C++ 运行时 | `-DANDROID_STL=none`、`-fno-exceptions`、`-fno-rtti`、`-fno-threadsafe-statics` | 零 STL 体积开销、避免动态库卸载时的异常表/全局析构残留 |
+| 符号可见性 | `-fvisibility=hidden -fvisibility-inlines-hidden` | 仅导出 `zygisk.hpp` 声明的 `zygisk_module_entry` 与 `zygisk_companion_entry` |
+| 链接选项 | `-Wl,--no-undefined -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384` | 严格未定义符号检查、裁剪死代码、适配 Android 15–17 16KB 内存页对齐 |
+| 外部链接库 | 仅 `${LOG_LIB}`（`liblog.so`）与系统 `libc.so` | 极简依赖面，不引入额外动态库 |
+| Zygisk API 版本 | `ZYGISK_API_VERSION = 5`（官方 [zygisk.hpp](../app/src/main/cpp/zygisk.hpp) 原样复用） | 兼容 Zygisk Next、ReZygisk、Magisk Zygisk、APatch |
+
+---
+
+## 2. `scope.conf` 严格语法规则（`scope.hpp`）
+
+白名单解析逻辑抽离于无外部依赖的 `namespace protohub`（[scope.hpp](../app/src/main/cpp/scope.hpp)），并配有离线宿主机单测 [scope_test.cpp](../app/src/test/cpp/scope_test.cpp)。
+
+### 2.1 容量常量
+- `kMaxProcessNameLen = 255`（单条进程名最大字节数）
+- `kMaxScopeBytes = 64 * 1024`（`scope.conf` 最大文件体积 `64 KiB`）
+- `kMaxScopeEntries = 256`（最多允许配置的进程条目数）
+
+### 2.2 进程名合法性判定（`protohub::validProcessName(const char *name, size_t size)`）
+1. 必须满足 `name != nullptr && 1 <= size <= 255`。
+2. 进程名由 **包名段** 与 **可选 `:suffix` 私有进程后缀** 组成（等价正则见 `action.sh`）：
+   ```regex
+   ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+(:[a-zA-Z0-9_][a-zA-Z0-9_.]*)?$
+   ```
+   - **包名部分**：至少包含一个 `.`（`hasDot == true`）；每一段必须以 ASCII 字母（`a-z` / `A-Z`）开头，其余字符仅允许 `a-z`、`A-Z`、`0-9`、`_`。
+   - **`:suffix` 部分（可选）**：冒号后第一字符必须为 `a-z`、`A-Z`、`0-9`、`_`（不能为 `.` 或空），后续字符允许字母、数字、`_` 与 `.`。
+   - 不能以 `.` 或 `:` 结尾（`!first`）。
+
+### 2.3 文件解析与全有或全无语义（`protohub::parseScope`）
+- 预处理：拒绝 `len > kMaxScopeBytes` 或文件内含空字节 `\0`（`memchr(buf, '\0', len) != nullptr`）。
+- 逐行处理：按 `\n` 切分；截断第一个 `#` 及其后注释内容；剔除行首尾空白字符（`' '`, `'\t'`, `'\r'`, `'\v'`, `'\f'`）；忽略空行。
+- **全有或全无发布（Fail-Closed）**：只要任意一行超过 `kMaxScopeEntries` 上限或未通过 `validProcessName`，`parseScope` 返回 `false` 且将 `count` 置 `0`；在文件元数据变化前，该畸形 `scope.conf` 不会准入任何进程，防止配置写坏时误加载无关应用。
+
+### 2.4 合法与非法边界示例（与 `scope_test.cpp` 对齐）
+
+| 输入 | 结果 | 原因 |
+| --- | --- | --- |
+| `com.example.demo` | 合法 | 标准主进程名 |
+| `com.example.demo:worker_2` | 合法 | 带合法私有后缀的进程名 |
+| `\tcom.example.demo  # app` | 合法 | 自动去除行内注释与首尾空白 |
+| `a` | 非法 | 缺少 `.` 分隔符 |
+| `a.b:` / `a.b:.` / `a.b::x` / `a.b:/x` | 非法 | 冒号后缀为空、以点开头、含非法字符或双冒号 |
+| `a..b` / `.a.b` | 非法 | 空包段或首段为空 |
+| `com.example.*` / `a.b c.d` | 非法 | `scope.conf` 仅接受精确进程名，禁止通配符与空格 |
+| 文件内含 `\0` 字节或 > 256 条 | 整份拒绝（`count = 0`） | 防止截断注入或超限配置 |
+
+---
+
+## 3. Root Companion 单真源与快照读取机制
+
+### 3.1 唯一真源路径（活跃目录）
+Companion 仅读取已发布的活跃模块目录，**绝不读取**未生效的 `modules_update` 暂存目录（防止原生 ABI 变更尚未重启时错配新版 DEX 或遮蔽用户手工编辑的活跃 `scope.conf`）：
+
+| 常量名 | 绝对路径 |
+| --- | --- |
+| `kDisablePath` | `/data/adb/modules/protohub_zygisk/disable` |
+| `kRemovePath` | `/data/adb/modules/protohub_zygisk/remove` |
+| `kScopePath` | `/data/adb/modules/protohub_zygisk/scope.conf` |
+| `kDexPath` | `/data/adb/modules/protohub_zygisk/dex/classes.dex` |
+
+- `moduleEnabled()` 通过 `lstat(kDisablePath)` 与 `lstat(kRemovePath)` 验证两者均返回 `-1` 且 `errno == ENOENT`；若存在禁用/卸载标记或发生权限异常，直接视为禁用。
+
+### 3.2 `readSnapshot(path, expected)` 双 `stat` 一致性读取
+为避免在文件正被替换或写入中途读到半截内容并缓存到旧 `stat` 键下，`readSnapshot` 遵循以下严格步骤：
+1. 调用 `open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)` 拒绝符号链接与阻塞 FIFO；
+2. 读前 `fstat(fd, &observed)`，验证 `S_ISREG(observed.st_mode)` 且 `sameFile(expected, observed)`；
+3. 按 `expected.st_size + 1` 分配缓冲区并调用 `readFileExact` 读满全量字节；
+4. 读后再次校验 `fstat(fd, &observed)` 与 `lstat(path, &observed)` 均与 `expected` 满足 `sameFile`（同时比对 `st_dev`、`st_ino`、`st_size`、`st_mtim.{tv_sec, tv_nsec}` 与 `st_ctim.{tv_sec, tv_nsec}`）；任一不匹配则丢弃缓冲返回 `nullptr`。
+
+### 3.3 空作用域自动回收 DEX 缓存
+在 `isProcessScopedInCompanion(procName)` 中：
+- 记录刷新前 `previouslyActive = (cache.count > 0)`；
+- 若刷新后 `cache.count == 0`（用户清空了 `scope.conf` 或禁用了模块），在释放 `g_scope_cache.mu` 后再加锁 `g_dex_cache.mu`，主动 `close(g_dex_cache.mfd)` 并将 `g_dex_cache.mfd` 置 `-1`，立即释放 Companion 中封存的匿名内存页。
+
+---
+
+## 4. Companion 二进制通信协议
+
+通信通道为 Zygisk 提供的 ABI 感知 Unix Domain Socket（`api_->connectCompanion()`），客户端与服务端均通过 `setSocketTimeoutMs(fd, 1000)` 设置 `SO_RCVTIMEO` 与 `SO_SNDTIMEO` 为 `1000 ms`，所有写操作均带 `MSG_NOSIGNAL` 防止 `SIGPIPE`。
+
+### 4.1 请求帧（Client -> Companion）
+
+```text
+Offset  Size (bytes)  Field                 Value / Constraint
+------  ------------  --------------------  ------------------------------------------
+0       4             magic (uint32_t)      0x50485A53u ("PHZS", host endianness)
+4       4             nameLen (uint32_t)    1 .. 255 (字节长度，不含 NUL 终止符)
+8       nameLen       procName (UTF-8)      严格通过 protohub::validProcessName 校验
+```
+
+`static_assert(sizeof(CompanionRequestHeader) == 8 && sizeof(CompanionReply) == 8);`
+
+### 4.2 响应帧（Companion -> Client，`sendmsg` / `recvmsg`）
+
+```text
+Offset  Size (bytes)  Field                 Value
+------  ------------  --------------------  ------------------------------------------
+0       4             size (uint32_t)       DEX 字节数（仅 mode == 2 时 > 0）
+4       4             mode (uint32_t)       0 = kReplyModeError
+                                            1 = kReplyModeNotScoped
+                                            2 = kReplyModeMemfd（附带 1 个 SCM_RIGHTS fd）
+```
+
+### 4.3 `SCM_RIGHTS` 描述符校验与泄漏防护
+- 接收侧 `recvReplyWithFd` 使用 `recvmsg(sock, &msg, MSG_CMSG_CLOEXEC)`：
+  - 验证 `recvd == sizeof(CompanionReply)` 且 `(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) == 0`；
+  - 遍历全部控制消息，若出现多余 FD 立即 `close(fd)` 并将结果标为无效，防止描述符泄漏。
+- 校验收到的 `recvFd`：
+  1. `reply.mode == kReplyModeMemfd` 且 `0 < reply.size <= 16 MiB`；
+  2. `fcntl(recvFd, F_GET_SEALS)` 返回值包含全部 `kRequiredSeals`（`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL`），确保收到的确是不可变匿名内存文件；
+  3. `fstat(recvFd, &st)` 为常规文件且 `st.st_size == reply.size`；
+  4. `mmap(nullptr, reply.size, PROT_READ, MAP_PRIVATE, recvFd, 0)` 后**立即无条件 `close(recvFd)`**，保证跨越 `preAppSpecialize` 返回时进程 FD 表零新增；
+  5. 校验 DEX 头部 8 字节 `isValidDexMagic`：`dex\n` + 3 位 ASCII 数字（如 `035`/`039`/`041`）+ `\0`。
+
+---
+
+## 5. Native 生命周期与 JNI 移交契约
+
+### 5.1 进程过滤与卸载策略
+- `preServerSpecialize`：无条件调用 `api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY)`，绝不驻留 `system_server`。
+- `preAppSpecialize(args)`：
+  1. 若 `args == nullptr`、`args->nice_name == nullptr` 或 `*(args->is_child_zygote) == JNI_TRUE`，立即 `DLCLOSE_MODULE_LIBRARY` 返回；
+  2. 凡用户显式写入活跃 `scope.conf` 的目标进程均正常进入 Companion 握手（**不做 denylist 拦截**）；
+  3. 若进程名未通过 `validProcessName` 或 Companion 返回非 `kReplyModeMemfd`，立即 `DLCLOSE_MODULE_LIBRARY` 返回。
+- `postAppSpecialize`：
+  1. 栈上构造 RAII `DlcloseGuard dlcloseGuard(api_)`，确保无论成功或任意异常退出路径均会调用 `api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY)` 卸载 `.so`；
+  2. 在 `LocalFrameGuard frame(env_, 64)` 保护下执行 `createJvmOwnedDirectBufferFromRaw`：
+     - 用 `env->NewDirectByteBuffer(srcPtr, len)` 包装只读 `mmap` 视图；
+     - 调用 `ByteBuffer.allocateDirect(len)` -> `dstBuf.put(srcView)` -> `dstBuf.rewind()` 完成零 Java `byte[]` 中间拷贝；
+     - 立即调用 `releaseDexMapping()` 执行 `munmap(dex_ptr_, dex_size_)`，在执行任何 Java 字节码前解除原 `memfd` 虚拟内存映射；
+  3. 实例化 `dalvik/system/InMemoryDexClassLoader(byteBuf, ClassLoader.getSystemClassLoader())`，加载 `com.protohub.zygisk.ZygiskEntry`；
+  4. 在 Native 可信帧中通过 `env_->ToReflectedMethod(atCls, curAppMid, JNI_TRUE)` 预解析 `android/app/ActivityThread#currentApplication()Landroid/app/Application;`；
+  5. 调用 Java 静态入口：
+     - 类名：`com.protohub.zygisk.ZygiskEntry`
+     - 方法名：`onZygiskLoad`
+     - JNI 签名：`(Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/reflect/Method;)V`
+
+### 5.2 `ZygiskEntry` 入口行为（[ZygiskEntry.java](../app/src/main/java/com/protohub/zygisk/ZygiskEntry.java)）
+- 幂等保护：`LOADED.compareAndSet(false, true)` 确保每进程至多初始化一次。
+- 强引用保活：将 `dexBuffer` 存入 `static volatile ByteBuffer keepAliveDexBuffer`。
+- `Application` 就绪等待（线程 `protohub-app-wait`）：
+  - 轮询 `resolveCurrentApplication()`（优先 `jniCurrentAppMethod.invoke(null)`，依次回退 `ActivityThread.currentApplication()`、`AppGlobals.getInitialApplication()`、`ActivityThread.mInitialApplication`），间隔 `150 ms`，上限 `200` 轮（`30 s`）；
+  - 通过 `isStubApplication(Application)` 识别常见多阶段壳/包装 `Application`（类名含 `stubapplication`、`proxyapplication`、`wrapperapplication`、`stubshell` 或前缀 `com.ali.mobisecenhance.`），给予 `30` 轮（约 `4.5 s`）替换宽限后再移交 `RuntimeBootstrap.start(app, loadedProcessName, app.getClassLoader())`。
+
+---
+
+## 6. 刷机安装、原子热更与只读诊断脚本
+
+### 6.1 `customize.sh` 原子发布逻辑
+1. **前置校验**：要求 `API >= 28`、`ARCH` 属于 `arm64`/`arm64-v8a`/`arm`/`armeabi-v7a`；验证 `dex/classes.dex`、`action.sh`、`module.prop`、`zygisk/arm64-v8a.so`、`zygisk/armeabi-v7a.so` 均为非空常规文件且非符号链接，且 `classes.dex <= 16777216` 字节（16 MiB）。
+2. **活跃 `scope.conf` 保护**：若活跃目录 `/data/adb/modules/protohub_zygisk/scope.conf` 已存在（即使是用户显式清空的空文件），拷贝覆盖到 `$MODPATH/scope.conf`，确保重启升级绝不抹除用户配置；`scope.conf` 权限固定设为 `0600`（root 独占）。
+3. **免重启热发布判定（`protohub_same_native`）**：
+   - 当且仅当活跃目录未禁用/未标记移除，且 `arm64-v8a.so` 与 `armeabi-v7a.so` 两个原生库的 64 位 SHA-256 哈希与新包**完全一致**时触发；
+   - `protohub_publish` 通过同目录 `mktemp "$_dst.tmp.XXXXXX"` -> `cp -f` -> `chmod` -> `mv -f` 原子替换 `dex/classes.dex`（`0644`）、`action.sh`（`0755`）、`module.prop`（`0644`），**绝不覆盖活跃 `scope.conf`**；
+   - 目标应用下次冷启动时 Companion 通过 `sameFile` 检测到新 `classes.dex` 的 `ino`/`mtime`/`ctime` 变更，自动重建 `sealed memfd`，实现免重启生效。
+4. **必须重启一次的场景**：首次安装、更新了 C++ 原生 `.so`、或模块处于禁用/重装状态时，须重启一次让 Zygisk 重新注册 `.so`。
+
+### 6.2 `action.sh` 只读诊断输出说明
+`action.sh` 设计为**严格只读诊断脚本**（不修改模块文件、不强杀应用），输出项包括：
+- 模块启用状态、活跃版本号（`module.prop`）与活跃 `classes.dex` 字节数；
+- 若存在 `modules_update/protohub_zygisk/scope.conf` 且与活跃副本内容不一致，提示用户在重启前核对；
+- 使用与 `scope.hpp` 同构的 `LC_ALL=C awk` 正则对活跃 `scope.conf` 做全量静态语法与容量（≤ 64 KiB / ≤ 256 条）校验；
+- 打印已配置条目数，并对每条配置进程执行 `pidof`，若运行中则输出 `pid` 及 `/proc/$PID/maps` 中 `protohub_zygisk` 映射计数（正常应恒为 `resident_so_maps=0`）。

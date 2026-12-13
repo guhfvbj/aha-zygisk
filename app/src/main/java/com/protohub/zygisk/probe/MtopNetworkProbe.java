@@ -6,17 +6,16 @@ import com.protohub.zygisk.capture.CaptureRecord;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
 import com.protohub.zygisk.runtime.ChainProxySupport;
 import com.protohub.zygisk.runtime.RuntimeLogger;
+import com.protohub.zygisk.runtime.WeakIdentitySet;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.WeakHashMap;
 
 /**
@@ -33,8 +32,7 @@ public final class MtopNetworkProbe implements NetworkProbe {
     private static final String CLS_MTOP = "mtopsdk.mtop.intf.Mtop";
     private static final int MAX_BODY_CHARS = 128 * 1024;
 
-    private final Set<Object> attachedManagers =
-            Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    private final WeakIdentitySet<Object> attachedManagers = new WeakIdentitySet<>();
     private final Map<Object, Long> startTimestampsByCtx =
             Collections.synchronizedMap(new WeakHashMap<>());
 

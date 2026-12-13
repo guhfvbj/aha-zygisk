@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>ProtoHub Zygisk</title>
+  <link rel="stylesheet" href="/internal/colors.css">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top App Bar -->
+    <header class="top-bar">
+      <div class="top-bar-title">
+        <div class="brand-row">
+          <span class="brand-dot" id="headerStatusDot" aria-hidden="true"></span>
+          <h1>ProtoHub Zygisk</h1>
+          <span class="chip chip-muted" id="headerVersion">v0.2.0</span>
+        </div>
+        <p class="subtitle" id="headerSubtitle">零 ART Hook 多进程运行时控制台</p>
+      </div>
+      <div class="top-bar-actions">
+        <button type="button" class="icon-btn" id="btnGlobalRefresh" title="刷新当前页" aria-label="刷新当前页">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Non-WebUI Environment Notice Banner -->
+    <section class="env-banner hidden" id="envBanner" role="status">
+      <div class="env-banner-body">
+        <div class="env-banner-title" id="envBannerTitle">请在 SukiSU Ultra / KernelSU / APatch WebUI 中打开</div>
+        <div class="env-banner-desc" id="envBannerDesc">
+          当前浏览器未检测到 Root WebUI 桥接接口（<code>window.ksu.exec</code>）。模块管理操作需要 Root 权限。
+        </div>
+      </div>
+      <div class="env-banner-actions">
+        <button type="button" class="btn btn-tonal btn-sm" id="btnToggleDemo">加载演示数据预览</button>
+      </div>
+    </section>
+
+    <!-- Main Scrollable Content -->
+    <main class="content-area" id="mainContent">
+      <!-- Tab 1: Status -->
+      <section class="tab-panel active" id="tab-status" data-tab="status">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">模块与运行时状态</span>
+            <span class="badge" id="statusStateBadge">检测中</span>
+          </div>
+          <div class="metric-grid" id="statusMetricsGrid">
+            <div class="metric-item">
+              <span class="metric-label">模块版本</span>
+              <span class="metric-value mono" id="mVersion">--</span>
+            </div>
+            <div class="metric-item">
+              <span class="metric-label">Zygisk 实现</span>
+              <span class="metric-value" id="mZygisk">--</span>
+            </div>
+            <div class="metric-item">
+              <span class="metric-label">活跃 DEX 体积</span>
+              <span class="metric-value mono" id="mDexSize">--</span>
+            </div>
+            <div class="metric-item">
+              <span class="metric-label">DEX SHA-256 (前12位)</span>
+              <span class="metric-value mono" id="mDexHash">--</span>
+            </div>
+            <div class="metric-item">
+              <span class="metric-label">白名单条目</span>
+              <span class="metric-value mono" id="mScopeCount">--</span>
+            </div>
+            <div class="metric-item">
+              <span class="metric-label">运行中托管进程</span>
+              <span class="metric-value mono" id="mRunningCount">--</span>
+            </div>
+          </div>
+          <div class="inline-alert hidden" id="statusAlert"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">托管进程监控</span>
+            <button type="button" class="btn btn-text btn-sm" id="btnStatusRefresh">刷新进程</button>
+          </div>
+          <p class="card-hint">正常移交后原生库会立即 <code>dlclose</code>，运行中进程的 <code>resident_so_maps</code> 预期恒为 <code>0</code>。</p>
+          <div class="list-stack" id="processList">
+            <div class="empty-state">加载中...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Scope -->
+      <section class="tab-panel" id="tab-scope" data-tab="scope">
+        <div class="segmented" role="tablist" aria-label="作用域编辑模式">
+          <button type="button" class="seg-btn active" data-scope-mode="apps" role="tab" aria-selected="true">应用勾选模式</button>
+          <button type="button" class="seg-btn" data-scope-mode="raw" role="tab" aria-selected="false">原始 scope.conf</button>
+        </div>
+
+        <!-- Checklist Mode -->
+        <div id="scopeAppsPane">
+          <div class="card">
+            <div class="search-row">
+              <input type="search" id="pkgSearchInput" class="input" placeholder="搜索包名，如 com.example.app" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="chip-row" id="pkgFilterChips">
+              <button type="button" class="filter-chip active" data-pkg-filter="user">仅第三方</button>
+              <button type="button" class="filter-chip" data-pkg-filter="enabled">仅已启用</button>
+              <button type="button" class="filter-chip" data-pkg-filter="all">全部应用</button>
+            </div>
+            <div class="toolbar-row">
+              <span class="toolbar-meta" id="scopeAppsSummary">已选 0 个主进程</span>
+              <div class="toolbar-btns">
+                <button type="button" class="btn btn-tonal btn-sm" id="btnReloadPackages">重载列表</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSaveAppsScope">保存配置</button>
+              </div>
+            </div>
+            <div class="inline-alert hidden" id="scopeAppsAlert"></div>
+            <p class="card-hint">修改保存后免重启生效（目标应用下次冷启动自动加载）；已配置的 <code>:suffix</code> 子进程与注释会自动保留。</p>
+          </div>
+
+          <div class="card card-list-wrap">
+            <div class="list-stack" id="packageList">
+              <div class="empty-state">点击切换到作用域页自动加载已安装应用...</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Raw scope.conf Mode -->
+        <div id="scopeRawPane" class="hidden">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">编辑活跃 scope.conf</span>
+              <span class="chip chip-muted mono" id="rawScopeStats">0 B / 0 条</span>
+            </div>
+            <p class="card-hint">每行一个精确进程名（支持 <code>com.pkg:suffix</code> 子进程与 <code>#</code> 注释），上限 64 KiB、256 条、单行 ≤ 255 字节。保存前执行与 <code>scope.hpp</code> 同构校验并原子替换。</p>
+            <textarea id="rawScopeEditor" class="code-editor" rows="12" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="# 每行一个精确 Android 进程名&#10;com.example.demo&#10;com.example.demo:worker"></textarea>
+            <div class="validation-bar" id="rawScopeValidation">等待输入...</div>
+            <div class="action-row">
+              <button type="button" class="btn btn-tonal" id="btnReloadRawScope">重新读取</button>
+              <button type="button" class="btn btn-primary" id="btnSaveRawScope">校验并原子保存</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Captures -->
+      <section class="tab-panel" id="tab-captures" data-tab="captures">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">白名单应用流量分片</span>
+            <button type="button" class="btn btn-text btn-sm" id="btnRefreshCaptures">扫描分片</button>
+          </div>
+          <p class="card-hint">扫描 <code>/sdcard/Android/data/&lt;pkg&gt;/files/protohub_captures</code> 与 <code>/data/data/&lt;pkg&gt;/files/protohub_captures</code> 下的 <code>capture-*.jsonl</code> 分片；可导出到 Download 供离线 <code>tools/distill_ndjson.py</code> 蒸馏。</p>
+          <div class="list-stack" id="capturesAppList">
+            <div class="empty-state">加载中...</div>
+          </div>
+        </div>
+
+        <div class="card hidden" id="captureRecordsCard">
+          <div class="card-head">
+            <div>
+              <div class="card-title mono" id="captureRecordsPkg">--</div>
+              <div class="card-sub mono" id="captureRecordsShard">--</div>
+            </div>
+            <div class="toolbar-btns">
+              <select id="captureTailLimit" class="select-sm" aria-label="显示条数">
+                <option value="20" selected>最近 20 条</option>
+                <option value="35">最近 35 条</option>
+                <option value="50">最近 50 条</option>
+              </select>
+              <button type="button" class="btn btn-text btn-sm" id="btnCloseRecords">收起</button>
+            </div>
+          </div>
+          <div class="list-stack" id="captureRecordsList"></div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Logs -->
+      <section class="tab-panel" id="tab-logs" data-tab="logs">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">只读诊断摘要（action.sh）</span>
+            <button type="button" class="btn btn-text btn-sm" id="btnCopyDiag">复制诊断</button>
+          </div>
+          <pre class="log-pre log-pre-compact" id="diagOutput">等待加载...</pre>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Logcat（ProtoHubZygisk）</span>
+            <div class="toolbar-btns">
+              <select id="logLinesSelect" class="select-sm" aria-label="日志行数">
+                <option value="120" selected>120 行</option>
+                <option value="250">250 行</option>
+                <option value="500">500 行</option>
+              </select>
+              <button type="button" class="btn btn-tonal btn-sm" id="btnCopyLogs">一键复制</button>
+            </div>
+          </div>
+          <div class="chip-row" id="logLevelChips">
+            <button type="button" class="filter-chip active" data-log-level="ALL">全部</button>
+            <button type="button" class="filter-chip" data-log-level="E">Error</button>
+            <button type="button" class="filter-chip" data-log-level="W">Warn</button>
+            <button type="button" class="filter-chip" data-log-level="I">Info</button>
+            <button type="button" class="filter-chip" data-log-level="D">Debug</button>
+          </div>
+          <div class="search-row">
+            <input type="search" id="logKeywordInput" class="input" placeholder="过滤关键词（如 handoff / OkHttp / MTOP）" autocomplete="off" spellcheck="false">
+          </div>
+          <pre class="log-pre" id="logcatOutput">等待加载...</pre>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Navigation Bar (4 Tabs, Thumb-Friendly) -->
+    <nav class="bottom-nav" aria-label="主导航">
+      <button type="button" class="nav-item active" data-tab-target="status">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="9" rx="1"/>
+          <rect x="14" y="3" width="7" height="5" rx="1"/>
+          <rect x="14" y="12" width="7" height="9" rx="1"/>
+          <rect x="3" y="16" width="7" height="5" rx="1"/>
+        </svg>
+        <span>概览</span>
+      </button>
+      <button type="button" class="nav-item" data-tab-target="scope">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 11l3 3L22 4"/>
+          <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+        </svg>
+        <span>作用域</span>
+      </button>
+      <button type="button" class="nav-item" data-tab-target="captures">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 6h16M4 12h16M4 18h10"/>
+          <circle cx="19" cy="18" r="2"/>
+        </svg>
+        <span>捕获</span>
+      </button>
+      <button type="button" class="nav-item" data-tab-target="logs">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="4 17 10 11 4 5"/>
+          <line x1="12" y1="19" x2="20" y2="19"/>
+        </svg>
+        <span>日志</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Capture Record Detail Drawer / Modal -->
+  <div class="modal-backdrop hidden" id="recordModal" role="dialog" aria-modal="true" aria-labelledby="recordModalTitle">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <div class="modal-head-info">
+          <div class="modal-title mono" id="recordModalTitle">请求详情</div>
+          <div class="modal-subtitle mono" id="recordModalSub"></div>
+        </div>
+        <button type="button" class="icon-btn" id="btnCloseRecordModal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body" id="recordModalBody"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-tonal btn-sm" id="btnTogglePrettyBody">原始文本</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btnCopyRecordJson">复制完整 JSON</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Clear Dialog -->
+  <div class="modal-backdrop hidden" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="dialog-card">
+      <h2 class="dialog-title" id="confirmModalTitle">确认操作</h2>
+      <p class="dialog-desc" id="confirmModalDesc"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-text" id="btnConfirmCancel">取消</button>
+        <button type="button" class="btn btn-danger" id="btnConfirmOk">确认清空</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- In-page Toast Fallback -->
+  <div class="toast hidden" id="toastEl" role="status" aria-live="polite"></div>
+
+  <script defer src="./app.js"></script>
+</body>
+</html>

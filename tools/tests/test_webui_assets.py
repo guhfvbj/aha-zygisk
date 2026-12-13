@@ -1,0 +1,439 @@
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MODULE_DIR = REPO_ROOT / "zygisk-module"
+WEBROOT_DIR = MODULE_DIR / "webroot"
+WEBUI_SH = MODULE_DIR / "webui.sh"
+CUSTOMIZE_SH = MODULE_DIR / "customize.sh"
+ACTION_SH = MODULE_DIR / "action.sh"
+UPDATE_BINARY = MODULE_DIR / "META-INF" / "com" / "google" / "android" / "update-binary"
+GRADLE_KTS = REPO_ROOT / "app" / "build.gradle.kts"
+
+
+def _write_executable(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+class WebUiStaticAssetsTest(unittest.TestCase):
+    def test_shell_scripts_pass_sh_syntax_check(self) -> None:
+        for script in (WEBUI_SH, CUSTOMIZE_SH, ACTION_SH, UPDATE_BINARY):
+            self.assertTrue(script.is_file(), f"Missing shell script: {script}")
+            proc = subprocess.run(
+                ["sh", "-n", str(script)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                0,
+                proc.returncode,
+                f"sh -n failed for {script}:\n{proc.stderr}",
+            )
+
+    def test_js_assets_pass_node_check_when_available(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available in PATH")
+        js_files = sorted(WEBROOT_DIR.glob("*.js"))
+        self.assertTrue(js_files, "Expected at least one JS file in webroot/")
+        for js_file in js_files:
+            proc = subprocess.run(
+                [node, "--check", str(js_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                0,
+                proc.returncode,
+                f"node --check failed for {js_file}:\n{proc.stderr}",
+            )
+
+    def test_webroot_html_css_js_structure_and_offline_contract(self) -> None:
+        index_html = (WEBROOT_DIR / "index.html").read_text(encoding="utf-8")
+        style_css = (WEBROOT_DIR / "style.css").read_text(encoding="utf-8")
+        app_js = (WEBROOT_DIR / "app.js").read_text(encoding="utf-8")
+
+        # Offline self-contained: no external CDN URLs in script/link tags
+        self.assertIsNone(re.search(r'<(?:script|link)\b[^>]+(?:src|href)\s*=\s*["\']https?://', index_html, re.I))
+        # SukiSU / KernelSU Material You colors stylesheet & safe area viewport
+        self.assertIn('href="/internal/colors.css"', index_html)
+        self.assertIn("viewport-fit=cover", index_html)
+        for tab_id in ("tab-status", "tab-scope", "tab-captures", "tab-logs"):
+            self.assertIn(f'id="{tab_id}"', index_html)
+        self.assertIn('id="recordModal"', index_html)
+        self.assertIn('id="confirmModal"', index_html)
+
+        # CSS safe areas + Material You token inheritance + dark fallback
+        self.assertIn("env(safe-area-inset-top", style_css)
+        self.assertIn("env(safe-area-inset-bottom", style_css)
+        for token in ("--primary", "--onPrimary", "--surface", "--surfaceContainer", "--onSurface", "--outlineVariant", "--error"):
+            self.assertIn(token, style_css)
+        self.assertIn("prefers-color-scheme: dark", style_css)
+
+        # JS dual-mode bridge + Base64 + toast + non-WebUI notice
+        self.assertIn("window.ksu", app_js)
+        self.assertIn("window.kernelsu", app_js)
+        self.assertIn("bridge.exec(cmd, '{}', cbName)", app_js)
+        self.assertIn("bridge.exec(cmd)", app_js)
+        self.assertIn("ksu.toast", app_js)
+        self.assertIn("SukiSU Ultra", app_js)
+
+    def test_gradle_and_customize_packaging_and_hotsync_consistency(self) -> None:
+        gradle_text = GRADLE_KTS.read_text(encoding="utf-8")
+        customize_text = CUSTOMIZE_SH.read_text(encoding="utf-8")
+
+        # Gradle packaging & doFirst validation gate
+        self.assertIn('"webui.sh"', gradle_text)
+        self.assertIn('"webroot/**"', gradle_text)
+        self.assertIn('zygiskTemplateDir.resolve("webui.sh")', gradle_text)
+        self.assertIn('zygiskTemplateDir.resolve("webroot/index.html")', gradle_text)
+        self.assertIn('permissions { unix("rwxr-xr-x") }', gradle_text)
+        self.assertIn('permissions { unix("rw-r--r--") }', gradle_text)
+
+        # customize.sh manifest check, permission, and rebootless hot-sync
+        self.assertIn("webui.sh", customize_text)
+        self.assertIn("webroot/index.html", customize_text)
+        self.assertIn('set_perm "$MODPATH/webui.sh" 0 0 0755', customize_text)
+        self.assertIn("protohub_publish webui.sh 0755", customize_text)
+        self.assertIn("protohub_publish_webroot", customize_text)
+
+
+class WebUiBackendScriptTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.modules_root = self.root / "modules"
+        self.active_dir = self.modules_root / "protohub_zygisk"
+        self.update_dir = self.root / "modules_update" / "protohub_zygisk"
+        self.sdcard_root = self.root / "sdcard"
+        self.data_root = self.root / "data_data"
+        self.proc_root = self.root / "proc"
+        self.fake_bin = self.root / "bin"
+        self.am_log = self.root / "am_calls.log"
+
+        for d in (
+            self.active_dir / "dex",
+            self.modules_root / "zygisksu",
+            self.sdcard_root,
+            self.data_root,
+            self.proc_root,
+            self.fake_bin,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+        # Module metadata & DEX fixture
+        (self.active_dir / "module.prop").write_text(
+            "id=protohub_zygisk\nname=ProtoHub Zygisk Runtime\nversion=v0.2.0\nversionCode=2\n",
+            encoding="utf-8",
+        )
+        self.dex_bytes = b"dex\n039\x00" + b"PROTOHUB_MOCK_DEX" * 16
+        (self.active_dir / "dex" / "classes.dex").write_bytes(self.dex_bytes)
+        (self.active_dir / "scope.conf").write_text(
+            "# Initial scope\ncom.example.shop\ncom.example.shop:worker\ncom.demo.idle\n",
+            encoding="utf-8",
+        )
+        (self.active_dir / "scope.conf").chmod(0o600)
+
+        # Fake Zygisk Next module
+        (self.modules_root / "zygisksu" / "module.prop").write_text(
+            "id=zygisksu\nname=Zygisk Next\nversion=v1.2.8\n",
+            encoding="utf-8",
+        )
+
+        # Fake action.sh inside active_dir
+        _write_executable(
+            self.active_dir / "action.sh",
+            "#!/bin/sh\necho 'ProtoHub Zygisk Runtime'\necho 'Active version  v0.2.0'\n",
+        )
+
+        # Fake /proc/<pid>/maps fixtures
+        (self.proc_root / "1001").mkdir()
+        (self.proc_root / "1001" / "maps").write_text(
+            "70000000-70010000 r-xp 00000000 00:00 0 /system/lib64/libc.so\n",
+            encoding="utf-8",
+        )
+        (self.proc_root / "1002").mkdir()
+        (self.proc_root / "1002" / "maps").write_text(
+            "71000000-71020000 r-xp 00000000 00:00 0 /data/adb/modules/protohub_zygisk/zygisk/arm64-v8a.so\n",
+            encoding="utf-8",
+        )
+
+        # Fake Android CLI commands in fake_bin
+        _write_executable(
+            self.fake_bin / "pidof",
+            """#!/bin/sh
+case "$1" in
+  com.example.shop) echo "1001" ;;
+  com.example.shop:worker) echo "1002" ;;
+  *) exit 1 ;;
+esac
+""",
+        )
+        _write_executable(
+            self.fake_bin / "ps",
+            """#!/bin/sh
+echo "PID ARGS"
+echo "1001 com.example.shop"
+echo "1002 com.example.shop:worker"
+echo "2001 com.android.settings"
+""",
+        )
+        _write_executable(
+            self.fake_bin / "pm",
+            """#!/bin/sh
+if [ "$1" = "list" ] && [ "$2" = "packages" ] && [ "$3" = "-3" ]; then
+  echo "package:com.example.shop"
+  echo "package:com.demo.idle"
+  echo "package:com.demo.extra"
+elif [ "$1" = "list" ] && [ "$2" = "packages" ]; then
+  echo "package:com.example.shop"
+  echo "package:com.demo.idle"
+  echo "package:com.demo.extra"
+  echo "package:com.android.settings"
+else
+  exit 1
+fi
+""",
+        )
+        _write_executable(
+            self.fake_bin / "am",
+            f"""#!/bin/sh
+echo "$*" >> "{self.am_log}"
+exit 0
+""",
+        )
+        _write_executable(
+            self.fake_bin / "logcat",
+            """#!/bin/sh
+echo '12-13 16:40:01.102 I/ProtoHubZygisk(1001): Java runtime handed off for "com.example.shop"'
+echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
+""",
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run_webui(self, *args: str) -> tuple[int, dict]:
+        env = os.environ.copy()
+        env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
+        env["PROTOHUB_MODULES_ROOT"] = str(self.modules_root)
+        env["PROTOHUB_ACTIVE_DIR"] = str(self.active_dir)
+        env["PROTOHUB_UPDATE_DIR"] = str(self.update_dir)
+        env["PROTOHUB_SDCARD_ROOT"] = str(self.sdcard_root)
+        env["PROTOHUB_DATA_ROOT"] = str(self.data_root)
+        env["PROTOHUB_PROC_ROOT"] = str(self.proc_root)
+
+        proc = subprocess.run(
+            ["sh", str(WEBUI_SH), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        raw_out = proc.stdout.strip()
+        # Must strictly be a single non-empty Base64 line
+        self.assertTrue(raw_out, f"Empty stdout for {args}; stderr={proc.stderr}")
+        self.assertNotIn("\n", raw_out, f"Response must be single-line Base64 for {args}")
+        decoded = base64.b64decode(raw_out).decode("utf-8")
+        return proc.returncode, json.loads(decoded)
+
+    def test_status_reports_runtime_zygisk_dex_and_maps(self) -> None:
+        rc, data = self._run_webui("status")
+        self.assertEqual(0, rc)
+        self.assertTrue(data["ok"])
+        self.assertEqual("v0.2.0", data["module"]["version"])
+        self.assertTrue(data["module"]["enabled"])
+        self.assertEqual("Zygisk Next", data["zygisk"]["implementation"])
+        self.assertEqual("v1.2.8", data["zygisk"]["version"])
+        expected_sha12 = hashlib.sha256(self.dex_bytes).hexdigest()[:12]
+        self.assertEqual(len(self.dex_bytes), data["dex"]["bytes"])
+        self.assertEqual(expected_sha12, data["dex"]["sha256_12"])
+        self.assertTrue(data["scope"]["valid"])
+        self.assertEqual(3, data["scope"]["count"])
+        self.assertEqual(2, data["scope"]["running_count"])
+
+        procs = {p["process"]: p for p in data["processes"]}
+        self.assertEqual(1001, procs["com.example.shop"]["pid"])
+        self.assertEqual(0, procs["com.example.shop"]["resident_so_maps"])
+        self.assertEqual(1002, procs["com.example.shop:worker"]["pid"])
+        self.assertEqual(1, procs["com.example.shop:worker"]["resident_so_maps"])
+        self.assertFalse(procs["com.demo.idle"]["running"])
+
+    def test_packages_user_and_all_and_filter_validation(self) -> None:
+        rc, user_data = self._run_webui("packages", "user")
+        self.assertEqual(0, rc)
+        by_pkg = {p["package"]: p for p in user_data["packages"]}
+        self.assertEqual({"com.example.shop", "com.demo.idle", "com.demo.extra"}, set(by_pkg.keys()))
+        self.assertTrue(by_pkg["com.example.shop"]["in_scope"])
+        self.assertTrue(by_pkg["com.example.shop"]["has_subprocesses"])
+        self.assertTrue(by_pkg["com.example.shop"]["running"])
+        self.assertEqual(1001, by_pkg["com.example.shop"]["pid"])
+        self.assertFalse(by_pkg["com.demo.extra"]["in_scope"])
+
+        rc, all_data = self._run_webui("packages", "all")
+        self.assertEqual(0, rc)
+        all_pkgs = {p["package"] for p in all_data["packages"]}
+        self.assertIn("com.android.settings", all_pkgs)
+
+        rc, bad = self._run_webui("packages", "user;id")
+        self.assertNotEqual(0, rc)
+        self.assertFalse(bad["ok"])
+
+    def test_scope_get_and_atomic_scope_set_with_strict_boundaries(self) -> None:
+        rc, got = self._run_webui("scope-get")
+        self.assertEqual(0, rc)
+        self.assertTrue(got["valid"])
+        self.assertEqual(["com.example.shop", "com.example.shop:worker", "com.demo.idle"], got["entries"])
+
+        # Valid update including inline comments, CRLF, and exact 255-byte entry
+        exact_255 = "a." + ("b" * 253)
+        self.assertEqual(255, len(exact_255))
+        valid_text = f" # comment\r\n\tcom.example.demo  # inline\ncom.example.demo:worker_2\n{exact_255}\n"
+        b64_valid = base64.b64encode(valid_text.encode("utf-8")).decode("ascii")
+        rc, saved = self._run_webui("scope-set", b64_valid)
+        self.assertEqual(0, rc)
+        self.assertTrue(saved["saved"])
+        self.assertEqual(3, saved["count"])
+        self.assertEqual(0o600, stat.S_IMODE((self.active_dir / "scope.conf").stat().st_mode))
+        self.assertEqual([], list(self.active_dir.glob(".scope.conf.tmp.*")))
+
+        # Boundary rejections must fail closed and NOT overwrite scope.conf
+        original_content = (self.active_dir / "scope.conf").read_bytes()
+        invalid_payloads = [
+            b"com.example.demo\x00hidden\n",  # embedded NUL
+            b"a\n",  # missing dot
+            b"a.b:\n",  # empty suffix
+            b"a.b:.\n",  # suffix starts with dot
+            b"a.b::x\n",  # double colon
+            b"a.b:/x\n",  # invalid char in suffix
+            b"a..b\n",  # empty segment
+            b".a.b\n",  # leading dot
+            b"com.example.*\n",  # wildcard
+            b"a.b c.d\n",  # space separated
+            ("a." + ("b" * 254) + "\n").encode("utf-8"),  # 256 bytes > 255
+            ("a.b\n" * 257).encode("utf-8"),  # 257 entries > 256
+            b"#" + (b"x" * 65536),  # > 64 KiB
+        ]
+        for payload in invalid_payloads:
+            b64_bad = base64.b64encode(payload).decode("ascii")
+            rc, res = self._run_webui("scope-set", b64_bad)
+            self.assertNotEqual(0, rc, f"Expected failure for payload: {payload[:40]!r}")
+            self.assertFalse(res["ok"])
+            self.assertEqual(original_content, (self.active_dir / "scope.conf").read_bytes())
+
+        # Invalid Base64 characters rejected
+        rc, res = self._run_webui("scope-set", "YWJj;id")
+        self.assertNotEqual(0, rc)
+        self.assertFalse(res["ok"])
+
+        # Exact 256 entries accepted
+        max_256 = "".join(f"com.app.p{i}\n" for i in range(256))
+        rc, res = self._run_webui("scope-set", base64.b64encode(max_256.encode("utf-8")).decode("ascii"))
+        self.assertEqual(0, rc)
+        self.assertEqual(256, res["count"])
+
+        # Explicitly empty scope.conf accepted
+        rc, res = self._run_webui("scope-set", "")
+        self.assertEqual(0, rc)
+        self.assertEqual(0, res["count"])
+        self.assertEqual(0, res["bytes"])
+
+    def test_restart_validation_and_execution(self) -> None:
+        rc, res = self._run_webui("restart", "com.example.shop")
+        self.assertEqual(0, rc)
+        self.assertTrue(res["stopped"])
+        self.assertEqual("force-stop com.example.shop", self.am_log.read_text(encoding="utf-8").strip())
+
+        for bad_pkg in ("com.example.shop:worker", "com.example.shop;id", "../etc/passwd", "single"):
+            rc, err = self._run_webui("restart", bad_pkg)
+            self.assertNotEqual(0, rc)
+            self.assertFalse(err["ok"])
+
+    def test_captures_scan_tail_export_and_clear(self) -> None:
+        ext_dir = self.sdcard_root / "Android" / "data" / "com.example.shop" / "files" / "protohub_captures"
+        int_dir = self.data_root / "com.example.shop" / "files" / "protohub_captures"
+        ext_dir.mkdir(parents=True, exist_ok=True)
+        int_dir.mkdir(parents=True, exist_ok=True)
+
+        shard1 = ext_dir / "capture-1700000000000-0001.jsonl"
+        shard2 = ext_dir / "capture-1700000001000-0002.jsonl"
+        int_shard = int_dir / "capture-1700000000000-0001.jsonl"
+        unrelated = ext_dir / "keep-me.txt"
+
+        rec1 = json.dumps({"method": "GET", "status_code": 200, "normalized_path": "/v1/feed"})
+        rec2 = json.dumps({"method": "POST", "status_code": 429, "normalized_path": "/v1/order", "response_body": "{\"err\":\"limit\"}"})
+        shard1.write_text(rec1 + "\n", encoding="utf-8")
+        shard2.write_text(rec1 + "\n" + rec2 + "\n{incomplete tail\n", encoding="utf-8")
+        int_shard.write_text(rec1 + "\n", encoding="utf-8")
+        unrelated.write_text("do not delete\n", encoding="utf-8")
+
+        os.utime(shard1, (1700000000, 1700000000))
+        os.utime(int_shard, (1700000000, 1700000000))
+        os.utime(shard2, (1700000500, 1700000500))
+
+        rc, caps = self._run_webui("captures")
+        self.assertEqual(0, rc)
+        apps = {a["package"]: a for a in caps["apps"]}
+        self.assertEqual(3, apps["com.example.shop"]["shards"])
+        self.assertEqual(2, apps["com.example.shop"]["external_shards"])
+        self.assertEqual(1, apps["com.example.shop"]["internal_shards"])
+        self.assertEqual(1700000500, apps["com.example.shop"]["latest_mtime"])
+        self.assertEqual(0, apps["com.demo.idle"]["shards"])
+
+        rc, tail_res = self._run_webui("capture-tail", "com.example.shop", "2")
+        self.assertEqual(0, rc)
+        self.assertEqual("capture-1700000001000-0002.jsonl", tail_res["shard_name"])
+        self.assertEqual(2, len(tail_res["lines"]))
+        self.assertEqual(rec2, tail_res["lines"][0])
+        self.assertEqual("{incomplete tail", tail_res["lines"][1])
+
+        # Limit above 50 is safely clamped to 50
+        rc, clamped = self._run_webui("capture-tail", "com.example.shop", "999")
+        self.assertEqual(0, rc)
+        self.assertEqual(50, clamped["limit"])
+
+        # Export preserves both external and colliding internal shard names
+        rc, exp = self._run_webui("capture-export", "com.example.shop")
+        self.assertEqual(0, rc)
+        self.assertEqual(3, exp["exported_files"])
+        export_dir = Path(exp["export_dir"])
+        self.assertTrue((export_dir / "capture-1700000000000-0001.jsonl").is_file())
+        self.assertTrue((export_dir / "capture-1700000001000-0002.jsonl").is_file())
+        self.assertTrue((export_dir / "internal-capture-1700000000000-0001.jsonl").is_file())
+
+        # Clear removes only capture-*.jsonl shards and preserves unrelated files
+        rc, clr = self._run_webui("capture-clear", "com.example.shop")
+        self.assertEqual(0, rc)
+        self.assertEqual(3, clr["deleted_files"])
+        self.assertFalse(shard1.exists())
+        self.assertFalse(shard2.exists())
+        self.assertFalse(int_shard.exists())
+        self.assertTrue(unrelated.is_file())
+
+    def test_logs_and_unsupported_command(self) -> None:
+        rc, logs = self._run_webui("logs", "80")
+        self.assertEqual(0, rc)
+        self.assertEqual(80, logs["lines_requested"])
+        self.assertIn('Java runtime handed off for "com.example.shop"', logs["logcat"])
+        self.assertIn("ProtoHub Zygisk Runtime", logs["diagnostics"])
+
+        rc, bad = self._run_webui("unknown-cmd")
+        self.assertNotEqual(0, rc)
+        self.assertFalse(bad["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

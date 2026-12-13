@@ -1,6 +1,6 @@
 # 02. Native Zygisk 加载器与 Companion 协议详尽规格
 
-本文档以 [scope.hpp](../app/src/main/cpp/scope.hpp)、[zygisk_entry.cpp](../app/src/main/cpp/zygisk_entry.cpp)、[CMakeLists.txt](../app/src/main/cpp/CMakeLists.txt)、[ZygiskEntry.java](../app/src/main/java/com/protohub/zygisk/ZygiskEntry.java) 以及 [customize.sh](../zygisk-module/customize.sh) / [action.sh](../zygisk-module/action.sh) 真实实现为唯一依据，完整定义 Native 加载底座、白名单语法、Companion 二进制协议、`sealed memfd` 校验、JNI 移交与原子热发布规格。
+本文档以 [scope.hpp](../app/src/main/cpp/scope.hpp)、[zygisk_entry.cpp](../app/src/main/cpp/zygisk_entry.cpp)、[CMakeLists.txt](../app/src/main/cpp/CMakeLists.txt)、[ZygiskEntry.java](../app/src/main/java/com/protohub/zygisk/ZygiskEntry.java) 以及 [customize.sh](../zygisk-module/customize.sh) / [action.sh](../zygisk-module/action.sh) / [webui.sh](../zygisk-module/webui.sh) 真实实现为唯一依据，完整定义 Native 加载底座、白名单语法、Companion 二进制协议、`sealed memfd` 校验、JNI 移交、原子热发布与内置 WebUI 后端契约。
 
 ---
 
@@ -159,12 +159,12 @@ Offset  Size (bytes)  Field                 Value
 ## 6. 刷机安装、原子热更与只读诊断脚本
 
 ### 6.1 `customize.sh` 原子发布逻辑
-1. **前置校验**：要求 `API >= 28`、`ARCH` 属于 `arm64`/`arm64-v8a`/`arm`/`armeabi-v7a`；验证 `dex/classes.dex`、`action.sh`、`module.prop`、`zygisk/arm64-v8a.so`、`zygisk/armeabi-v7a.so` 均为非空常规文件且非符号链接，且 `classes.dex <= 16777216` 字节（16 MiB）。
-2. **活跃 `scope.conf` 保护**：若活跃目录 `/data/adb/modules/protohub_zygisk/scope.conf` 已存在（即使是用户显式清空的空文件），拷贝覆盖到 `$MODPATH/scope.conf`，确保重启升级绝不抹除用户配置；`scope.conf` 权限固定设为 `0600`（root 独占）。
+1. **前置校验**：要求 `API >= 28`、`ARCH` 属于 `arm64`/`arm64-v8a`/`arm`/`armeabi-v7a`；验证 `dex/classes.dex`、`action.sh`、`webui.sh`、`webroot/index.html`、`module.prop`、`zygisk/arm64-v8a.so`、`zygisk/armeabi-v7a.so` 均为非空常规文件且非符号链接，且 `classes.dex <= 16777216` 字节（16 MiB）。
+2. **活跃 `scope.conf` 保护**：若活跃目录 `/data/adb/modules/protohub_zygisk/scope.conf` 已存在（即使是用户显式清空的空文件），拷贝覆盖到 `$MODPATH/scope.conf`，确保重启升级绝不抹除用户配置；`action.sh` 与 `webui.sh` 权限固定设为 `0755`，`scope.conf` 权限固定设为 `0600`（root 独占）。
 3. **免重启热发布判定（`protohub_same_native`）**：
    - 当且仅当活跃目录未禁用/未标记移除，且 `arm64-v8a.so` 与 `armeabi-v7a.so` 两个原生库的 64 位 SHA-256 哈希与新包**完全一致**时触发；
-   - `protohub_publish` 通过同目录 `mktemp "$_dst.tmp.XXXXXX"` -> `cp -f` -> `chmod` -> `mv -f` 原子替换 `dex/classes.dex`（`0644`）、`action.sh`（`0755`）、`module.prop`（`0644`），**绝不覆盖活跃 `scope.conf`**；
-   - 目标应用下次冷启动时 Companion 通过 `sameFile` 检测到新 `classes.dex` 的 `ino`/`mtime`/`ctime` 变更，自动重建 `sealed memfd`，实现免重启生效。
+   - `protohub_publish` 通过同目录 `mktemp "$_dst.tmp.XXXXXX"` -> `cp -f` -> `chmod` -> `mv -f` 原子替换 `dex/classes.dex`（`0644`）、`action.sh`（`0755`）、`module.prop`（`0644`）、`webui.sh`（`0755`），并通过 `protohub_publish_webroot` 逐文件原子热同步 `webroot/**`（`0644`）并清理已移除的旧静态资源，**绝不覆盖活跃 `scope.conf`**；
+   - 目标应用下次冷启动时 Companion 通过 `sameFile` 检测到新 `classes.dex` 的 `ino`/`mtime`/`ctime` 变更，自动重建 `sealed memfd`；WebUI 重新打开即刻加载新版静态资源与 `webui.sh`，均无需重启设备。
 4. **必须重启一次的场景**：首次安装、更新了 C++ 原生 `.so`、或模块处于禁用/重装状态时，须重启一次让 Zygisk 重新注册 `.so`。
 
 ### 6.2 `action.sh` 只读诊断输出说明
@@ -173,3 +173,26 @@ Offset  Size (bytes)  Field                 Value
 - 若存在 `modules_update/protohub_zygisk/scope.conf` 且与活跃副本内容不一致，提示用户在重启前核对；
 - 使用与 `scope.hpp` 同构的 `LC_ALL=C awk` 正则对活跃 `scope.conf` 做全量静态语法与容量（≤ 64 KiB / ≤ 256 条）校验；
 - 打印已配置条目数，并对每条配置进程执行 `pidof`，若运行中则输出 `pid` 及 `/proc/$PID/maps` 中 `protohub_zygisk` 映射计数（正常应恒为 `resident_so_maps=0`）。
+
+### 6.3 `webui.sh` Root 后端契约与 SukiSU Ultra WebUI 协议
+内置 WebUI 入口位于 [zygisk-module/webroot/index.html](../zygisk-module/webroot/index.html)（零外部 CDN、零 npm 构建依赖），通过单一白名单后端脚本 [zygisk-module/webui.sh](../zygisk-module/webui.sh) 执行全部 Root 操作，避免在前端 JS 中拼接复杂命令。
+
+**传输与桥接约束**：
+- **单行 Base64 响应帧**：`webui.sh` 全部输出均编码为单行 UTF-8 Base64 JSON（`base64 | tr -d '\r\n'`），彻底规避单行 `ksu.exec` 桥实现的多行截断风险；失败时返回 `{"ok":false,"error":"..."}` 并以非零退出码结束。
+- **双模式桥接（`webroot/app.js`）**：`execRoot(args)` 优先调用现代 3 参数异步回调桥 `window.ksu.exec(cmd, '{}', callbackName)`（`window[callbackName](errno, stdout, stderr)`），在严格 1 参数桥抛出异常或同步返回 Promise / String 时自动无缝回退至 1 参数 `window.ksu.exec(cmd)` / `window.kernelsu.exec(cmd)`。
+- **参数安全边界**：所有包名参数强制通过纯包名白名单校验（`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$`，≤ 255 字节，禁止 `:suffix` 与路径分隔符）；所有目标文件操作拒绝符号链接（`[ ! -L ... ]`）。
+
+**子命令清单**：
+
+| 子命令 | 入参约束 | 核心行为与返回字段 |
+| --- | --- | --- |
+| `status` | 无参 | 返回模块版本/启用态、Zygisk 实现与版本（Zygisk Next / ReZygisk / NeoZygisk / Magisk）、活跃 `classes.dex` 字节数与 SHA-256 前 12 位、作用域条数及各目标进程 `pid` 与 `/proc/<pid>/maps` 的 `resident_so_maps` 计数 |
+| `packages [user\|all]` | 白名单 `user`（默认）或 `all` | 调用 `pm list packages [-3]` 列出包名，标注 `in_scope`、`has_subprocesses`、`running` 与 `pid` |
+| `scope-get` | 无参 | 读取活跃 `scope.conf` 原文 `raw`、同构校验态 `valid`/`error` 及解析条目 `entries` |
+| `scope-set <base64>` | 仅 `[A-Za-z0-9+/=]`，解码后 ≤ 64 KiB | 解码到同目录临时文件后执行与 `scope.hpp` 完全同构的校验（≤ 64 KiB、无 `\0`、单行 ≤ 255 B、≤ 256 条、精确进程名正则），全部通过后 `chmod 0600 + mv -f` 原子替换；校验失败直接删除临时文件不改写现网配置 |
+| `restart <pkg>` | 严格纯包名 | 执行 `am force-stop <pkg>` 使新作用域或热更 DEX 在下次冷启动生效 |
+| `captures` | 无参 | 扫描作用域内全部包名在外部（`/sdcard/Android/data/<pkg>/files/protohub_captures`）与内部（`/data/data/<pkg>/files/protohub_captures`）私有目录的 `capture-*.jsonl` 分片数、总字节数、最新修改时间与路径 |
+| `capture-tail <pkg> [limit]` | 纯包名；`limit` 默认 `20`、上限 `50` | 读取最新分片的最近 `limit` 条原始 NDJSON 行字符串返回给前端逐条解析展示 |
+| `capture-export <pkg>` | 严格纯包名 | 复制 `capture-*.jsonl` 分片至 `/sdcard/Download/ProtoHubCaptures/<pkg>/`（内外同名分片自动加 `internal-` 前缀防覆盖） |
+| `capture-clear <pkg>` | 严格纯包名 | 仅清理该包内外捕获目录下的 `capture-*.jsonl` 常规分片文件 |
+| `logs [lines]` | 正整数，默认 `120`、上限 `1000` | 返回 `logcat -d -t <lines> -s ProtoHubZygisk` 及 `action.sh` 只读诊断摘要 |

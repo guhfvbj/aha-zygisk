@@ -1,0 +1,841 @@
+#!/system/bin/sh
+# ProtoHub Zygisk WebUI Root Backend (POSIX / BusyBox / Toybox sh compatible)
+# Every response is emitted as a single-line UTF-8 Base64 encoded JSON object
+# so both 3-arg callback and 1-arg single-line KernelSU/SukiSU bridges work reliably.
+
+MOD_ID="protohub_zygisk"
+MODULES_ROOT="${PROTOHUB_MODULES_ROOT:-/data/adb/modules}"
+ACTIVE_DIR="${PROTOHUB_ACTIVE_DIR:-$MODULES_ROOT/$MOD_ID}"
+UPDATE_DIR="${PROTOHUB_UPDATE_DIR:-/data/adb/modules_update/$MOD_ID}"
+SDCARD_ROOT="${PROTOHUB_SDCARD_ROOT:-/sdcard}"
+DATA_ROOT="${PROTOHUB_DATA_ROOT:-/data/data}"
+PROC_ROOT="${PROTOHUB_PROC_ROOT:-/proc}"
+
+SCOPE_FILE="$ACTIVE_DIR/scope.conf"
+DEX_FILE="$ACTIVE_DIR/dex/classes.dex"
+PROP_FILE="$ACTIVE_DIR/module.prop"
+ACTION_FILE="$ACTIVE_DIR/action.sh"
+
+# Output a single-line Base64-encoded UTF-8 JSON payload.
+emit_b64() {
+  if [ "${PROTOHUB_RAW_JSON:-0}" = "1" ]; then
+    printf '%s\n' "$1"
+  else
+    printf '%s' "$1" | base64 | tr -d '\r\n'
+    printf '\n'
+  fi
+}
+
+# Escape arbitrary UTF-8 text into a JSON string literal (including surrounding quotes).
+json_str() {
+  printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN {
+      for (i = 1; i < 32; i++) {
+        c = sprintf("%c", i)
+        if (i == 8) esc[c] = "\\b"
+        else if (i == 9) esc[c] = "\\t"
+        else if (i == 10) esc[c] = "\\n"
+        else if (i == 12) esc[c] = "\\f"
+        else if (i == 13) esc[c] = "\\r"
+        else esc[c] = sprintf("\\u%04x", i)
+      }
+      ORS = ""
+      printf "\""
+      first = 1
+    }
+    {
+      if (!first) printf "\\n"
+      first = 0
+      s = $0
+      gsub(/\\/, "\\\\", s)
+      gsub(/"/, "\\\"", s)
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (ch in esc) printf "%s", esc[ch]
+        else printf "%s", ch
+      }
+    }
+    END {
+      printf "\""
+    }
+  '
+}
+
+# Escape a file content into a JSON string literal without shell arg length limits.
+json_str_file() {
+  LC_ALL=C awk '
+    BEGIN {
+      for (i = 1; i < 32; i++) {
+        c = sprintf("%c", i)
+        if (i == 8) esc[c] = "\\b"
+        else if (i == 9) esc[c] = "\\t"
+        else if (i == 10) esc[c] = "\\n"
+        else if (i == 12) esc[c] = "\\f"
+        else if (i == 13) esc[c] = "\\r"
+        else esc[c] = sprintf("\\u%04x", i)
+      }
+      ORS = ""
+      printf "\""
+      first = 1
+    }
+    {
+      if (!first) printf "\\n"
+      first = 0
+      s = $0
+      gsub(/\\/, "\\\\", s)
+      gsub(/"/, "\\\"", s)
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (ch in esc) printf "%s", esc[ch]
+        else printf "%s", ch
+      }
+    }
+    END {
+      printf "\""
+    }
+  ' "$1"
+}
+
+emit_error() {
+  _err_json=$(json_str "$1")
+  emit_b64 "{\"ok\":false,\"error\":$_err_json}"
+  exit 1
+}
+
+# Strict Android package name validation (no :suffix, <= 255 bytes).
+is_valid_package() {
+  _pkg="$1"
+  [ -n "$_pkg" ] && [ "${#_pkg}" -le 255 ] || return 1
+  printf '%s\n' "$_pkg" | LC_ALL=C awk '
+    NR == 1 && /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+$/ { ok = 1 }
+    END { exit (ok ? 0 : 1) }
+  '
+}
+
+# Strict positive integer check.
+is_uint() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Read a property value from module.prop.
+read_prop() {
+  _pf="$1"
+  _pk="$2"
+  [ -f "$_pf" ] && [ ! -L "$_pf" ] || return 0
+  LC_ALL=C awk -F= -v k="$_pk" '
+    $1 == k {
+      sub(/^[^=]*=/, "")
+      sub(/\r$/, "")
+      print
+      exit
+    }
+  ' "$_pf"
+}
+
+# Check for NUL bytes in a file (exact match to scope.hpp memchr check).
+file_has_nul() {
+  _f="$1"
+  _raw_bytes=$(wc -c < "$_f" | tr -dc '0-9')
+  _clean_bytes=$(tr -d '\000' < "$_f" | wc -c | tr -dc '0-9')
+  [ "$_raw_bytes" != "$_clean_bytes" ]
+}
+
+# Validate and parse a scope file with rules strictly isomorphic to app/src/main/cpp/scope.hpp:
+#   - size <= 65536 bytes (64 KiB)
+#   - no NUL bytes
+#   - strip '#' inline comments and trim leading/trailing [ \t\r\v\f]
+#   - each entry <= 255 bytes and matches validProcessName
+#   - total entries <= 256
+# Prints parsed entries (one per line) on stdout on success; prints error reason on stdout and returns 1 on failure.
+parse_scope_file() {
+  _sf="$1"
+  if [ ! -f "$_sf" ] || [ -L "$_sf" ]; then
+    printf '%s' "scope.conf missing or invalid symlink"
+    return 1
+  fi
+  _size=$(wc -c < "$_sf" | tr -dc '0-9')
+  if [ -z "$_size" ] || [ "$_size" -gt 65536 ]; then
+    printf '%s' "scope.conf exceeds 64 KiB limit"
+    return 1
+  fi
+  if file_has_nul "$_sf"; then
+    printf '%s' "scope.conf contains illegal NUL byte"
+    return 1
+  fi
+  LC_ALL=C awk '
+    {
+      line_no++
+      line = $0
+      sub(/#.*/, "", line)
+      sub(/^[ \t\r\v\f]+/, "", line)
+      sub(/[ \t\r\v\f]+$/, "", line)
+      if (length(line) == 0) next
+      count++
+      if (count > 256) {
+        err = "Too many scope entries (max 256)"
+        exit 1
+      }
+      if (length(line) > 255) {
+        err = "Line " line_no " exceeds 255 bytes"
+        exit 1
+      }
+      if (line !~ /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+(:[a-zA-Z0-9_][a-zA-Z0-9_.]*)?$/) {
+        err = "Invalid process name at line " line_no ": " line
+        exit 1
+      }
+      entries[count] = line
+    }
+    END {
+      if (err != "") {
+        printf "%s", err
+        exit 1
+      }
+      for (i = 1; i <= count; i++) {
+        print entries[i]
+      }
+    }
+  ' "$_sf"
+}
+
+# Build a JSON array of strings from newline-separated lines on stdin.
+lines_to_json_array() {
+  LC_ALL=C awk '
+    BEGIN {
+      for (i = 1; i < 32; i++) {
+        c = sprintf("%c", i)
+        if (i == 8) esc[c] = "\\b"
+        else if (i == 9) esc[c] = "\\t"
+        else if (i == 10) esc[c] = "\\n"
+        else if (i == 12) esc[c] = "\\f"
+        else if (i == 13) esc[c] = "\\r"
+        else esc[c] = sprintf("\\u%04x", i)
+      }
+      ORS = ""
+      printf "["
+      first = 1
+    }
+    {
+      if (length($0) == 0) next
+      if (!first) printf ","
+      first = 0
+      s = $0
+      gsub(/\\/, "\\\\", s)
+      gsub(/"/, "\\\"", s)
+      printf "\""
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (ch in esc) printf "%s", esc[ch]
+        else printf "%s", ch
+      }
+      printf "\""
+    }
+    END {
+      printf "]"
+    }
+  '
+}
+
+# Detect active Zygisk implementation and version.
+detect_zygisk() {
+  _z_impl="Unknown"
+  _z_ver=""
+  _z_active="false"
+
+  for _zid in zygisksu rezygisk neozygisk; do
+    _zdir="$MODULES_ROOT/$_zid"
+    if [ -f "$_zdir/module.prop" ] && [ ! -e "$_zdir/disable" ] && [ ! -e "$_zdir/remove" ]; then
+      _zname=$(read_prop "$_zdir/module.prop" name)
+      _zver=$(read_prop "$_zdir/module.prop" version)
+      case "$_zid" in
+        zygisksu) _z_impl="${_zname:-Zygisk Next}" ;;
+        rezygisk) _z_impl="${_zname:-ReZygisk}" ;;
+        neozygisk) _z_impl="${_zname:-NeoZygisk}" ;;
+      esac
+      _z_ver="$_zver"
+      _z_active="true"
+      break
+    fi
+  done
+
+  if [ "$_z_active" = "false" ]; then
+    if command -v magisk >/dev/null 2>&1; then
+      _mver=$(magisk -v 2>/dev/null | head -n 1)
+      if [ -n "$_mver" ]; then
+        _z_impl="Magisk Zygisk"
+        _z_ver="$_mver"
+        if pidof zygiskd >/dev/null 2>&1 || pidof magiskd >/dev/null 2>&1; then
+          _z_active="true"
+        fi
+      fi
+    elif pidof zygiskd >/dev/null 2>&1; then
+      _z_impl="Zygisk"
+      _z_active="true"
+    fi
+  fi
+
+  printf '%s\t%s\t%s' "$_z_impl" "$_z_ver" "$_z_active"
+}
+
+# Count resident protohub_zygisk mappings in /proc/<pid>/maps.
+count_resident_maps() {
+  _pid="$1"
+  _mfile="$PROC_ROOT/$_pid/maps"
+  if [ -r "$_mfile" ]; then
+    LC_ALL=C awk '/protohub_zygisk/ { c++ } END { print c + 0 }' "$_mfile" 2>/dev/null
+  else
+    printf '%s' "-1"
+  fi
+}
+
+# Get stat size and mtime (seconds) portably across Toybox / BusyBox / GNU.
+stat_size_mtime() {
+  _out=$(stat -c '%s %Y' "$1" 2>/dev/null)
+  if [ -n "$_out" ]; then
+    printf '%s' "$_out"
+  else
+    _sz=$(wc -c < "$1" 2>/dev/null | tr -dc '0-9')
+    printf '%s 0' "${_sz:-0}"
+  fi
+}
+
+# ---------------- Subcommand: status ----------------
+cmd_status() {
+  _ver=$(read_prop "$PROP_FILE" version)
+  _vcode=$(read_prop "$PROP_FILE" versionCode)
+  _name=$(read_prop "$PROP_FILE" name)
+  [ -n "$_ver" ] || _ver="unknown"
+  [ -n "$_vcode" ] || _vcode="0"
+  [ -n "$_name" ] || _name="ProtoHub Zygisk Runtime"
+
+  _enabled="true"
+  _state="active"
+  if [ -e "$ACTIVE_DIR/remove" ]; then
+    _enabled="false"
+    _state="pending_remove"
+  elif [ -e "$ACTIVE_DIR/disable" ]; then
+    _enabled="false"
+    _state="disabled"
+  elif [ ! -d "$ACTIVE_DIR" ]; then
+    _enabled="false"
+    _state="not_installed"
+  fi
+
+  _staged="false"
+  [ -d "$UPDATE_DIR" ] && _staged="true"
+
+  _zinfo=$(detect_zygisk)
+  _z_impl=$(printf '%s' "$_zinfo" | awk -F '\t' '{print $1}')
+  _z_ver=$(printf '%s' "$_zinfo" | awk -F '\t' '{print $2}')
+  _z_active=$(printf '%s' "$_zinfo" | awk -F '\t' '{print $3}')
+
+  _dex_exists="false"
+  _dex_bytes="0"
+  _dex_sha12=""
+  if [ -f "$DEX_FILE" ] && [ ! -L "$DEX_FILE" ]; then
+    _dex_exists="true"
+    _dex_bytes=$(wc -c < "$DEX_FILE" 2>/dev/null | tr -dc '0-9')
+    [ -n "$_dex_bytes" ] || _dex_bytes="0"
+    _dex_hash=$(sha256sum "$DEX_FILE" 2>/dev/null | awk '{print $1}')
+    _dex_sha12=$(printf '%s' "$_dex_hash" | cut -c1-12)
+  fi
+
+  _scope_valid="false"
+  _scope_err=""
+  _scope_count="0"
+  _scope_entries=""
+  _scope_staged_diff="false"
+  if [ -f "$SCOPE_FILE" ] && [ -f "$UPDATE_DIR/scope.conf" ] && ! cmp -s "$SCOPE_FILE" "$UPDATE_DIR/scope.conf"; then
+    _scope_staged_diff="true"
+  fi
+
+  if _parsed=$(parse_scope_file "$SCOPE_FILE"); then
+    _scope_valid="true"
+    _scope_entries="$_parsed"
+  else
+    _scope_err="$_parsed"
+  fi
+
+  _procs_json="["
+  _first_proc="1"
+  _running_count="0"
+  if [ "$_scope_valid" = "true" ] && [ -n "$_scope_entries" ]; then
+    _old_ifs="$IFS"
+    IFS='
+'
+    for _proc in $_scope_entries; do
+      [ -n "$_proc" ] || continue
+      _scope_count=$((_scope_count + 1))
+      _pkg="${_proc%%:*}"
+      _pid=$(pidof "$_proc" 2>/dev/null | awk '{print $1}')
+      if [ -n "$_pid" ] && is_uint "$_pid"; then
+        _running="true"
+        _running_count=$((_running_count + 1))
+        _rmaps=$(count_resident_maps "$_pid")
+      else
+        _running="false"
+        _pid="0"
+        _rmaps="0"
+      fi
+      [ "$_first_proc" = "1" ] || _procs_json="$_procs_json,"
+      _first_proc="0"
+      _procs_json="$_procs_json{\"process\":$(json_str "$_proc"),\"package\":$(json_str "$_pkg"),\"running\":$_running,\"pid\":$_pid,\"resident_so_maps\":$_rmaps}"
+    done
+    IFS="$_old_ifs"
+  fi
+  _procs_json="$_procs_json]"
+
+  _json="{\"ok\":true,\"module\":{\"id\":$(json_str "$MOD_ID"),\"name\":$(json_str "$_name"),\"version\":$(json_str "$_ver"),\"version_code\":$(json_str "$_vcode"),\"enabled\":$_enabled,\"state\":$(json_str "$_state"),\"staged_update\":$_staged},\"zygisk\":{\"implementation\":$(json_str "$_z_impl"),\"version\":$(json_str "$_z_ver"),\"active\":$_z_active},\"dex\":{\"exists\":$_dex_exists,\"bytes\":$_dex_bytes,\"sha256_12\":$(json_str "$_dex_sha12")},\"scope\":{\"valid\":$_scope_valid,\"count\":$_scope_count,\"running_count\":$_running_count,\"error\":$(json_str "$_scope_err"),\"staged_diff\":$_scope_staged_diff},\"processes\":$_procs_json}"
+  emit_b64 "$_json"
+}
+
+# ---------------- Subcommand: packages [user|all] ----------------
+cmd_packages() {
+  _filter="${1:-user}"
+  case "$_filter" in
+    user|all) ;;
+    *) emit_error "Invalid filter: must be user or all" ;;
+  esac
+
+  _tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ph_pkg.XXXXXX" 2>/dev/null || mktemp -d "$ACTIVE_DIR/.ph_pkg.XXXXXX") || emit_error "Cannot create temp workspace"
+  _pkg_file="$_tmp_dir/pkgs.txt"
+  _scope_list="$_tmp_dir/scope.txt"
+  _run_file="$_tmp_dir/running.txt"
+
+  if [ "$_filter" = "user" ]; then
+    pm list packages -3 2>/dev/null | sed 's/\r$//' | sed -n 's/^package://p' | LC_ALL=C sort -u > "$_pkg_file"
+  else
+    pm list packages 2>/dev/null | sed 's/\r$//' | sed -n 's/^package://p' | LC_ALL=C sort -u > "$_pkg_file"
+  fi
+
+  if _parsed=$(parse_scope_file "$SCOPE_FILE"); then
+    printf '%s\n' "$_parsed" > "$_scope_list"
+  else
+    : > "$_scope_list"
+  fi
+
+  # Fast single-pass running process discovery via ps, with pidof fallback when needed.
+  if ps -A -o PID,ARGS >/dev/null 2>&1; then
+    ps -A -o PID,ARGS 2>/dev/null | LC_ALL=C awk '
+      $1 ~ /^[0-9]+$/ && $2 != "" {
+        proc = $2
+        sub(/^\[/, "", proc)
+        sub(/\]$/, "", proc)
+        if (!(proc in seen)) {
+          seen[proc] = $1
+          print proc "\t" $1
+        }
+      }
+    ' > "$_run_file"
+  else
+    : > "$_run_file"
+  fi
+
+  # If ps produced no entries (or in minimal test environments), fall back to pidof for listed packages.
+  if [ ! -s "$_run_file" ] && [ -s "$_pkg_file" ]; then
+    while IFS= read -r _p; do
+      [ -n "$_p" ] || continue
+      _ppid=$(pidof "$_p" 2>/dev/null | awk '{print $1}')
+      if [ -n "$_ppid" ] && is_uint "$_ppid"; then
+        printf '%s\t%s\n' "$_p" "$_ppid" >> "$_run_file"
+      fi
+    done < "$_pkg_file"
+  fi
+
+  # Portable phase-separator awk so BusyBox / Toybox / mawk / gawk behave identically.
+  _combined="$_tmp_dir/combined.txt"
+  {
+    cat "$_scope_list"
+    printf '\n===PH_PHASE_SEP===\n'
+    cat "$_run_file"
+    printf '\n===PH_PHASE_SEP===\n'
+    cat "$_pkg_file"
+  } > "$_combined"
+
+  _items=$(LC_ALL=C awk '
+    BEGIN {
+      ORS = ""
+      phase = 0
+      printf "["
+      first = 1
+    }
+    $0 == "===PH_PHASE_SEP===" {
+      phase++
+      next
+    }
+    phase == 0 {
+      if ($0 == "") next
+      entry = $0
+      pkg = entry
+      sub(/:.*/, "", pkg)
+      if (entry == pkg) exact_scope[pkg] = 1
+      else sub_scope[pkg] = 1
+      next
+    }
+    phase == 1 {
+      split($0, parts, "\t")
+      if (parts[1] != "" && parts[2] ~ /^[0-9]+$/) run_pid[parts[1]] = parts[2]
+      next
+    }
+    phase == 2 {
+      pkg = $0
+      if (pkg !~ /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+$/ || length(pkg) > 255) next
+      if (!first) printf ","
+      first = 0
+      in_sc = (pkg in exact_scope) ? "true" : "false"
+      has_sub = (pkg in sub_scope) ? "true" : "false"
+      pid = (pkg in run_pid) ? run_pid[pkg] : 0
+      is_run = (pid > 0) ? "true" : "false"
+      printf "{\"package\":\"%s\",\"in_scope\":%s,\"has_subprocesses\":%s,\"running\":%s,\"pid\":%d}", pkg, in_sc, has_sub, is_run, pid
+    }
+    END {
+      printf "]"
+    }
+  ' "$_combined")
+
+  rm -rf -- "$_tmp_dir"
+  emit_b64 "{\"ok\":true,\"filter\":$(json_str "$_filter"),\"packages\":$_items}"
+}
+
+# ---------------- Subcommand: scope-get ----------------
+cmd_scope_get() {
+  _exists="false"
+  _bytes="0"
+  _valid="false"
+  _err=""
+  _raw_json='""'
+  _entries_json="[]"
+  _count="0"
+  _staged_diff="false"
+
+  if [ -f "$SCOPE_FILE" ] && [ ! -L "$SCOPE_FILE" ]; then
+    _exists="true"
+    _bytes=$(wc -c < "$SCOPE_FILE" | tr -dc '0-9')
+    [ -n "$_bytes" ] || _bytes="0"
+    if [ "$_bytes" -le 65536 ] && ! file_has_nul "$SCOPE_FILE"; then
+      _raw_json=$(json_str_file "$SCOPE_FILE")
+    fi
+    if _parsed=$(parse_scope_file "$SCOPE_FILE"); then
+      _valid="true"
+      if [ -n "$_parsed" ]; then
+        _entries_json=$(printf '%s\n' "$_parsed" | lines_to_json_array)
+        _count=$(printf '%s\n' "$_parsed" | awk 'NF { c++ } END { print c + 0 }')
+      fi
+    else
+      _err="$_parsed"
+    fi
+  else
+    _err="scope.conf not found"
+  fi
+
+  if [ -f "$SCOPE_FILE" ] && [ -f "$UPDATE_DIR/scope.conf" ] && ! cmp -s "$SCOPE_FILE" "$UPDATE_DIR/scope.conf"; then
+    _staged_diff="true"
+  fi
+
+  emit_b64 "{\"ok\":true,\"exists\":$_exists,\"bytes\":$_bytes,\"valid\":$_valid,\"error\":$(json_str "$_err"),\"count\":$_count,\"staged_diff\":$_staged_diff,\"entries\":$_entries_json,\"raw\":$_raw_json}"
+}
+
+# ---------------- Subcommand: scope-set <base64_content> ----------------
+cmd_scope_set() {
+  _b64="$1"
+  [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || emit_error "Active module directory unavailable"
+  [ ! -L "$SCOPE_FILE" ] && [ ! -d "$SCOPE_FILE" ] || emit_error "Target scope.conf is invalid"
+
+  # Allow empty string for explicitly empty scope.conf; otherwise enforce strict Base64 charset and size cap.
+  if [ -n "$_b64" ]; then
+    [ "${#_b64}" -le 87384 ] || emit_error "Encoded scope payload exceeds 64 KiB limit"
+    case "$_b64" in
+      *[!A-Za-z0-9+/=]*) emit_error "Invalid Base64 characters in scope payload" ;;
+    esac
+  fi
+
+  _tmp=$(mktemp "$ACTIVE_DIR/.scope.conf.tmp.XXXXXX") || emit_error "Cannot create staging file in module directory"
+  if [ -n "$_b64" ]; then
+    if ! printf '%s' "$_b64" | base64 -d > "$_tmp" 2>/dev/null; then
+      rm -f -- "$_tmp"
+      emit_error "Failed to decode Base64 scope payload"
+    fi
+  else
+    : > "$_tmp"
+  fi
+
+  if ! _parsed=$(parse_scope_file "$_tmp"); then
+    rm -f -- "$_tmp"
+    emit_error "$_parsed"
+  fi
+
+  if ! chmod 0600 "$_tmp" || ! mv -f "$_tmp" "$SCOPE_FILE"; then
+    rm -f -- "$_tmp"
+    emit_error "Atomic replacement of scope.conf failed"
+  fi
+
+  _bytes=$(wc -c < "$SCOPE_FILE" | tr -dc '0-9')
+  [ -n "$_bytes" ] || _bytes="0"
+  _entries_json="[]"
+  _count="0"
+  if [ -n "$_parsed" ]; then
+    _entries_json=$(printf '%s\n' "$_parsed" | lines_to_json_array)
+    _count=$(printf '%s\n' "$_parsed" | awk 'NF { c++ } END { print c + 0 }')
+  fi
+
+  emit_b64 "{\"ok\":true,\"saved\":true,\"bytes\":$_bytes,\"count\":$_count,\"entries\":$_entries_json}"
+}
+
+# ---------------- Subcommand: restart <pkg> ----------------
+cmd_restart() {
+  _pkg="$1"
+  is_valid_package "$_pkg" || emit_error "Invalid package name"
+  if am force-stop "$_pkg" >/dev/null 2>&1; then
+    emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"stopped\":true}"
+  else
+    emit_error "Failed to force-stop $_pkg"
+  fi
+}
+
+# ---------------- Subcommand: captures ----------------
+cmd_captures() {
+  _pkgs=""
+  if _parsed=$(parse_scope_file "$SCOPE_FILE"); then
+    if [ -n "$_parsed" ]; then
+      _pkgs=$(printf '%s\n' "$_parsed" | sed 's/:.*//' | LC_ALL=C sort -u)
+    fi
+  fi
+
+  _arr="["
+  _first="1"
+  if [ -n "$_pkgs" ]; then
+    _old_ifs="$IFS"
+    IFS='
+'
+    for _pkg in $_pkgs; do
+      is_valid_package "$_pkg" || continue
+      _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures"
+      _int_dir="$DATA_ROOT/$_pkg/files/protohub_captures"
+      _shards="0"
+      _total_bytes="0"
+      _latest_mtime="0"
+      _primary_path="$_ext_dir"
+      _ext_shards="0"
+      _int_shards="0"
+
+      for _dir in "$_ext_dir" "$_int_dir"; do
+        [ -d "$_dir" ] && [ ! -L "$_dir" ] || continue
+        for _f in "$_dir"/capture-*.jsonl; do
+          [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+          _sm=$(stat_size_mtime "$_f")
+          _fsz=${_sm%% *}
+          _fmt=${_sm#* }
+          is_uint "$_fsz" || _fsz=0
+          is_uint "$_fmt" || _fmt=0
+          _shards=$((_shards + 1))
+          _total_bytes=$((_total_bytes + _fsz))
+          if [ "$_dir" = "$_ext_dir" ]; then
+            _ext_shards=$((_ext_shards + 1))
+          else
+            _int_shards=$((_int_shards + 1))
+          fi
+          if [ "$_fmt" -ge "$_latest_mtime" ]; then
+            _latest_mtime="$_fmt"
+            _primary_path="$_dir"
+          fi
+        done
+      done
+
+      if [ "$_ext_shards" -eq 0 ] && [ "$_int_shards" -gt 0 ]; then
+        _primary_path="$_int_dir"
+      fi
+
+      [ "$_first" = "1" ] || _arr="$_arr,"
+      _first="0"
+      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"shards\":$_shards,\"external_shards\":$_ext_shards,\"internal_shards\":$_int_shards,\"total_bytes\":$_total_bytes,\"latest_mtime\":$_latest_mtime,\"path\":$(json_str "$_primary_path")}"
+    done
+    IFS="$_old_ifs"
+  fi
+  _arr="$_arr]"
+
+  emit_b64 "{\"ok\":true,\"apps\":$_arr}"
+}
+
+# Find the latest capture-*.jsonl shard for a validated package.
+find_latest_shard() {
+  _pkg="$1"
+  _best=""
+  _best_mtime="-1"
+  for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$DATA_ROOT/$_pkg/files/protohub_captures"; do
+    [ -d "$_dir" ] && [ ! -L "$_dir" ] || continue
+    for _f in "$_dir"/capture-*.jsonl; do
+      [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+      _sm=$(stat_size_mtime "$_f")
+      _fmt=${_sm#* }
+      is_uint "$_fmt" || _fmt=0
+      if [ -z "$_best" ] || [ "$_fmt" -gt "$_best_mtime" ]; then
+        _best="$_f"
+        _best_mtime="$_fmt"
+      elif [ "$_fmt" -eq "$_best_mtime" ]; then
+        # Tie-break lexicographically (capture-%013d-%04d.jsonl sorts chronologically).
+        _b1=$(basename "$_best")
+        _b2=$(basename "$_f")
+        if [ "$(printf '%s\n%s\n' "$_b1" "$_b2" | LC_ALL=C sort | tail -n 1)" = "$_b2" ]; then
+          _best="$_f"
+        fi
+      fi
+    done
+  done
+  printf '%s' "$_best"
+}
+
+# ---------------- Subcommand: capture-tail <pkg> [limit] ----------------
+cmd_capture_tail() {
+  _pkg="$1"
+  _limit="${2:-20}"
+  is_valid_package "$_pkg" || emit_error "Invalid package name"
+  is_uint "$_limit" && [ "$_limit" -ge 1 ] || emit_error "Invalid limit"
+  [ "$_limit" -le 50 ] || _limit=50
+
+  _latest=$(find_latest_shard "$_pkg")
+  if [ -z "$_latest" ]; then
+    emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"shard_path\":\"\",\"shard_name\":\"\",\"limit\":$_limit,\"lines\":[]}"
+    return 0
+  fi
+
+  _sname=$(basename "$_latest")
+  _lines_json=$(tail -n "$_limit" "$_latest" 2>/dev/null | lines_to_json_array)
+  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"shard_path\":$(json_str "$_latest"),\"shard_name\":$(json_str "$_sname"),\"limit\":$_limit,\"lines\":$_lines_json}"
+}
+
+# ---------------- Subcommand: capture-export <pkg> ----------------
+cmd_capture_export() {
+  _pkg="$1"
+  is_valid_package "$_pkg" || emit_error "Invalid package name"
+
+  _export_dir="$SDCARD_ROOT/Download/ProtoHubCaptures/$_pkg"
+  _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures"
+  _int_dir="$DATA_ROOT/$_pkg/files/protohub_captures"
+
+  _exported="0"
+  _bytes="0"
+
+  for _dir in "$_ext_dir" "$_int_dir"; do
+    [ -d "$_dir" ] && [ ! -L "$_dir" ] || continue
+    for _f in "$_dir"/capture-*.jsonl; do
+      [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+      if [ "$_exported" -eq 0 ]; then
+        mkdir -p "$_export_dir" || emit_error "Cannot create export directory"
+      fi
+      _bn=$(basename "$_f")
+      _dst="$_export_dir/$_bn"
+      if [ "$_dir" = "$_int_dir" ] && [ -e "$_dst" ]; then
+        _dst="$_export_dir/internal-$_bn"
+      fi
+      cp -f "$_f" "$_dst" || emit_error "Failed to copy $_bn"
+      _sm=$(stat_size_mtime "$_dst")
+      _fsz=${_sm%% *}
+      is_uint "$_fsz" || _fsz=0
+      _exported=$((_exported + 1))
+      _bytes=$((_bytes + _fsz))
+    done
+  done
+
+  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"export_dir\":$(json_str "$_export_dir"),\"exported_files\":$_exported,\"total_bytes\":$_bytes}"
+}
+
+# ---------------- Subcommand: capture-clear <pkg> ----------------
+cmd_capture_clear() {
+  _pkg="$1"
+  is_valid_package "$_pkg" || emit_error "Invalid package name"
+
+  _deleted="0"
+  for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$DATA_ROOT/$_pkg/files/protohub_captures"; do
+    [ -d "$_dir" ] && [ ! -L "$_dir" ] || continue
+    for _f in "$_dir"/capture-*.jsonl; do
+      [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+      if rm -f -- "$_f"; then
+        _deleted=$((_deleted + 1))
+      fi
+    done
+  done
+
+  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"deleted_files\":$_deleted}"
+}
+
+# ---------------- Subcommand: logs [lines] ----------------
+cmd_logs() {
+  _lines="${1:-120}"
+  is_uint "$_lines" && [ "$_lines" -ge 1 ] || emit_error "Invalid lines count"
+  [ "$_lines" -le 1000 ] || _lines=1000
+
+  _tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ph_logs.XXXXXX" 2>/dev/null || mktemp -d "$ACTIVE_DIR/.ph_logs.XXXXXX") || emit_error "Cannot create temp workspace"
+  _log_file="$_tmp_dir/logcat.txt"
+  _diag_file="$_tmp_dir/diag.txt"
+
+  if command -v logcat >/dev/null 2>&1; then
+    logcat -d -t "$_lines" -s ProtoHubZygisk > "$_log_file" 2>&1 || true
+  else
+    printf '%s\n' "logcat command unavailable" > "$_log_file"
+  fi
+
+  if [ -f "$ACTION_FILE" ] && [ ! -L "$ACTION_FILE" ]; then
+    sh "$ACTION_FILE" > "$_diag_file" 2>&1 || true
+  else
+    printf '%s\n' "action.sh unavailable" > "$_diag_file"
+  fi
+
+  _log_json=$(json_str_file "$_log_file")
+  _diag_json=$(json_str_file "$_diag_file")
+  rm -rf -- "$_tmp_dir"
+
+  emit_b64 "{\"ok\":true,\"lines_requested\":$_lines,\"logcat\":$_log_json,\"diagnostics\":$_diag_json}"
+}
+
+# ---------------- Main Dispatch ----------------
+CMD="$1"
+case "$CMD" in
+  status)
+    [ "$#" -eq 1 ] || emit_error "Usage: webui.sh status"
+    cmd_status
+    ;;
+  packages)
+    [ "$#" -le 2 ] || emit_error "Usage: webui.sh packages [user|all]"
+    cmd_packages "${2:-user}"
+    ;;
+  scope-get)
+    [ "$#" -eq 1 ] || emit_error "Usage: webui.sh scope-get"
+    cmd_scope_get
+    ;;
+  scope-set)
+    [ "$#" -eq 2 ] || emit_error "Usage: webui.sh scope-set <base64_content>"
+    cmd_scope_set "$2"
+    ;;
+  restart)
+    [ "$#" -eq 2 ] || emit_error "Usage: webui.sh restart <pkg>"
+    cmd_restart "$2"
+    ;;
+  captures)
+    [ "$#" -eq 1 ] || emit_error "Usage: webui.sh captures"
+    cmd_captures
+    ;;
+  capture-tail)
+    [ "$#" -ge 2 ] && [ "$#" -le 3 ] || emit_error "Usage: webui.sh capture-tail <pkg> [limit]"
+    cmd_capture_tail "$2" "${3:-20}"
+    ;;
+  capture-export)
+    [ "$#" -eq 2 ] || emit_error "Usage: webui.sh capture-export <pkg>"
+    cmd_capture_export "$2"
+    ;;
+  capture-clear)
+    [ "$#" -eq 2 ] || emit_error "Usage: webui.sh capture-clear <pkg>"
+    cmd_capture_clear "$2"
+    ;;
+  logs)
+    [ "$#" -le 2 ] || emit_error "Usage: webui.sh logs [lines]"
+    cmd_logs "${2:-120}"
+    ;;
+  *)
+    emit_error "Unsupported command: $CMD"
+    ;;
+esac

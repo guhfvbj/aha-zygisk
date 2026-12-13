@@ -224,11 +224,22 @@ androidComponents {
                 check(scope.isFile && scope.readLines().all { it.substringBefore('#').isBlank() }) {
                     "The packaged process scope must be empty"
                 }
+                val webuiScript = zygiskTemplateDir.resolve("webui.sh")
+                check(webuiScript.isFile && webuiScript.length() > 0L) {
+                    "Missing or empty webui.sh: $webuiScript"
+                }
+                val webrootIndex = zygiskTemplateDir.resolve("webroot/index.html")
+                check(webrootIndex.isFile && webrootIndex.length() > 0L) {
+                    "Missing or empty webroot/index.html: $webrootIndex"
+                }
             }
             from(zygiskTemplateDir) {
-                include("module.prop", "customize.sh", "action.sh", "scope.conf", "META-INF/**")
-                filesMatching(listOf("customize.sh", "action.sh", "META-INF/com/google/android/update-binary")) {
+                include("module.prop", "customize.sh", "action.sh", "webui.sh", "scope.conf", "webroot/**", "META-INF/**")
+                filesMatching(listOf("customize.sh", "action.sh", "webui.sh", "META-INF/com/google/android/update-binary")) {
                     permissions { unix("rwxr-xr-x") }
+                }
+                filesMatching("webroot/**") {
+                    permissions { unix("rw-r--r--") }
                 }
             }
             from(dexDir) {

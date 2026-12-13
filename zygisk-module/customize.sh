@@ -12,7 +12,7 @@ case "$ARCH" in
   *) abort "! Unsupported architecture: $ARCH" ;;
 esac
 
-for FILE in dex/classes.dex action.sh module.prop zygisk/arm64-v8a.so zygisk/armeabi-v7a.so; do
+for FILE in dex/classes.dex action.sh webui.sh webroot/index.html module.prop zygisk/arm64-v8a.so zygisk/armeabi-v7a.so; do
   [ -s "$MODPATH/$FILE" ] && [ ! -L "$MODPATH/$FILE" ] || abort "! Invalid $FILE"
 done
 [ -f "$MODPATH/scope.conf" ] && [ ! -L "$MODPATH/scope.conf" ] || abort "! Missing scope.conf"
@@ -27,6 +27,7 @@ fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/action.sh" 0 0 0755
+set_perm "$MODPATH/webui.sh" 0 0 0755
 set_perm "$MODPATH/scope.conf" 0 0 0600
 
 protohub_hash() {
@@ -53,6 +54,8 @@ protohub_same_native() {
 protohub_publish() {
   _src="$MODPATH/$1"
   _dst="$ACTIVE_DIR/$1"
+  _dst_dir=$(dirname "$_dst")
+  [ -d "$_dst_dir" ] && [ ! -L "$_dst_dir" ] || return 1
   [ ! -d "$_dst" ] && [ ! -L "$_dst" ] || return 1
   _tmp=$(mktemp "$_dst.tmp.XXXXXX") || return 1
   if cp -f "$_src" "$_tmp" && chmod "$2" "$_tmp" && mv -f "$_tmp" "$_dst"; then
@@ -62,11 +65,61 @@ protohub_publish() {
   return 1
 }
 
+# Atomically publish webroot/** files via same-directory rename and prune stale files.
+protohub_publish_webroot() {
+  _src_root="$MODPATH/webroot"
+  _dst_root="$ACTIVE_DIR/webroot"
+  [ -d "$_src_root" ] && [ ! -L "$_src_root" ] || return 1
+  [ ! -L "$_dst_root" ] || return 1
+  if [ ! -d "$_dst_root" ]; then
+    mkdir -p "$_dst_root" && chmod 0755 "$_dst_root" || return 1
+  fi
+
+  _file_list=$(find "$_src_root" -type f ! -type l 2>/dev/null) || return 1
+  _old_ifs="$IFS"
+  IFS='
+'
+  for _src_file in $_file_list; do
+    [ -n "$_src_file" ] || continue
+    _rel="${_src_file#$_src_root/}"
+    _parent_rel=$(dirname "$_rel")
+    if [ "$_parent_rel" != "." ]; then
+      _parent_dst="$_dst_root/$_parent_rel"
+      [ ! -L "$_parent_dst" ] || { IFS="$_old_ifs"; return 1; }
+      mkdir -p "$_parent_dst" && chmod 0755 "$_parent_dst" || { IFS="$_old_ifs"; return 1; }
+    fi
+    if ! protohub_publish "webroot/$_rel" 0644; then
+      IFS="$_old_ifs"
+      return 1
+    fi
+  done
+
+  # Remove stale files left over from older WebUI releases.
+  _existing_list=$(find "$_dst_root" -type f ! -type l 2>/dev/null)
+  for _dst_file in $_existing_list; do
+    [ -n "$_dst_file" ] || continue
+    _rel="${_dst_file#$_dst_root/}"
+    case "$_rel" in
+      *.tmp.*) continue ;;
+    esac
+    if [ ! -f "$_src_root/$_rel" ]; then
+      rm -f "$_dst_file"
+    fi
+  done
+  IFS="$_old_ifs"
+  return 0
+}
+
 if protohub_same_native; then
   if protohub_publish dex/classes.dex 0644; then
     ui_print "- DEX published for the next cold start. No device reboot required."
     protohub_publish action.sh 0755 && protohub_publish module.prop 0644 \
       || ui_print "! Diagnostics metadata pending until reboot"
+    if protohub_publish webui.sh 0755 && protohub_publish_webroot; then
+      ui_print "- WebUI (webui.sh + webroot/) hot-synced without reboot."
+    else
+      ui_print "! WebUI hot-sync pending until reboot"
+    fi
   else
     ui_print "! DEX publication failed. Staged files take effect after reboot."
   fi

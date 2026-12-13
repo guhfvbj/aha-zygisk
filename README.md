@@ -19,10 +19,10 @@
 | 文档 | 内容范围 |
 | --- | --- |
 | [01. 系统架构与技术路线](docs/01-architecture-and-roadmap.md) | 总体目标、端侧/进程外分工、全模块依赖矩阵、线程与锁模型、强弱引用所有权边界、资源预算与故障降级 |
-| [02. Native 加载器与 Companion 协议](docs/02-native-loader-and-protocol.md) | `CMakeLists.txt` 约束、`scope.hpp` 语法、Companion 二进制帧与 `sealed memfd` 校验、JNI 移交契约与 `customize.sh`/`action.sh` 规格 |
+| [02. Native 加载器与 Companion 协议](docs/02-native-loader-and-protocol.md) | `CMakeLists.txt` 约束、`scope.hpp` 语法、Companion 二进制帧与 `sealed memfd` 校验、JNI 移交契约与 `customize.sh`/`action.sh`/`webui.sh` 规格 |
 | [03. 网络探测与精准冗余采集规格](docs/03-probes-and-capture-spec.md) | `ObjectGraphScanner`、`ChainProxySupport`、`WeakIdentitySet`、OkHttp/Retrofit/MTOP 探测器、噪音过滤、精准冗余采样状态机与完整 NDJSON 逐字段 Schema |
 | [04. 宿主执行桥、离线蒸馏与网关接入](docs/04-host-bridge-and-distillation.md) | `HostClientRegistry`、`OkHttpProtocolExecutor`/`MtopProtocolExecutor`、`tools/distill_ndjson.py` 规则、MCP 网关协作与新增协议栈扩展指南 |
-| [05. 构建、测试与真机联调手册](docs/05-build-test-and-dev-guide.md) | 外部构建机环境、Gradle/C++/Python/Shell 验证命令、刷入配置、免重启热更、拉取蒸馏实操与排障清单 |
+| [05. 构建、测试与真机联调手册](docs/05-build-test-and-dev-guide.md) | 外部构建机环境、Gradle/C++/Python/Shell/JS 验证命令、SukiSU Ultra 内置 WebUI 使用、刷入配置、免重启热更、拉取蒸馏实操与排障清单 |
 
 ---
 
@@ -41,7 +41,7 @@
                                             宿主内轻量协议执行桥（弱引用复用宿主原生客户端与会话上下文）
 ```
 
-1. **端侧通用容器底座**：Zygisk API v5、`scope.hpp` 严格白名单校验、活跃目录单真源快照读取、`sealed memfd` + `SCM_RIGHTS`、移交后立即 `dlclose` 与同 `.so` 哈希免重启 DEX 热更新。
+1. **端侧通用容器底座与内置 WebUI**：Zygisk API v5、`scope.hpp` 严格白名单校验、活跃目录单真源快照读取、`sealed memfd` + `SCM_RIGHTS`、移交后立即 `dlclose`、同 `.so` 哈希免重启 DEX/WebUI 热更新，以及完全离线的 SukiSU Ultra / KernelSU / APatch 内置 WebUI（`webroot/` + `webui.sh`）。
 2. **多栈零 ART Hook 静默探测**：基于 `ObjectGraphScanner`、`ChainProxySupport` 与 `WeakIdentitySet`，通过 `TrafficProbePlugin` 统一适配 OkHttp（`peekBody` 非破坏读体，跳过 `isOneShot`）、Retrofit（兼容 R8 混淆结构特征）与 MTOP 过滤链，并支持有限次低频延迟补扫与 `HttpGroup` 等自定义扩展。
 3. **精准冗余与低功耗采集**：热路径零正则剔除静态资源、埋点心跳与超限包；`PreciseRedundancySampler` 合并跨层重复观测，按归一化端点与 FNV-1a JSON 结构指纹保留有限对照样本，并为非 2xx 错误与新结构变体预留独立槽位；单线程阻塞休眠异步落盘 `.jsonl`。
 4. **数据脱敏策略**：初期 Demo 默认使用 `CaptureRecordProcessor.PASSTHROUGH` 保留完整原始报文便于无损分析，后期直接注入自定义处理器即可实现字段脱敏与敏感域过滤。
@@ -79,8 +79,10 @@ protohub-zygisk/
 │           └── java/com/protohub/zygisk/       # 7 组离线 JUnit 4 单元测试
 ├── tools/
 │   ├── distill_ndjson.py                       # 纯标准库进程外 NDJSON 契约蒸馏工具
-│   └── tests/test_distill_ndjson.py            # Python 离线单元测试
-└── zygisk-module/                              # module.prop, scope.conf, customize.sh, action.sh, META-INF/
+│   └── tests/
+│       ├── test_distill_ndjson.py              # NDJSON 蒸馏离线单测
+│       └── test_webui_assets.py                # WebUI 静态资产、webui.sh 契约与打包一致性离线测试
+└── zygisk-module/                              # module.prop, scope.conf, customize.sh, action.sh, webui.sh, webroot/, META-INF/
 ```
 
 ---
@@ -93,9 +95,10 @@ protohub-zygisk/
 .\gradlew.bat :app:assembleZygiskDebug
 .\gradlew.bat :app:assembleZygiskRelease
 
-# 2. 离线 Python 蒸馏工具测试与 Shell 静态语法检查
+# 2. 离线 Python 单元测试、Shell 与 WebUI JS 静态语法检查
 python3 -B -m unittest discover -s tools/tests -v
-sh -n zygisk-module/customize.sh && sh -n zygisk-module/action.sh && sh -n zygisk-module/META-INF/com/google/android/update-binary
+sh -n zygisk-module/customize.sh && sh -n zygisk-module/action.sh && sh -n zygisk-module/webui.sh && sh -n zygisk-module/META-INF/com/google/android/update-binary
+node --check zygisk-module/webroot/app.js
 ```
 
 完整构建环境、C++ 单测、真机刷入、免重启热更与拉取蒸馏实操请参阅 [docs/05-build-test-and-dev-guide.md](docs/05-build-test-and-dev-guide.md)。

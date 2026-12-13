@@ -55,7 +55,8 @@
 2. `d8` 输出且仅输出单个 `classes.dex`，大小处于 `8 B .. 16 MiB`；
 3. AAR 中 `jni/arm64-v8a/libprotohub_zygisk.so` 与 `jni/armeabi-v7a/libprotohub_zygisk.so` 均存在且非空；
 4. 模板 `zygisk-module/scope.conf` 仅含注释和空行（防止误把开发者个人包名打进发布包）；
-5. `customize.sh`、`action.sh`、`META-INF/com/google/android/update-binary` 均具备 `0755` 可执行权限。
+5. `zygisk-module/webui.sh` 与 `zygisk-module/webroot/index.html` 均存在且非空；
+6. `customize.sh`、`action.sh`、`webui.sh`、`META-INF/com/google/android/update-binary` 均具备 `0755` 可执行权限，`webroot/**` 文件具备 `0644` 权限。
 
 ### 2.3 C++ 作用域解析宿主机单测（`scope_test.cpp`）
 
@@ -63,12 +64,15 @@
 g++ -std=c++17 -Wall -Wextra -Iapp/src/main/cpp app/src/test/cpp/scope_test.cpp -o /tmp/scope_test && /tmp/scope_test
 ```
 
-### 2.4 Python 离线蒸馏工具单测与 Shell 静态语法检查
+### 2.4 Python 离线单测、Shell 与 WebUI JS 静态语法检查
 
 ```bash
 python3 -B -m unittest discover -s tools/tests -v
-sh -n zygisk-module/customize.sh && sh -n zygisk-module/action.sh && sh -n zygisk-module/META-INF/com/google/android/update-binary
+sh -n zygisk-module/customize.sh && sh -n zygisk-module/action.sh && sh -n zygisk-module/webui.sh && sh -n zygisk-module/META-INF/com/google/android/update-binary
+node --check zygisk-module/webroot/app.js
 ```
+
+其中 `tools/tests/test_webui_assets.py` 会离线校验 `webui.sh` 全部子命令（含 `scope.hpp` 同构边界拦截与原子写回）、`webroot/` 零外链离线契约与 Material You / 双模式桥接结构，以及 `app/build.gradle.kts` 与 `customize.sh` 的打包与热同步一致性。
 
 ---
 
@@ -79,8 +83,17 @@ sh -n zygisk-module/customize.sh && sh -n zygisk-module/action.sh && sh -n zygis
 2. 在 Root 管理器中刷入 `protohub-zygisk-v0.2.0-debug.zip`（开发联调推荐）或 `release.zip`。
 3. **重启一次设备**，让 Zygisk 注册 `zygisk/<abi>.so` 与 Companion。
 
-### 3.2 配置目标进程白名单（`scope.conf`）
-刷入后默认白名单为空，不托管任何第三方应用。通过 Root Shell 编辑活跃配置（**无需重启**）：
+### 3.2 使用 SukiSU Ultra / KernelSU / APatch 内置 WebUI 管理模块
+模块内置完全离线的 WebUI（`webroot/index.html` + `webui.sh`），自动继承 `/internal/colors.css` Material You 动态配色并适配状态栏与手势安全区。在 SukiSU Ultra / KernelSU / APatch 的模块列表中点击 **ProtoHub Zygisk Runtime** 旁的 **WebUI / 打开** 图标即可进入 4 个功能页：
+1. **概览（Status）**：查看模块版本、启用态、Zygisk 实现与版本、活跃 DEX 体积与 SHA-256 前 12 位、白名单计数，监控运行中托管进程的 PID 与 `resident_so_maps=0` 卸载状态，并支持一键强停目标应用。
+2. **作用域（Scope）**：支持**应用勾选模式**（搜索包名、按「仅第三方 / 仅已启用 / 全部应用」筛选、保留现有 `:suffix` 子进程与注释批量保存）与**原始 `scope.conf` 文本模式**（实时执行与 `scope.hpp` 同构校验并原子替换），免重启并在应用下次冷启动生效。
+3. **捕获（Captures）**：展示白名单各应用的 `capture-*.jsonl` 分片统计，展开预览最近捕获记录（方法、状态码、协议栈、归一化路径、采样原因、重复抑制数、耗时、页面 Activity），点击单条可在抽屉弹窗查看完整原始请求/响应头与正文，并支持一键**导出到 `/sdcard/Download/ProtoHubCaptures/<pkg>/`** 与带二次确认的**清空分片**。
+4. **日志（Logs）**：查看 `action.sh` 只读诊断摘要与 `ProtoHubZygisk` 近期 Logcat，支持按等级与关键词筛选及一键复制。
+
+> 若在普通桌面/手机浏览器直接打开 `zygisk-module/webroot/index.html`，页面会提示需在 SukiSU Ultra / KernelSU / APatch WebUI 中使用，并提供可选「加载演示数据预览」便于离线验收界面交互。
+
+### 3.3 命令行配置目标进程白名单（`scope.conf`）
+也可直接通过 Root Shell 编辑活跃配置（**无需重启**）：
 
 ```bash
 adb shell su -c 'cat > /data/adb/modules/protohub_zygisk/scope.conf << "EOF"
@@ -98,11 +111,11 @@ adb shell su -c 'sh /data/adb/modules/protohub_zygisk/action.sh'
 
 正常输出中，正在运行的目标进程应显示 `resident_so_maps=0`（证明 `.so` 在移交后已完整卸载）。
 
-### 3.3 免重启热更新
-当仅修改 Java 源码（`probe/`、`capture/`、`bridge/`、`runtime/`）而未改动 `app/src/main/cpp/` 时，两个 ABI 的 `.so` SHA-256 保持一致：
+### 3.4 免重启热更新
+当仅修改 Java 源码（`probe/`、`capture/`、`bridge/`、`runtime/`）或 WebUI 资产（`zygisk-module/webui.sh`、`zygisk-module/webroot/**`）而未改动 `app/src/main/cpp/` 时，两个 ABI 的 `.so` SHA-256 保持一致：
 1. 重新打包 ZIP 并直接刷入；
-2. `customize.sh` 自动检测 `.so` 哈希一致，原子发布新版 `dex/classes.dex`、`action.sh` 与 `module.prop`，同时保留设备原有 `scope.conf`；
-3. 强停并冷启目标应用即可加载新版 DEX，无需重启手机。
+2. `customize.sh` 自动检测 `.so` 哈希一致，原子发布新版 `dex/classes.dex`、`action.sh`、`module.prop`、`webui.sh` 与 `webroot/`（自动清理旧静态残留），同时保留设备原有 `scope.conf`；
+3. 重新打开 WebUI 即刻生效；强停并冷启目标应用即可加载新版 DEX，无需重启手机。
 
 ---
 

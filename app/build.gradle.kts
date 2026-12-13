@@ -34,7 +34,7 @@ check(
 android {
     namespace = "com.protohub.zygisk"
     compileSdk = androidApi
-    ndkVersion = "28.2.13676358"
+    ndkVersion = providers.gradleProperty("protohub.ndkVersion").orElse("28.2.13676358").get()
 
     defaultConfig {
         minSdk = minAndroidApi

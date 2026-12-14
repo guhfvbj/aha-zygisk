@@ -79,6 +79,9 @@ def _resolve_parts(cur: Any, parts: Sequence[str], idx: int) -> Any:
     if key:
         if isinstance(cur, dict):
             cur = cur.get(key)
+        elif isinstance(cur, list) and key.isdigit():
+            pos = int(key)
+            cur = cur[pos] if 0 <= pos < len(cur) else None
         else:
             return None
     if cur is None:

@@ -265,10 +265,24 @@ public final class HostClientRegistry {
                     }
                     String targetDomain = extractRegistrableSuffix(targetHost);
                     if (!targetDomain.isEmpty()) {
+                        Object bestDomainClient = null;
+                        int bestDomainInterceptors = -1;
                         for (Map.Entry<String, WeakReference<Object>> e : okHttpHostAffinity.entrySet()) {
                             Object live = e.getValue() != null ? e.getValue().get() : null;
                             if (live != null && targetDomain.equals(extractRegistrableSuffix(e.getKey()))) {
-                                return live;
+                                int cnt = getInterceptorCountLocked(type, live);
+                                if (bestDomainClient == null || cnt > bestDomainInterceptors) {
+                                    bestDomainClient = live;
+                                    bestDomainInterceptors = cnt;
+                                }
+                            }
+                        }
+                        if (bestDomainClient != null) {
+                            int globalMax = getMaxInterceptorCountLocked(type);
+                            // Avoid picking a bare telemetry/HTTPDNS sibling client (e.g. 1-2 interceptors)
+                            // over the main signing API client (e.g. 44 interceptors) on parent-domain fallback!
+                            if (bestDomainInterceptors * 2 >= globalMax) {
+                                return bestDomainClient;
                             }
                         }
                     }
@@ -301,6 +315,31 @@ public final class HostClientRegistry {
             okHttpHostAffinity.remove(host);
         }
         return live;
+    }
+
+    private int getInterceptorCountLocked(ClientType type, Object client) {
+        if (type == null || client == null) return 0;
+        List<WeakSlot> list = slotsByType.get(type);
+        if (list == null) return 0;
+        for (WeakSlot slot : list) {
+            if (slot.ref.get() == client) {
+                return slot.interceptorCount;
+            }
+        }
+        return 0;
+    }
+
+    private int getMaxInterceptorCountLocked(ClientType type) {
+        if (type == null) return 0;
+        List<WeakSlot> list = slotsByType.get(type);
+        if (list == null) return 0;
+        int max = 0;
+        for (WeakSlot slot : list) {
+            if (slot.ref.get() != null && slot.interceptorCount > max) {
+                max = slot.interceptorCount;
+            }
+        }
+        return max;
     }
 
     private static String extractRegistrableSuffix(String host) {

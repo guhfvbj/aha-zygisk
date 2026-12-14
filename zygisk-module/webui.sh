@@ -1964,9 +1964,16 @@ cmd_wake_headless() {
   _existing_pid=$(pidof "$_pkg" 2>/dev/null | awk '{print $1}' || true)
   is_uint "$_existing_pid" || _existing_pid=0
 
+  _auth=$(discover_main_provider_authority "$_pkg")
+
   if [ "$_existing_pid" -gt 0 ]; then
     if command -v am >/dev/null 2>&1; then
       am unfreeze "$_pkg" >/dev/null 2>&1 || true
+    fi
+    # Trigger a synchronous ContentProvider.call ping so OEM background-freezers (e.g. ColorOS HANS)
+    # unfreeze the running process (reason=Provider) before the caller connects over 127.0.0.1.
+    if [ -n "$_auth" ] && command -v content >/dev/null 2>&1; then
+      content call --uri "content://$_auth/" --method ping >/dev/null 2>&1 || true
     fi
     _probe=$(probe_live_bridge_endpoint "$_pkg")
     _b_ready=$(printf '%s' "$_probe" | awk '{print $1}')
@@ -1974,12 +1981,11 @@ cmd_wake_headless() {
     _b_port=$(printf '%s' "$_probe" | awk '{print $3}')
     _b_path=$(printf '%s' "$_probe" | awk '{print $4}')
     if [ "$_b_ready" = "1" ]; then
-      emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"woken\":false,\"method\":\"already_running\",\"authority\":\"\",\"pid\":$_b_pid,\"port\":$_b_port,\"bridge_ready\":true,\"path\":$(json_str "$_b_path")}"
+      emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"woken\":false,\"method\":\"already_running\",\"authority\":$(json_str "$_auth"),\"pid\":$_b_pid,\"port\":$_b_port,\"bridge_ready\":true,\"path\":$(json_str "$_b_path")}"
       return 0
     fi
   fi
 
-  _auth=$(discover_main_provider_authority "$_pkg")
   _method="broadcast"
   if [ -n "$_auth" ] && command -v content >/dev/null 2>&1; then
     _method="provider"

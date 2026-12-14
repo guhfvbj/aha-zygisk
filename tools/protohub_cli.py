@@ -1082,6 +1082,51 @@ def get_auth_status(
     return {"ok": True, "count": len(apps_out), "apps": apps_out}
 
 
+_PROVIDER_AUTHORITY_CACHE: Dict[str, str] = {}
+
+
+def _poke_headless_provider(pkg: str, authority: str = "") -> bool:
+    """Sends a lightweight sync Binder ContentProvider.call ping so OEM background-freezer (e.g. ColorOS HANS)
+    immediately unfreezes an already-running headless process before a bridge RPC."""
+    auth = (authority or _PROVIDER_AUTHORITY_CACHE.get(pkg) or "").strip()
+    if not auth:
+        return False
+    nsenter_bin = shutil.which("nsenter") or ("/usr/bin/nsenter" if os.path.exists("/usr/bin/nsenter") else "")
+    if not nsenter_bin:
+        return False
+    try:
+        env = _build_android_nsenter_env()
+        subprocess.run(
+            [nsenter_bin, "-t", "1", "-m", "--", "/system/bin/content", "call", "--uri", f"content://{auth}/", "--method", "ping"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.5,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _wait_for_live_bridge_clients(
+    pkg: str,
+    max_wait_s: float = 4.0,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """After headless wake, wait briefly for async OkHttp/TTNet/Mtop probes to register >=1 live client."""
+    deadline = time.monotonic() + max(0.0, float(max_wait_s))
+    last_ping: Dict[str, Any] = {}
+    while True:
+        last_ping = ping_bridge(pkg, timeout_s=1.5, cfg=cfg)
+        clients = last_ping.get("clients") if isinstance(last_ping.get("clients"), dict) else {}
+        total = sum(int(v or 0) for v in clients.values())
+        if last_ping.get("alive") and total > 0:
+            return last_ping
+        if time.monotonic() >= deadline:
+            return last_ping
+        time.sleep(0.35)
+
+
 def wake_headless(
     pkg: str,
     wait_sec: int = 5,
@@ -1090,7 +1135,16 @@ def wake_headless(
     if not is_valid_package(pkg):
         return {"ok": False, "error": f"Invalid package name: {pkg}"}
     w = max(1, min(15, int(wait_sec)))
-    return run_webui(["wake-headless", pkg, str(w)], cfg)
+    res = run_webui(["wake-headless", pkg, str(w)], cfg)
+    if isinstance(res, dict):
+        auth = str(res.get("authority") or "").strip()
+        if auth:
+            _PROVIDER_AUTHORITY_CACHE[pkg] = auth
+        if res.get("ok") and res.get("bridge_ready"):
+            p = _wait_for_live_bridge_clients(pkg, max_wait_s=min(5.0, float(w)), cfg=cfg)
+            if isinstance(p.get("clients"), dict):
+                res["clients"] = p["clients"]
+    return res
 
 
 def stop_headless(
@@ -1701,17 +1755,30 @@ def _execute_via_live_bridge(
             if not pr.get("ok"):
                 return None, str(pr.get("error") or "bridge_ping_failed")
         except Exception as exc:
+            if _poke_headless_provider(pkg):
+                try:
+                    pr = send_bridge_rpc(ep, "ping", timeout_s=1.5, connect_timeout_s=1.2)
+                    if not pr.get("ok"):
+                        return None, str(pr.get("error") or "bridge_ping_failed")
+                except Exception as exc2:
+                    return None, f"{type(exc2).__name__}: {exc2}"
+            else:
+                return None, f"{type(exc).__name__}: {exc}"
+    rpc_req = dict(proto_req)
+    rpc_req.pop("endpoint_key", None)
+    rpc_req["timeout_ms"] = int(timeout_s * 1000)
+    for attempt in range(2):
+        try:
+            rpc = send_bridge_rpc(ep, "execute", {"request": rpc_req}, timeout_s=timeout_s)
+            if rpc.get("ok") and isinstance(rpc.get("response"), dict):
+                return rpc["response"], ""
+            return None, str(rpc.get("error") or "bridge_execute_failed")
+        except Exception as exc:
+            if attempt == 0 and isinstance(exc, (TimeoutError, socket.timeout, ConnectionRefusedError, ConnectionResetError)):
+                if _poke_headless_provider(pkg):
+                    continue
             return None, f"{type(exc).__name__}: {exc}"
-    try:
-        rpc_req = dict(proto_req)
-        rpc_req.pop("endpoint_key", None)
-        rpc_req["timeout_ms"] = int(timeout_s * 1000)
-        rpc = send_bridge_rpc(ep, "execute", {"request": rpc_req}, timeout_s=timeout_s)
-        if rpc.get("ok") and isinstance(rpc.get("response"), dict):
-            return rpc["response"], ""
-        return None, str(rpc.get("error") or "bridge_execute_failed")
-    except Exception as exc:
-        return None, f"{type(exc).__name__}: {exc}"
+    return None, "bridge_execute_failed"
 
 
 def _decode_http_bytes(raw: bytes, content_encoding: str) -> str:
@@ -3357,12 +3424,13 @@ def distill_package(
     if not is_valid_package(pkg):
         raise ValueError(f"Invalid package name: {pkg}")
 
-    existing_dirs = [str(d) for d in resolve_capture_dirs(pkg, conf) if d.is_dir()]
+    existing_dirs = [d for d in resolve_capture_dirs(pkg, conf) if d.is_dir()]
     if not existing_dirs:
         return {"ok": False, "error": f"No capture directory found for {pkg}"}
 
-    records, malformed = distill_ndjson.load_records(existing_dirs)
-    draft = distill_ndjson.distill_records(records, malformed)
+    records, malformed = distill_ndjson.load_ndjson_paths(existing_dirs)
+    draft = distill_ndjson.distill_records(records)
+    draft["malformed_lines_skipped"] = malformed
 
     if out_path:
         p = Path(out_path)

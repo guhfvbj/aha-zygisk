@@ -5,6 +5,7 @@ import android.app.Application;
 
 import com.protohub.zygisk.ZygiskEntry;
 import com.protohub.zygisk.bridge.CompositeProtocolExecutor;
+import com.protohub.zygisk.bridge.HostBridgeServer;
 import com.protohub.zygisk.bridge.HostClientRegistry;
 import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.capture.CaptureRecordProcessor;
@@ -12,6 +13,7 @@ import com.protohub.zygisk.capture.CaptureSink;
 import com.protohub.zygisk.capture.PageContextTracker;
 import com.protohub.zygisk.capture.PreciseRedundancySampler;
 import com.protohub.zygisk.capture.RotatingNdjsonWriter;
+import com.protohub.zygisk.capture.SettledEndpointRegistry;
 import com.protohub.zygisk.capture.TrafficNoiseFilter;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
 import com.protohub.zygisk.runtime.DexStaticHolderIndexer;
@@ -20,6 +22,7 @@ import com.protohub.zygisk.runtime.ObjectGraphScanner;
 import com.protohub.zygisk.runtime.PluginRegistry;
 import com.protohub.zygisk.runtime.RuntimeLogger;
 
+import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -110,6 +113,8 @@ public final class TrafficProbePlugin implements HostPlugin {
     private final AtomicBoolean activityScanRunning = new AtomicBoolean(false);
 
     private volatile CapturePipeline pipeline;
+    private volatile SettledEndpointRegistry settledRegistry;
+    private volatile HostBridgeServer bridgeServer;
     private volatile AppRuntimeContext currentContext;
     private volatile Thread rescanThread;
     private volatile String captureDirLabel = "none";
@@ -664,6 +669,14 @@ public final class TrafficProbePlugin implements HostPlugin {
         return pipeline;
     }
 
+    public SettledEndpointRegistry getSettledRegistry() {
+        return settledRegistry;
+    }
+
+    public HostBridgeServer getBridgeServer() {
+        return bridgeServer;
+    }
+
     @Override
     public String id() {
         return PLUGIN_ID;
@@ -685,11 +698,18 @@ public final class TrafficProbePlugin implements HostPlugin {
         pageTracker.attach(context.getApplication());
 
         CaptureSink sink = injectedSink;
+        File captureDir = null;
         if (sink == null && context.getApplicationContext() != null) {
-            sink = RotatingNdjsonWriter.createForContext(context.getApplicationContext());
+            RotatingNdjsonWriter writer = RotatingNdjsonWriter.createForContext(context.getApplicationContext());
+            sink = writer;
+            if (writer != null) {
+                captureDir = writer.getOutputDir();
+            }
+        } else if (sink instanceof RotatingNdjsonWriter) {
+            captureDir = ((RotatingNdjsonWriter) sink).getOutputDir();
         }
-        this.captureDirLabel = (sink instanceof RotatingNdjsonWriter)
-                ? ((RotatingNdjsonWriter) sink).getOutputDir().getAbsolutePath()
+        this.captureDirLabel = (captureDir != null)
+                ? captureDir.getAbsolutePath()
                 : (sink != null ? sink.getClass().getSimpleName() : "none");
         pipeline = new CapturePipeline(
                 new TrafficNoiseFilter(),
@@ -698,6 +718,23 @@ public final class TrafficProbePlugin implements HostPlugin {
                 recordProcessor,
                 sink
         );
+        if (captureDir != null) {
+            SettledEndpointRegistry settled = SettledEndpointRegistry.forCaptureDir(captureDir);
+            this.settledRegistry = settled;
+            pipeline.setSettledRegistry(settled);
+
+            HostBridgeServer srv = new HostBridgeServer(
+                    captureDir,
+                    context.getPackageName(),
+                    clientRegistry,
+                    protocolExecutor,
+                    context,
+                    settled
+            );
+            if (srv.start()) {
+                this.bridgeServer = srv;
+            }
+        }
 
         int attached = runProbesOnce(context);
         logScanSummary("initial", context, attached);
@@ -728,6 +765,11 @@ public final class TrafficProbePlugin implements HostPlugin {
         }
         pageTracker.detach();
         jsseProbe.unbindPipeline();
+        HostBridgeServer srv = this.bridgeServer;
+        this.bridgeServer = null;
+        if (srv != null) {
+            srv.stop();
+        }
         CapturePipeline activePipeline = pipeline;
         if (activePipeline != null) {
             activePipeline.flush(1000L);
@@ -791,6 +833,9 @@ public final class TrafficProbePlugin implements HostPlugin {
                 + ", ttnet=" + clientRegistry.countAlive(HostClientRegistry.ClientType.TTNET)
                 + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP)
                 + ", jsse=" + jsseProbe.formatStatusSummary()
+                + ", settledRules=" + (settledRegistry != null ? settledRegistry.getRuleCount() : 0)
+                + "(skipped=" + (settledRegistry != null ? settledRegistry.getSuppressedCount() : 0L) + ")"
+                + ", bridgePort=" + (bridgeServer != null && bridgeServer.isRunning() ? bridgeServer.getPort() : 0)
                 + ", liveClients=" + clientRegistry.totalAliveCount()
                 + ", captureDir=" + captureDirLabel + ")");
     }

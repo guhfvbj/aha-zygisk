@@ -77,6 +77,9 @@ class WebUiStaticAssetsTest(unittest.TestCase):
         self.assertIn('id="recordModal"', index_html)
         self.assertIn('id="toolModal"', index_html)
         self.assertIn('id="confirmModal"', index_html)
+        self.assertIn('id="btnSyncSettled"', index_html)
+        self.assertIn('id="btnExpandAllTools"', index_html)
+        self.assertIn('id="btnCollapseAllTools"', index_html)
 
         # CSS pinned viewport-locked shell + safe areas + Material You token inheritance + 5-tab nav + app icons
         self.assertIn("position: fixed;", style_css)
@@ -101,6 +104,10 @@ class WebUiStaticAssetsTest(unittest.TestCase):
         self.assertIn("listPackages", app_js)
         self.assertIn("ksu://icon/", app_js)
         self.assertIn("parseToolFilesIntoAppGroups", app_js)
+        self.assertIn("toolsExpandedApps", app_js)
+        self.assertIn("data-toggle-tool-app", app_js)
+        self.assertIn("tool-item-compact", app_js)
+        self.assertIn("syncSettledFromUi", app_js)
         self.assertIn("SukiSU Ultra", app_js)
 
         # action.sh must not use the grep -c ... || echo 0 double-zero pattern
@@ -554,6 +561,67 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         self.assertEqual(0, rc)
         self.assertTrue(deleted["deleted"])
         self.assertFalse((self.sdcard_tools_dir / "com.demo.idle.json").exists())
+
+    def test_scope_add_remove_sync_settled_and_bridge_info(self) -> None:
+        # 1. scope-add & idempotent re-add & scope-remove
+        rc, added = self._run_webui("scope-add", "com.demo.brandnew")
+        self.assertEqual(0, rc)
+        self.assertTrue(added["ok"])
+        self.assertTrue(added["added"])
+        self.assertEqual(4, added["count"])
+
+        rc, dup = self._run_webui("scope-add", "com.demo.brandnew")
+        self.assertEqual(0, rc)
+        self.assertFalse(dup["added"])
+        self.assertTrue(dup["already_present"])
+
+        rc, removed = self._run_webui("scope-remove", "com.demo.brandnew")
+        self.assertEqual(0, rc)
+        self.assertTrue(removed["removed"])
+        self.assertEqual(3, removed["count"])
+
+        # 2. sync-settled extracts endpoint_key & noise_endpoints_excluded into settled_endpoints.txt
+        contract = {
+            "package_name": "com.example.shop",
+            "tools": [
+                {"name": "shop_feed", "endpoint_key": "GET api.shop.example/v1/feed"},
+                {"name": "shop_detail", "endpoint_key": "POST api.shop.example/v1/detail"},
+            ],
+            "noise_endpoints_excluded": ["GET api.shop.example/v1/banner"],
+        }
+        (self.sdcard_tools_dir / "com.example.shop.json").write_text(
+            json.dumps(contract, indent=2), encoding="utf-8"
+        )
+        rc, synced = self._run_webui("sync-settled")
+        self.assertEqual(0, rc)
+        self.assertTrue(synced["ok"])
+        self.assertEqual(1, len(synced["synced"]))
+        self.assertEqual("com.example.shop", synced["synced"][0]["package"])
+        self.assertEqual(3, synced["synced"][0]["rules"])
+
+        manifest = Path(synced["synced"][0]["path"])
+        self.assertTrue(manifest.is_file())
+        lines = manifest.read_text(encoding="utf-8").splitlines()
+        self.assertIn("GET api.shop.example/v1/feed", lines)
+        self.assertIn("POST api.shop.example/v1/detail", lines)
+        self.assertIn("GET api.shop.example/v1/banner", lines)
+
+        # 3. bridge-info reports live .bridge_endpoint without exposing token
+        cap_dir = self.sdcard_root / "Android" / "data" / "com.example.shop" / "files" / "protohub_captures"
+        (cap_dir / ".bridge_endpoint").write_text(
+            json.dumps({"port": 45123, "token": "secret1234", "pid": 1001}),
+            encoding="utf-8",
+        )
+        rc, binfo = self._run_webui("bridge-info", "com.example.shop")
+        self.assertEqual(0, rc)
+        self.assertTrue(binfo["ok"])
+        self.assertEqual(1, len(binfo["bridges"]))
+        b0 = binfo["bridges"][0]
+        self.assertTrue(b0["has_endpoint"])
+        self.assertTrue(b0["alive"])
+        self.assertEqual(45123, b0["port"])
+        self.assertEqual(1001, b0["pid"])
+        self.assertNotIn("token", b0)
 
 
 if __name__ == "__main__":

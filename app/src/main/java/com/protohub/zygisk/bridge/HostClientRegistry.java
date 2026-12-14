@@ -1,11 +1,15 @@
 package com.protohub.zygisk.bridge;
 
+import com.protohub.zygisk.capture.EndpointNormalizer;
+
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -37,18 +41,29 @@ public final class HostClientRegistry {
         }
     }
 
+    private static final int MAX_HOST_AFFINITY_ENTRIES = 128;
+
     private static final class WeakSlot {
         final String tag;
         final WeakReference<Object> ref;
+        int interceptorCount;
 
         WeakSlot(String tag, Object instance) {
             this.tag = tag;
             this.ref = new WeakReference<>(instance);
+            this.interceptorCount = 0;
         }
     }
 
     private final Object lock = new Object();
     private final Map<ClientType, List<WeakSlot>> slotsByType = new EnumMap<>(ClientType.class);
+    private final LinkedHashMap<String, WeakReference<Object>> okHttpHostAffinity =
+            new LinkedHashMap<String, WeakReference<Object>>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, WeakReference<Object>> eldest) {
+                    return size() > MAX_HOST_AFFINITY_ENTRIES;
+                }
+            };
 
     public HostClientRegistry() {
         for (ClientType t : ClientType.values()) {
@@ -182,11 +197,126 @@ public final class HostClientRegistry {
         }
     }
 
+    /**
+     * Records the observed interceptor count on a registered client so host-bridge execution can
+     * prefer API clients carrying host signing interceptors over bare image/push clients.
+     */
+    public void recordInterceptorCount(ClientType type, Object client, int count) {
+        if (type == null || client == null || count < 0) {
+            return;
+        }
+        synchronized (lock) {
+            List<WeakSlot> list = slotsByType.get(type);
+            if (list == null) return;
+            pruneClearedLocked(list);
+            for (WeakSlot slot : list) {
+                if (slot.ref.get() == client) {
+                    slot.interceptorCount = count;
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * Records that {@code client} recently handled traffic for {@code host} (weakly referenced).
+     */
+    public void recordHostAffinity(String host, Object client) {
+        if (host == null || host.isEmpty() || client == null) {
+            return;
+        }
+        String normHost = host.trim().toLowerCase(Locale.US);
+        if (normHost.isEmpty()) {
+            return;
+        }
+        synchronized (lock) {
+            WeakReference<Object> existing = okHttpHostAffinity.get(normHost);
+            if (existing != null && existing.get() == client) {
+                return;
+            }
+            okHttpHostAffinity.put(normHost, new WeakReference<>(client));
+        }
+    }
+
+    /**
+     * Resolves the best live client for {@code url}:
+     * <ol>
+     *   <li>If {@code tag} is explicitly provided, uses {@link #getByTag};</li>
+     *   <li>For {@link ClientType#OKHTTP}, prefers the live client with exact host or parent-domain
+     *       affinity for {@code url};</li>
+     *   <li>Falls back to the live client with the highest recorded interceptor count, then
+     *       {@link #getPrimary}.</li>
+     * </ol>
+     */
+    public Object resolveBestClientForUrl(ClientType type, String tag, String url) {
+        if (type == null) {
+            return null;
+        }
+        if (tag != null && !tag.isEmpty()) {
+            return getByTag(type, tag);
+        }
+        synchronized (lock) {
+            if (type == ClientType.OKHTTP && url != null && !url.isEmpty()) {
+                String targetHost = EndpointNormalizer.parseUrl(url).host;
+                if (!targetHost.isEmpty()) {
+                    Object exact = lookupLiveAffinityLocked(targetHost);
+                    if (exact != null) {
+                        return exact;
+                    }
+                    String targetDomain = extractRegistrableSuffix(targetHost);
+                    if (!targetDomain.isEmpty()) {
+                        for (Map.Entry<String, WeakReference<Object>> e : okHttpHostAffinity.entrySet()) {
+                            Object live = e.getValue() != null ? e.getValue().get() : null;
+                            if (live != null && targetDomain.equals(extractRegistrableSuffix(e.getKey()))) {
+                                return live;
+                            }
+                        }
+                    }
+                }
+            }
+
+            List<WeakSlot> list = slotsByType.get(type);
+            if (list == null) {
+                return null;
+            }
+            pruneClearedLocked(list);
+            Object best = null;
+            int bestInterceptors = -1;
+            for (WeakSlot slot : list) {
+                Object live = slot.ref.get();
+                if (live != null && slot.interceptorCount > bestInterceptors) {
+                    best = live;
+                    bestInterceptors = slot.interceptorCount;
+                }
+            }
+            return best;
+        }
+    }
+
+    private Object lookupLiveAffinityLocked(String host) {
+        WeakReference<Object> ref = okHttpHostAffinity.get(host);
+        if (ref == null) return null;
+        Object live = ref.get();
+        if (live == null) {
+            okHttpHostAffinity.remove(host);
+        }
+        return live;
+    }
+
+    private static String extractRegistrableSuffix(String host) {
+        if (host == null || host.isEmpty()) return "";
+        int lastDot = host.lastIndexOf('.');
+        if (lastDot <= 0) return host;
+        int prevDot = host.lastIndexOf('.', lastDot - 1);
+        return prevDot >= 0 ? host.substring(prevDot + 1) : host;
+    }
+
     public void clear() {
         synchronized (lock) {
             for (List<WeakSlot> list : slotsByType.values()) {
                 list.clear();
             }
+            okHttpHostAffinity.clear();
         }
     }
 

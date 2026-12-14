@@ -39,7 +39,11 @@ public final class OkHttpProtocolExecutor implements HostProtocolExecutor {
             return ProtocolResponse.failure(NAME, "missing-url", 0L);
         }
 
-        Object client = registry.getByTag(HostClientRegistry.ClientType.OKHTTP, request.clientTag);
+        Object client = registry.resolveBestClientForUrl(
+                HostClientRegistry.ClientType.OKHTTP,
+                request.clientTag,
+                request.url
+        );
         if (client == null) {
             return ProtocolResponse.failure(NAME, "no-live-okhttp-client", elapsedMs(startNs));
         }

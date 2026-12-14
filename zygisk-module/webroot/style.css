@@ -824,6 +824,93 @@ code {
   cursor: pointer;
 }
 
+.tool-app-head {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tool-app-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.tool-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  font-size: 13px;
+  color: var(--c-on-surface-variant);
+  background: var(--c-surface-container);
+  transition: transform 0.14s ease;
+}
+
+.tool-app-card.expanded .tool-chevron {
+  transform: rotate(90deg);
+}
+
+.tool-app-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tool-app-card.collapsed .tool-app-body {
+  display: none;
+}
+
+.tool-item-compact {
+  padding: 8px 10px;
+  gap: 3px;
+}
+
+.tool-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tool-item-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.tool-item-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tool-item-desc {
+  font-size: 11px;
+  color: var(--c-on-surface-variant);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tool-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--c-on-surface-variant);
+}
+
 .capture-app-actions {
   display: flex;
   flex-wrap: wrap;

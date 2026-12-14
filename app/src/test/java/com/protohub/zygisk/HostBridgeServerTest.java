@@ -1,0 +1,166 @@
+package com.protohub.zygisk;
+
+import com.protohub.zygisk.bridge.CompositeProtocolExecutor;
+import com.protohub.zygisk.bridge.HostBridgeServer;
+import com.protohub.zygisk.bridge.HostClientRegistry;
+import com.protohub.zygisk.bridge.HostProtocolExecutor;
+import com.protohub.zygisk.bridge.ProtocolRequest;
+import com.protohub.zygisk.bridge.ProtocolResponse;
+import com.protohub.zygisk.capture.CaptureObservationScope;
+import com.protohub.zygisk.capture.SettledEndpointRegistry;
+import com.protohub.zygisk.runtime.AppRuntimeContext;
+
+import org.json.JSONObject;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+public class HostBridgeServerTest {
+
+    @Rule
+    public TemporaryFolder tempFolder = new TemporaryFolder();
+
+    @Test
+    public void bridgeServerAuthenticatesPingsExecutesInsideObservationScopeAndReloadsSettled() throws Exception {
+        File capDir = tempFolder.newFolder("bridge_cap");
+        File settledFile = new File(capDir, SettledEndpointRegistry.FILENAME);
+        try (FileOutputStream fos = new FileOutputStream(settledFile)) {
+            fos.write("GET api.example.com/v1/feed\n".getBytes(StandardCharsets.UTF_8));
+        }
+
+        SettledEndpointRegistry settled = new SettledEndpointRegistry(settledFile);
+        HostClientRegistry registry = new HostClientRegistry();
+        HostBridgeTest.FakeExecOkHttpClient fakeClient = new HostBridgeTest.FakeExecOkHttpClient();
+        registry.register(HostClientRegistry.ClientType.OKHTTP, "api", fakeClient);
+
+        AtomicBoolean scopeActiveDuringExecute = new AtomicBoolean(false);
+        CompositeProtocolExecutor executor = new CompositeProtocolExecutor();
+        // Wrap with an HTTP-group custom test executor OR observe via OkHttp + custom executor
+        executor.registerExecutor(new HostProtocolExecutor() {
+            @Override
+            public boolean supports(HostClientRegistry.ClientType clientType) {
+                return clientType == HostClientRegistry.ClientType.CUSTOM;
+            }
+
+            @Override
+            public ProtocolResponse execute(ProtocolRequest request, HostClientRegistry reg, AppRuntimeContext ctx) {
+                scopeActiveDuringExecute.set(CaptureObservationScope.isClientProbeActive());
+                return ProtocolResponse.builder()
+                        .success(true)
+                        .statusCode(200)
+                        .body("{\"echo\":\"" + request.url + "\"}")
+                        .executedBy("scope-check-executor")
+                        .build();
+            }
+        });
+
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.example.bridge", "com.example.bridge");
+
+        HostBridgeServer server = new HostBridgeServer(
+                capDir, "com.example.bridge", registry, executor, ctx, settled);
+        assertTrue(server.start());
+        try {
+            File epFile = new File(capDir, HostBridgeServer.ENDPOINT_FILENAME);
+            assertTrue(epFile.isFile());
+            JSONObject meta = new JSONObject(readFileUtf8(epFile));
+            int port = meta.getInt("port");
+            String token = meta.getString("token");
+            assertEquals(server.getPort(), port);
+            assertEquals(32, token.length());
+
+            // 1. Unauthorized token rejected
+            JSONObject unauth = rpc(port, new JSONObject().put("token", "wrong").put("action", "ping"));
+            assertFalse(unauth.getBoolean("ok"));
+            assertEquals("unauthorized", unauth.getString("error"));
+
+            // 2. Ping returns live client counts and settled rules
+            JSONObject ping = rpc(port, new JSONObject().put("token", token).put("action", "ping"));
+            assertTrue(ping.getBoolean("ok"));
+            assertEquals("com.example.bridge", ping.getString("package"));
+            assertEquals(1, ping.getJSONObject("clients").getInt("okhttp"));
+            assertEquals(1, ping.getInt("settled_rules"));
+
+            // 3. Execute through OkHttpProtocolExecutor
+            JSONObject execReq = new JSONObject()
+                    .put("token", token)
+                    .put("action", "execute")
+                    .put("request", new JSONObject()
+                            .put("preferred_client", "OKHTTP")
+                            .put("method", "POST")
+                            .put("url", "https://api.example.com/v1/items")
+                            .put("query_params", new JSONObject().put("page", "2"))
+                            .put("headers", new JSONObject().put("X-Caller", "eta"))
+                            .put("body", "{\"k\":1}"));
+            JSONObject execResp = rpc(port, execReq);
+            assertTrue(execResp.getBoolean("ok"));
+            JSONObject protoResp = execResp.getJSONObject("response");
+            assertTrue(protoResp.getBoolean("success"));
+            assertEquals(200, protoResp.getInt("status_code"));
+            assertEquals("okhttp-executor", protoResp.getString("executed_by"));
+            assertTrue(protoResp.getString("body").contains("page=2"));
+
+            // 4. Verify CaptureObservationScope is active during bridge execution (prevents self-capture)
+            JSONObject scopeReq = new JSONObject()
+                    .put("token", token)
+                    .put("action", "execute")
+                    .put("request", new JSONObject()
+                            .put("preferred_client", "CUSTOM")
+                            .put("url", "https://api.example.com/v1/self"));
+            JSONObject scopeResp = rpc(port, scopeReq);
+            assertTrue(scopeResp.getBoolean("ok"));
+            assertTrue(scopeActiveDuringExecute.get());
+
+            // 5. Update settled_endpoints.txt and invoke reload_settled immediately
+            try (FileOutputStream fos = new FileOutputStream(settledFile)) {
+                fos.write("GET api.example.com/v1/feed\nPOST api.example.com/v1/items\n"
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            JSONObject reload = rpc(port, new JSONObject().put("token", token).put("action", "reload_settled"));
+            assertTrue(reload.getBoolean("ok"));
+            assertEquals(2, reload.getInt("settled_rules"));
+        } finally {
+            server.stop();
+        }
+        assertFalse(server.isRunning());
+        assertFalse(new File(capDir, HostBridgeServer.ENDPOINT_FILENAME).exists());
+    }
+
+    private static JSONObject rpc(int port, JSONObject req) throws Exception {
+        try (Socket sock = new Socket("127.0.0.1", port)) {
+            sock.setSoTimeout(5000);
+            OutputStream out = sock.getOutputStream();
+            out.write((req.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            String line = br.readLine();
+            return new JSONObject(line);
+        }
+    }
+
+    private static String readFileUtf8(File f) throws Exception {
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+            return sb.toString();
+        }
+    }
+}

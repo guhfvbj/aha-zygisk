@@ -209,10 +209,11 @@
               </div>
             </div>
             <div class="storage-box" id="toolsStorageBox">
-              <div class="storage-label">本地存储目录（外部 Agent 可直接读取）</div>
+              <div class="storage-label">本地存储目录与外部 Agent / MCP 接入</div>
               <div class="storage-paths mono" id="toolsStorageDirs">/data/adb/modules/protohub_zygisk/tools&#10;/sdcard/Download/ProtoHubTools</div>
               <div class="toolbar-btns" style="margin-top:8px">
-                <button type="button" class="btn btn-tonal btn-sm" id="btnCopyAgentCmd">复制 Agent 读取命令</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSyncSettled">同步已沉淀去重</button>
+                <button type="button" class="btn btn-tonal btn-sm" id="btnCopyAgentCmd">复制 Agent / MCP 命令</button>
               </div>
             </div>
           </div>
@@ -221,8 +222,14 @@
             <div class="search-row">
               <input type="search" id="toolsSearchInput" class="input" placeholder="搜索工具名、端点、应用名或包名" autocomplete="off" spellcheck="false">
             </div>
-            <div class="chip-row" id="toolsAppFilterChips">
-              <button type="button" class="filter-chip active" data-tool-app="ALL">全部应用</button>
+            <div class="toolbar-row">
+              <div class="chip-row" id="toolsAppFilterChips" style="margin-bottom:0">
+                <button type="button" class="filter-chip active" data-tool-app="ALL">全部应用</button>
+              </div>
+              <div class="toolbar-btns">
+                <button type="button" class="btn btn-text btn-sm" id="btnExpandAllTools">全部展开</button>
+                <button type="button" class="btn btn-text btn-sm" id="btnCollapseAllTools">全部折叠</button>
+              </div>
             </div>
             <div class="list-stack" id="toolsGroupList">
               <div class="empty-state">加载中...</div>

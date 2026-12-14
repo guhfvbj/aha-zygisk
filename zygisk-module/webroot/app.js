@@ -47,9 +47,10 @@
     modalRecord: null,
     modalPretty: true,
     toolsStorageDirs: ['/data/adb/modules/protohub_zygisk/tools', '/sdcard/Download/ProtoHubTools'],
-    toolsAgentCommand: 'PROTOHUB_RAW_JSON=1 sh /data/adb/modules/protohub_zygisk/webui.sh tools',
+    toolsAgentCommand: 'python3 tools/protohub_cli.py tools list --json\n# MCP stdio server: python3 tools/protohub_mcp.py',
     toolsFiles: [],
     toolsAppGroups: [],
+    toolsExpandedApps: new Set(),
     toolsFilterApp: 'ALL',
     toolsSearch: '',
     modalTool: null,
@@ -1066,6 +1067,16 @@
       return Promise.resolve({ ok: true, source: src, name: fname, deleted: true });
     }
 
+    if (cmd === 'sync-settled') {
+      const groups = parseToolFilesIntoAppGroups(store.toolFiles);
+      const synced = groups.map((g) => ({
+        package: g.packageName,
+        rules: g.tools.filter((t) => Boolean(t.endpointKey)).length,
+        path: '/sdcard/Android/data/' + g.packageName + '/files/protohub_captures/settled_endpoints.txt',
+      }));
+      return Promise.resolve({ ok: true, synced });
+    }
+
     if (cmd === 'logs') {
       return Promise.resolve({
         ok: true,
@@ -1658,7 +1669,8 @@
     try {
       const resp = await execRoot(['tools']);
       state.toolsStorageDirs = Array.isArray(resp.storage_dirs) ? resp.storage_dirs : state.toolsStorageDirs;
-      state.toolsAgentCommand = resp.agent_command || state.toolsAgentCommand;
+      const baseCmd = resp.agent_command || 'PROTOHUB_RAW_JSON=1 sh /data/adb/modules/protohub_zygisk/webui.sh tools';
+      state.toolsAgentCommand = baseCmd + '\n# CLI: python3 tools/protohub_cli.py tools list --json\n# MCP: python3 tools/protohub_mcp.py';
       state.toolsFiles = Array.isArray(resp.files) ? resp.files : [];
       state.toolsAppGroups = parseToolFilesIntoAppGroups(state.toolsFiles);
 
@@ -1670,6 +1682,21 @@
       renderToolsView();
     } catch (e) {
       listEl.innerHTML = '<div class="empty-state">扫描工具契约失败: ' + escapeHtml(e.message) + '</div>';
+    }
+  }
+
+  async function syncSettledFromUi() {
+    const btn = document.getElementById('btnSyncSettled');
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await execRoot(['sync-settled']);
+      const list = Array.isArray(resp.synced) ? resp.synced : [];
+      const totalRules = list.reduce((acc, item) => acc + (Number(item.rules) || 0), 0);
+      showToast('已同步 ' + list.length + ' 个应用、' + totalRules + ' 条已沉淀端点去重规则');
+    } catch (e) {
+      showToast('同步去重失败: ' + e.message);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -1730,20 +1757,27 @@
       }
       if (matchedTools.length === 0) continue;
 
+      const isExpanded = Boolean(kw) || state.toolsExpandedApps.has(g.packageName);
+
       const toolsHtml = matchedTools.map(({ tool, ti }) => {
         const paramCount = tool.inputSchema && tool.inputSchema.properties
           ? Object.keys(tool.inputSchema.properties).length
           : (Array.isArray(tool.parameters) ? tool.parameters.length : 0);
         return (
-          '<div class="tool-item" data-tool-gi="' + gi + '" data-tool-ti="' + ti + '">' +
-            '<div class="record-top">' +
-              (tool.method ? '<span class="chip chip-primary mono">' + escapeHtml(tool.method) + '</span>' : '') +
-              (tool.stack ? '<span class="chip chip-muted mono">' + escapeHtml(tool.stack) + '</span>' : '') +
-              '<span class="chip chip-ok">' + paramCount + ' 参数</span>' +
+          '<div class="tool-item tool-item-compact" data-tool-gi="' + gi + '" data-tool-ti="' + ti + '">' +
+            '<div class="tool-item-top">' +
+              '<div class="tool-item-title-group">' +
+                (tool.method ? '<span class="chip chip-primary mono">' + escapeHtml(tool.method) + '</span>' : '') +
+                '<span class="tool-item-name mono">' + escapeHtml(tool.name) + '</span>' +
+              '</div>' +
+              '<div class="tool-item-meta">' +
+                '<span class="chip chip-ok">' + paramCount + ' 参</span>' +
+                '<span>详情 ›</span>' +
+              '</div>' +
             '</div>' +
-            '<div class="record-path mono">' + escapeHtml(tool.name) + '</div>' +
-            (tool.endpointKey ? '<div class="card-sub mono">' + escapeHtml(tool.endpointKey) + '</div>' : '') +
-            (tool.description ? '<div class="record-meta">' + escapeHtml(tool.description) + '</div>' : '') +
+            (tool.description || tool.endpointKey
+              ? '<div class="tool-item-desc">' + escapeHtml(tool.description || tool.endpointKey) + '</div>'
+              : '') +
           '</div>'
         );
       }).join('');
@@ -1756,17 +1790,22 @@
       )).join('');
 
       renderedCards.push(
-        '<div class="tool-app-card">' +
-          '<div class="tool-app-head">' +
+        '<div class="tool-app-card ' + (isExpanded ? 'expanded' : 'collapsed') + '" data-tool-card-pkg="' + escapeHtml(g.packageName) + '">' +
+          '<div class="tool-app-head" role="button" tabindex="0" aria-expanded="' + (isExpanded ? 'true' : 'false') + '" data-toggle-tool-app="' + escapeHtml(g.packageName) + '">' +
             renderAppIconHtml(g.packageName, displayName, true) +
             '<div class="row-main">' +
               '<div class="row-title' + (hasLabel ? '' : ' mono') + '">' + escapeHtml(displayName) + '</div>' +
               (hasLabel ? '<div class="row-sub mono">' + escapeHtml(g.packageName) + '</div>' : '') +
             '</div>' +
-            '<span class="badge badge-primary">' + matchedTools.length + ' 个工具</span>' +
+            '<div class="tool-app-head-right">' +
+              '<span class="badge badge-primary">' + matchedTools.length + ' 工具</span>' +
+              '<span class="tool-chevron" aria-hidden="true">▸</span>' +
+            '</div>' +
           '</div>' +
-          '<div class="list-stack">' + toolsHtml + '</div>' +
-          sourcesHtml +
+          '<div class="tool-app-body">' +
+            '<div class="list-stack">' + toolsHtml + '</div>' +
+            sourcesHtml +
+          '</div>' +
         '</div>'
       );
     }
@@ -1817,6 +1856,12 @@
     }
     if (tool.outputSchema) {
       sections.push({ title: '响应 Schema (output_schema)', content: JSON.stringify(tool.outputSchema, null, 2) });
+    }
+    if (tool.rawContract && Array.isArray(tool.rawContract.response_projection) && tool.rawContract.response_projection.length > 0) {
+      sections.push({ title: '响应裁剪路径 (response_projection)', content: JSON.stringify(tool.rawContract.response_projection, null, 2) });
+    }
+    if (tool.rawContract && tool.rawContract.response_format && typeof tool.rawContract.response_format === 'object') {
+      sections.push({ title: '声明式响应格式化 (response_format)', content: JSON.stringify(tool.rawContract.response_format, null, 2) });
     }
     if (Array.isArray(tool.errorVariants) && tool.errorVariants.length > 0) {
       sections.push({ title: '错误响应变体 (error_variants)', content: JSON.stringify(tool.errorVariants, null, 2) });
@@ -2098,8 +2143,19 @@
 
     // Tools tab
     document.getElementById('btnRefreshTools').addEventListener('click', () => loadTools());
+    document.getElementById('btnSyncSettled').addEventListener('click', () => syncSettledFromUi());
     document.getElementById('btnCopyAgentCmd').addEventListener('click', () => {
-      copyText(state.toolsAgentCommand, '已复制外部 Agent 读取命令');
+      copyText(state.toolsAgentCommand, '已复制外部 Agent / MCP 命令');
+    });
+    document.getElementById('btnExpandAllTools').addEventListener('click', () => {
+      for (const g of state.toolsAppGroups) {
+        state.toolsExpandedApps.add(g.packageName);
+      }
+      renderToolsView();
+    });
+    document.getElementById('btnCollapseAllTools').addEventListener('click', () => {
+      state.toolsExpandedApps.clear();
+      renderToolsView();
     });
     document.getElementById('toolsSearchInput').addEventListener('input', (ev) => {
       state.toolsSearch = ev.target.value;
@@ -2109,12 +2165,26 @@
       const chip = ev.target.closest('[data-tool-app]');
       if (!chip) return;
       state.toolsFilterApp = chip.dataset.toolApp;
+      if (state.toolsFilterApp !== 'ALL') {
+        state.toolsExpandedApps.add(state.toolsFilterApp);
+      }
       renderToolsView();
     });
     document.getElementById('toolsGroupList').addEventListener('click', (ev) => {
       const delBtn = ev.target.closest('[data-del-tool-src]');
       if (delBtn) {
         promptDeleteToolFile(delBtn.dataset.delToolSrc, delBtn.dataset.delToolName);
+        return;
+      }
+      const toggleHead = ev.target.closest('[data-toggle-tool-app]');
+      if (toggleHead) {
+        const pkg = toggleHead.dataset.toggleToolApp;
+        if (state.toolsExpandedApps.has(pkg)) {
+          state.toolsExpandedApps.delete(pkg);
+        } else {
+          state.toolsExpandedApps.add(pkg);
+        }
+        renderToolsView();
         return;
       }
       const item = ev.target.closest('[data-tool-gi]');

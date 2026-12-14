@@ -32,6 +32,8 @@ public final class CapturePipeline {
     private final AtomicLong droppedByProcessor = new AtomicLong(0L);
     private final AtomicLong droppedBySink = new AtomicLong(0L);
     private final AtomicLong suppressedJsseDuplicates = new AtomicLong(0L);
+    private final AtomicLong suppressedBySettled = new AtomicLong(0L);
+    private volatile SettledEndpointRegistry settledRegistry;
 
     public CapturePipeline(
             TrafficNoiseFilter noiseFilter,
@@ -77,7 +79,20 @@ public final class CapturePipeline {
         return pageTracker;
     }
 
+    public void setSettledRegistry(SettledEndpointRegistry registry) {
+        this.settledRegistry = registry;
+    }
+
+    public SettledEndpointRegistry getSettledRegistry() {
+        return settledRegistry;
+    }
+
     public boolean shouldSkipRequest(String method, String url, String contentType, long contentLength) {
+        SettledEndpointRegistry settled = this.settledRegistry;
+        if (settled != null && settled.shouldSkipOnRequestPath(method, url)) {
+            suppressedBySettled.incrementAndGet();
+            return true;
+        }
         return noiseFilter.shouldSkipRequest(method, url, contentType, contentLength);
     }
 
@@ -96,6 +111,23 @@ public final class CapturePipeline {
         totalSubmitted.incrementAndGet();
 
         CaptureRecord enriched = enrichUrlAndPage(rawRecord);
+        SettledEndpointRegistry settled = this.settledRegistry;
+        if (settled != null) {
+            String normPath = EndpointNormalizer.normalizePath(enriched.path);
+            String epKey = EndpointNormalizer.buildEndpointKey(enriched.method, enriched.host, normPath);
+            if (settled.shouldDropOnSubmit(enriched, epKey)) {
+                suppressedBySettled.incrementAndGet();
+                return new PreciseRedundancySampler.Decision(
+                        false,
+                        PreciseRedundancySampler.Reason.DROP_SETTLED_ENDPOINT,
+                        epKey,
+                        normPath,
+                        "",
+                        0,
+                        0
+                );
+            }
+        }
         if (shouldSuppressJsseDuplicate(enriched)) {
             suppressedJsseDuplicates.incrementAndGet();
             String normPath = EndpointNormalizer.normalizePath(enriched.path);
@@ -163,6 +195,7 @@ public final class CapturePipeline {
     public long getDroppedByProcessor() { return droppedByProcessor.get(); }
     public long getDroppedBySink() { return droppedBySink.get(); }
     public long getSuppressedJsseDuplicates() { return suppressedJsseDuplicates.get(); }
+    public long getSuppressedBySettled() { return suppressedBySettled.get(); }
 
     private boolean shouldSuppressJsseDuplicate(CaptureRecord record) {
         if (higherLayerDedupWindowMs <= 0L || record == null) {

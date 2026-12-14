@@ -4,6 +4,7 @@ import com.protohub.zygisk.bridge.HostClientRegistry;
 import com.protohub.zygisk.capture.CaptureObservationScope;
 import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.capture.CaptureRecord;
+import com.protohub.zygisk.capture.EndpointNormalizer;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
 import com.protohub.zygisk.runtime.ChainProxySupport;
 import com.protohub.zygisk.runtime.ObjectGraphScanner;
@@ -13,6 +14,7 @@ import com.protohub.zygisk.runtime.WeakIdentitySet;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -187,6 +189,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
 
         final String procName = context != null ? context.getProcessName() : "";
         final String pkgName = context != null ? context.getPackageName() : "";
+        final WeakReference<Object> clientWeakRef = new WeakReference<>(client);
 
         Object anchor = new Object();
         Object proxyInterceptor = ChainProxySupport.wrapWithInterfaces(
@@ -194,7 +197,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                 new Class<?>[]{slot.interceptorIface},
                 (target, method, args) -> {
                     if (args != null && args.length == 1 && args[0] != null) {
-                        return handleInterceptCall(args[0], procName, pkgName, pipeline);
+                        return handleInterceptCall(args[0], procName, pkgName, pipeline, registry, clientWeakRef);
                     }
                     return ChainProxySupport.invokeTarget(target, method, args);
                 },
@@ -214,6 +217,9 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         );
         if (res.success) {
             attachedClients.add(client);
+            if (registry != null) {
+                registry.recordInterceptorCount(HostClientRegistry.ClientType.OKHTTP, client, res.totalElements);
+            }
             if (res.replacedCount > 0) {
                 RuntimeLogger.i("OkHttpNetworkProbe attached to " + client.getClass().getName()
                         + " (slot=" + slot.listField.getName()
@@ -752,7 +758,9 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
             Object chain,
             String processName,
             String packageName,
-            CapturePipeline pipeline
+            CapturePipeline pipeline,
+            HostClientRegistry registry,
+            WeakReference<Object> clientWeakRef
     ) throws Throwable {
         ChainDescriptor chainDesc = resolveChainDescriptor(chain.getClass());
         if (chainDesc == null || chainDesc.requestMethod == null || chainDesc.proceedMethod == null) {
@@ -767,6 +775,15 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         RequestDescriptor reqDesc = resolveRequestDescriptor(request);
         String methodName = reqDesc.readMethod(request);
         String url = reqDesc.readUrl(request);
+        if (registry != null && url != null && !url.isEmpty()) {
+            Object liveClient = clientWeakRef != null ? clientWeakRef.get() : null;
+            if (liveClient != null) {
+                String reqHost = EndpointNormalizer.parseUrl(url).host;
+                if (!reqHost.isEmpty()) {
+                    registry.recordHostAffinity(reqHost, liveClient);
+                }
+            }
+        }
         Object reqBodyObj = reqDesc.readBody(request);
         String reqContentType = extractContentType(reqBodyObj);
         long reqContentLength = extractContentLength(reqBodyObj);

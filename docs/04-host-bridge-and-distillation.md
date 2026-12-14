@@ -9,10 +9,9 @@
 源码：[HostClientRegistry.java](../app/src/main/java/com/protohub/zygisk/bridge/HostClientRegistry.java)
 
 `HostClientRegistry` 统一管理端侧探测器发现的宿主存活网络客户端，严格遵守以下约束：
-- **枚举类型（`ClientType`）**：`OKHTTP`、`RETROFIT`、`MTOP`、`HTTPGROUP`、`CUSTOM`。
-- **弱引用存储与防泄漏**：每个槽位保存 `tag` 与 `WeakReference<Object>`，绝不阻碍宿主 GC 回收短生命周期或重建后的网络客户端；所有读写接口（`register`、`getPrimary`、`getByTag`、`getAll`、`countAlive`、`totalAliveCount`）在加锁进入后均自动执行 `pruneClearedLocked` 清理已被回收的失效槽位。
-- **身份去重**：`register(type, tag, client)` 通过 `slot.ref.get() == client` 按对象身份去重，默认空 tag 归一为 `"default"`。
-- **按标签查询**：`getByTag(type, tag)` 在 `tag` 为空时自动回退 `getPrimary(type)` 返回首个存活客户端。
+- **枚举类型（`ClientType`）**：`OKHTTP`、`RETROFIT`、`MTOP`、`TTNET`、`HTTPGROUP`、`CUSTOM`。
+- **弱引用存储与防泄漏**：每个槽位保存 `tag`、`interceptorCount` 与 `WeakReference<Object>`，绝不阻碍宿主 GC 回收短生命周期或重建后的网络客户端；所有读写接口在加锁进入后均自动执行 `pruneClearedLocked` 清理失效槽位。
+- **Host 亲和路由（`recordHostAffinity` / `resolveBestClientForUrl`）**：`OkHttpNetworkProbe` 在观察到请求时按弱引用记录 `host -> OkHttpClient` 亲和映射（LRU 上限 128）；桥接执行未显式指定 `clientTag` 时，优先选择精确主机或同根域名亲和的客户端，其次选择拦截器数最多的 API 客户端，最后回退主客户端。
 
 ---
 
@@ -130,13 +129,48 @@ python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/t
 
 ---
 
-## 4. 进程外 AI 蒸馏与 MCP 网关对接架构
+## 4. 宿主本地 RPC 桥、已沉淀去重与进程外 CLI / MCP 接入
 
-宿主进程内不运行任何 MCP 服务端或大模型客户端，进程外组件按如下边界与本容器协同：
+宿主进程内不运行任何大模型客户端或对外暴露端口，全部协议控制与 AI 消费均由进程外纯标准库工具协同完成：
 
-1. **流量拉取与确定性归约**：进程外守护/脚本定期扫描白名单应用的 `protohub_captures/*.jsonl`（优先读取已关闭的旧分片避免半行冲突），调用 `distill_ndjson.py` 生成紧凑结构化草案 `protohub.contract.draft.v1`。
-2. **AI 自主语义精炼与漂移更新**：大模型仅消费紧凑草案和少量代表性对照样本（而非原始海量重复流量），自动补充中文工具说明、语义化工具名、响应裁剪路径与参数默认值；当端侧出现新的 `ACCEPT_VARIANT_RESERVE` 样本或执行返回结构变化时，自动触发对应端点的局部重蒸馏并热刷新契约。
-3. **MCP / HTTP JSON-RPC 网关暴露与本地 IPC 调度**：进程外网关加载生效契约对外提供标准 MCP `tools/list` 与 `tools/call`；收到调用请求后，校验参数并组装 `ProtocolRequest`（JSON/Protobuf 经轻量本地 Unix Socket 或控制通道下发），由宿主内 `CompositeProtocolExecutor` 复用原生客户端执行并返回 `ProtocolResponse`，网关再按输出裁剪规则返回结构化结果给 AI。
+### 4.1 宿主本地回环执行桥（`HostBridgeServer`）
+源码：[HostBridgeServer.java](../app/src/main/java/com/protohub/zygisk/bridge/HostBridgeServer.java)
+
+- 随 `TrafficProbePlugin.onAttach()` 在 `127.0.0.1:0`（仅回环、临时端口、严格 Fail-Open）拉起，将 `{"port","token","pid","package","started_at_ms"}` 原子写入 `<captureDir>/.bridge_endpoint`（`token` 为 32 位十六进制 `SecureRandom` 随机鉴权口令，逐请求恒定时间校验）。
+- 支持行分隔 JSON-RPC 动作：`ping`、`reload_settled`、`execute`（在 `CaptureObservationScope` 作用域内经 `CompositeProtocolExecutor` 复用宿主活客户端实时签名执行，绝不触发二次自采集）。
+
+### 4.2 已沉淀端点零开销抑制（`SettledEndpointRegistry`）
+源码：[SettledEndpointRegistry.java](../app/src/main/java/com/protohub/zygisk/capture/SettledEndpointRegistry.java)
+
+- 从宿主可读的 `<captureDir>/settled_endpoints.txt` 加载已蒸馏端点（支持精确 `METHOD host/normalized_path`、`ANY host/path` 与前缀 `*`，默认 `# mode=drop`，可选 `# mode=errors_only`），每 15 秒懒检查一次 `lastModified()` 或由 `reload_settled` 立即刷新。
+- 在 `CapturePipeline.shouldSkipRequest(...)` 热路径直接命中返回 `true`，彻底跳过请求/响应正文克隆、解压与落盘。
+- 每次写入/更新契约或执行 `webui.sh sync-settled` / `tools/protohub sync-settled` 时自动同步全部应用的 `settled_endpoints.txt` 并通知运行中的 `HostBridgeServer` 立刻热重载。
+
+### 4.3 声明式响应格式化与统一 CLI / MCP 服务端
+源码：[tools/response_formatter.py](../tools/response_formatter.py)、[tools/protohub_cli.py](../tools/protohub_cli.py)、[tools/protohub_mcp.py](../tools/protohub_mcp.py)、[tools/protohub](../tools/protohub)
+
+- **声明式响应格式化（`response_formatter.py`）**：同时支持契约中的 `response_projection`（自动将平行 `data[].*` 路径归并为对象列表）与 Agent 可热迭代的 `response_format`（`mode`、`items_path`、`filter`、`fields`、`strip_html_fields`、`max_items`、`max_field_chars`、`markdown_template`），单次调用支持 `auto`/`projected`/`markdown`/`raw` 覆盖。
+- **统一 CLI（`tools/protohub` / `tools/protohub_cli.py`）**：
+  ```bash
+  python3 tools/protohub_cli.py status --json
+  python3 tools/protohub_cli.py scope add com.coolapk.market --json
+  python3 tools/protohub_cli.py distill com.coolapk.market --install --sync-settled --json
+  python3 tools/protohub_cli.py tools list --json
+  python3 tools/protohub_cli.py tools refine-format coolapk_get_home_feed --format-json '{"mode":"markdown","items_path":"data","fields":{"id":"id","author":"username","text":"message"}}'
+  python3 tools/protohub_cli.py call coolapk_get_home_feed --params '{"page":1}' --format markdown
+  ```
+  执行 `call` 时默认 `--mode auto`：优先通过运行中应用的 `HostBridgeServer` 实时签名执行，应用未启动时自动回退至最新捕获请求头重放（自动解压 `gzip`/`deflate`）。
+- **标准 MCP Stdio 服务端（`tools/protohub_mcp.py`）**：零第三方依赖，支持换行与 `Content-Length` 双帧，动态暴露 `protohub_*` 控制元工具（`protohub_status`、`protohub_scope_manage`、`protohub_captures_inspect`、`protohub_distill_app`、`protohub_contract_upsert`、`protohub_sync_settled`、`protohub_call_tool`）以及契约目录中所有已沉淀 App 工具，可直接注册至 Eta / Claude / Codex：
+  ```json
+  {
+    "mcpServers": {
+      "protohub": {
+        "command": "python3",
+        "args": ["/workspace/projects/protohub-zygisk/tools/protohub_mcp.py"]
+      }
+    }
+  }
+  ```
 
 ---
 

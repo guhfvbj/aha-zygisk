@@ -46,8 +46,8 @@
    - **通用 JSSE TLS 兜底平面**：在 `ZygiskEntry.onZygiskLoad()` 早期安装严格 Fail-Open 的优先级 1 `ProtoHubJSSE` Provider 并包装 `HttpsURLConnection` 默认工厂，内置纯 Java HTTP/1.1 与 HTTP/2 + RFC 7541 HPACK 明文流解析器，配合 64 条冷启缓冲与 `CaptureObservationScope` + `CapturePipeline` 跨层去重，零调优覆盖标准/混淆/临时客户端；
    - **高层框架责任链平面**：结合 `DexStaticHolderIndexer`（APK/DEX 二进制静态持有索引与 `/proc/self/maps`+`/proc/self/mem` 三布局解包 DEX 重构）、`ObjectGraphScanner`、`ChainProxySupport` 与增量多 Activity 补扫，原生适配 OkHttp（含 R8 混淆）、Retrofit、ByteDance TTNet 与 MTOP 过滤链。
 3. **精准冗余与低功耗采集**：热路径零正则剔除静态资源、埋点心跳与超限包；`PreciseRedundancySampler` 合并跨层重复观测，按归一化端点与 FNV-1a JSON 结构指纹保留有限对照样本，并为非 2xx 错误与新结构变体预留独立槽位；单线程阻塞休眠异步落盘 `.jsonl`。
-4. **数据脱敏策略**：初期 Demo 默认使用 `CaptureRecordProcessor.PASSTHROUGH` 保留完整原始报文便于无损分析，后期直接注入自定义处理器即可实现字段脱敏与敏感域过滤。
-5. **离线蒸馏与轻量执行桥**：进程外 `tools/distill_ndjson.py` 将原始 `.jsonl` 归约为含参数角色、响应 Schema 树与错误变体的 `protohub.contract.draft.v1` 草案，供 AI 精炼与 MCP 网关暴露；端侧 `bridge/` 提供弱引用客户端注册表与 OkHttp 3/4、MTOP 纯 Java 反射执行底座。
+4. **已沉淀端点零开销抑制**：通过 `<captureDir>/settled_endpoints.txt` 与 `SettledEndpointRegistry`，在 `CapturePipeline.shouldSkipRequest` 热路径直接跳过已蒸馏端点（支持 `mode=drop` 与 `mode=errors_only`），由 `webui.sh sync-settled` 或 CLI/MCP 自动同步并热重载。
+5. **宿主执行桥、统一 CLI 与标准 MCP 服务端**：端侧 `bridge/` 提供弱引用 + Host 亲和客户端注册表、OkHttp/MTOP 反射执行底座与 `127.0.0.1` 鉴权回环桥 `HostBridgeServer`；进程外提供 `tools/distill_ndjson.py`、`tools/response_formatter.py`、统一 CLI `tools/protohub_cli.py`（含 `tools/protohub`）及零依赖 stdio MCP 服务端 `tools/protohub_mcp.py`，支持外部 Agent（如 Eta）一键管理与调用已沉淀工具。
 
 ---
 
@@ -73,17 +73,18 @@ protohub-zygisk/
 │       │       ├── RuntimeBootstrap.java       # 插件调度与 Application 替换重绑
 │       │       ├── runtime/                    # HostPlugin, PluginRegistry, ChainProxySupport, ObjectGraphScanner, DexStaticHolderIndexer, WeakIdentitySet, RuntimeLogger
 │       │       ├── probe/                      # NetworkProbe, TrafficProbePlugin, OkHttp/Retrofit/ByteDanceTtnet/Mtop/JsseTlsNetworkProbe + tls/ (HTTP/1.1, HTTP/2, HPACK)
-│       │       ├── capture/                    # CaptureObservationScope, TrafficNoiseFilter, EndpointNormalizer, PreciseRedundancySampler, PageContextTracker, RotatingNdjsonWriter, CapturePipeline
-│       │       ├── bridge/                     # HostClientRegistry, ProtocolRequest/Response, Composite/OkHttp/MtopProtocolExecutor
+│       │       ├── capture/                    # CaptureObservationScope, SettledEndpointRegistry, TrafficNoiseFilter, EndpointNormalizer, PreciseRedundancySampler, PageContextTracker, RotatingNdjsonWriter, CapturePipeline
+│       │       ├── bridge/                     # HostClientRegistry, HostBridgeServer, ProtocolRequest/Response, Composite/OkHttp/MtopProtocolExecutor
 │       │       └── sample/                     # SampleNoopPlugin
 │       └── test/
 │           ├── cpp/scope_test.cpp              # C++ 作用域解析离线单测
-│           └── java/com/protohub/zygisk/       # 10 组离线 JUnit 4 单元测试
+│           └── java/com/protohub/zygisk/       # 12 组离线 JUnit 4 单元测试
 ├── tools/
 │   ├── distill_ndjson.py                       # 纯标准库进程外 NDJSON 契约蒸馏工具
-│   └── tests/
-│       ├── test_distill_ndjson.py              # NDJSON 蒸馏离线单测
-│       └── test_webui_assets.py                # WebUI 静态资产、webui.sh 契约与打包一致性离线测试
+│   ├── response_formatter.py                   # 声明式响应裁剪与 Markdown/JSON 格式化引擎
+│   ├── protohub_cli.py                         # 统一管理、蒸馏、同步与工具调用 CLI（附 tools/protohub）
+│   ├── protohub_mcp.py                         # 零依赖标准 MCP JSON-RPC 2.0 stdio 服务端
+│   └── tests/                                  # 4 组离线 Python 单元测试
 └── zygisk-module/                              # module.prop, scope.conf, customize.sh, action.sh, webui.sh, webroot/, META-INF/
 ```
 

@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# Convenient wrapper around tools/protohub_cli.py
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$DIR/protohub_cli.py" "$@"

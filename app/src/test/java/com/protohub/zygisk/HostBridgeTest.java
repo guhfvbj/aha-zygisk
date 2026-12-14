@@ -259,4 +259,34 @@ public class HostBridgeTest {
         assertFalse(failResp.success);
         assertTrue(failResp.error.contains("unsupported-client-type"));
     }
+
+    @Test
+    public void okHttpProtocolExecutorPrefersHostAffinityAndHighestInterceptorClient() {
+        HostClientRegistry registry = new HostClientRegistry();
+        FakeExecOkHttpClient imageClient = new FakeExecOkHttpClient();
+        FakeExecOkHttpClient apiClient = new FakeExecOkHttpClient();
+
+        // Register bare imageClient FIRST (so getPrimary would otherwise pick it!)
+        registry.register(HostClientRegistry.ClientType.OKHTTP, "glide", imageClient);
+        registry.register(HostClientRegistry.ClientType.OKHTTP, "api", apiClient);
+        registry.recordInterceptorCount(HostClientRegistry.ClientType.OKHTTP, imageClient, 1);
+        registry.recordInterceptorCount(HostClientRegistry.ClientType.OKHTTP, apiClient, 5);
+        registry.recordHostAffinity("api.coolapk.com", apiClient);
+
+        CompositeProtocolExecutor executor = new CompositeProtocolExecutor();
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.coolapk.market", "com.coolapk.market"
+        );
+
+        // Request to sibling subdomain api2.coolapk.com must select apiClient via parent-domain affinity
+        ProtocolRequest req = ProtocolRequest.builder()
+                .preferredClient(HostClientRegistry.ClientType.OKHTTP)
+                .method("GET")
+                .url("https://api2.coolapk.com/v6/main/indexV8")
+                .build();
+        ProtocolResponse resp = executor.execute(req, registry, ctx);
+        assertTrue(resp.success);
+        assertNotNull(apiClient.lastRequest);
+        assertEquals(null, imageClient.lastRequest);
+    }
 }

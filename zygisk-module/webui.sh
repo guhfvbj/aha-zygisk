@@ -134,6 +134,16 @@ is_valid_package() {
   '
 }
 
+# Strict Android process name validation (com.pkg or com.pkg:suffix, <= 255 bytes).
+is_valid_process_name() {
+  _proc="$1"
+  [ -n "$_proc" ] && [ "${#_proc}" -le 255 ] || return 1
+  printf '%s\n' "$_proc" | LC_ALL=C awk '
+    NR == 1 && /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+(:[a-zA-Z0-9_][a-zA-Z0-9_.]*)?$/ { ok = 1 }
+    END { exit (ok ? 0 : 1) }
+  '
+}
+
 # Strict positive integer check.
 is_uint() {
   case "$1" in
@@ -607,6 +617,104 @@ cmd_scope_set() {
   emit_b64 "{\"ok\":true,\"saved\":true,\"bytes\":$_bytes,\"count\":$_count,\"entries\":$_entries_json}"
 }
 
+# ---------------- Subcommand: scope-add <process_or_pkg> ----------------
+cmd_scope_add() {
+  _entry="$1"
+  is_valid_process_name "$_entry" || emit_error "Invalid process or package name"
+  [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || emit_error "Active module directory unavailable"
+  [ ! -L "$SCOPE_FILE" ] && [ ! -d "$SCOPE_FILE" ] || emit_error "Target scope.conf is invalid"
+
+  _existing=""
+  if [ -f "$SCOPE_FILE" ]; then
+    _existing=$(parse_scope_file "$SCOPE_FILE") || emit_error "$_existing"
+  fi
+  _already="false"
+  if [ -n "$_existing" ] && printf '%s\n' "$_existing" | grep -Fx -- "$_entry" >/dev/null 2>&1; then
+    _already="true"
+  fi
+
+  if [ "$_already" = "true" ]; then
+    _count=$(printf '%s\n' "$_existing" | awk 'NF { c++ } END { print c + 0 }')
+    emit_b64 "{\"ok\":true,\"entry\":$(json_str "$_entry"),\"added\":false,\"already_present\":true,\"count\":$_count}"
+    return 0
+  fi
+
+  _tmp=$(mktemp "$ACTIVE_DIR/.scope.conf.tmp.XXXXXX") || emit_error "Cannot create staging file in module directory"
+  if [ -f "$SCOPE_FILE" ]; then
+    cat "$SCOPE_FILE" > "$_tmp"
+    # Ensure trailing newline before appending
+    if [ -s "$_tmp" ] && [ "$(tail -c 1 "$_tmp" | wc -l | tr -dc '0-9')" = "0" ]; then
+      printf '\n' >> "$_tmp"
+    fi
+  else
+    printf '%s\n' "# ProtoHub Zygisk Target Process Scope Whitelist" > "$_tmp"
+  fi
+  printf '%s\n' "$_entry" >> "$_tmp"
+
+  if ! _parsed=$(parse_scope_file "$_tmp"); then
+    rm -f -- "$_tmp"
+    emit_error "$_parsed"
+  fi
+  if ! chmod 0600 "$_tmp" || ! mv -f "$_tmp" "$SCOPE_FILE"; then
+    rm -f -- "$_tmp"
+    emit_error "Atomic replacement of scope.conf failed"
+  fi
+  _count=$(printf '%s\n' "$_parsed" | awk 'NF { c++ } END { print c + 0 }')
+  emit_b64 "{\"ok\":true,\"entry\":$(json_str "$_entry"),\"added\":true,\"already_present\":false,\"count\":$_count}"
+}
+
+# ---------------- Subcommand: scope-remove <process_or_pkg> ----------------
+cmd_scope_remove() {
+  _entry="$1"
+  is_valid_process_name "$_entry" || emit_error "Invalid process or package name"
+  [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || emit_error "Active module directory unavailable"
+  [ ! -L "$SCOPE_FILE" ] && [ ! -d "$SCOPE_FILE" ] || emit_error "Target scope.conf is invalid"
+
+  if [ ! -f "$SCOPE_FILE" ]; then
+    emit_b64 "{\"ok\":true,\"entry\":$(json_str "$_entry"),\"removed\":false,\"count\":0}"
+    return 0
+  fi
+
+  _tmp=$(mktemp "$ACTIVE_DIR/.scope.conf.tmp.XXXXXX") || emit_error "Cannot create staging file in module directory"
+  _removed_flag=$(LC_ALL=C awk -v target="$_entry" -v out="$_tmp" '
+    {
+      line = $0
+      stripped = line
+      sub(/#.*/, "", stripped)
+      sub(/^[ \t\r\v\f]+/, "", stripped)
+      sub(/[ \t\r\v\f]+$/, "", stripped)
+      if (stripped == target) {
+        removed++
+        next
+      }
+      print line > out
+    }
+    END {
+      close(out)
+      print removed + 0
+    }
+  ' "$SCOPE_FILE")
+
+  if [ "${_removed_flag:-0}" -eq 0 ]; then
+    rm -f -- "$_tmp"
+    _cur=$(parse_scope_file "$SCOPE_FILE" 2>/dev/null || true)
+    _count=$(printf '%s\n' "$_cur" | awk 'NF { c++ } END { print c + 0 }')
+    emit_b64 "{\"ok\":true,\"entry\":$(json_str "$_entry"),\"removed\":false,\"count\":$_count}"
+    return 0
+  fi
+
+  if ! _parsed=$(parse_scope_file "$_tmp"); then
+    rm -f -- "$_tmp"
+    emit_error "$_parsed"
+  fi
+  if ! chmod 0600 "$_tmp" || ! mv -f "$_tmp" "$SCOPE_FILE"; then
+    rm -f -- "$_tmp"
+    emit_error "Atomic replacement of scope.conf failed"
+  fi
+  _count=$(printf '%s\n' "$_parsed" | awk 'NF { c++ } END { print c + 0 }')
+  emit_b64 "{\"ok\":true,\"entry\":$(json_str "$_entry"),\"removed\":true,\"count\":$_count}"
+}
+
 # ---------------- Subcommand: restart <pkg> ----------------
 cmd_restart() {
   _pkg="$1"
@@ -887,6 +995,216 @@ cmd_tool_delete() {
   emit_b64 "{\"ok\":true,\"source\":$(json_str "$_src_tag"),\"name\":$(json_str "$_fname"),\"deleted\":true}"
 }
 
+# Extract "<package>\t<endpoint_key>" rules from a contract JSON file using portable awk.
+extract_settled_rules_from_json() {
+  _jfile="$1"
+  _stem="$2"
+  LC_ALL=C awk -v stem="$_stem" '
+    BEGIN {
+      pkg = ""
+      if (stem ~ /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+$/) pkg = stem
+    }
+    {
+      buf = buf " " $0
+    }
+    END {
+      # Walk quoted key-value tokens sequentially
+      s = buf
+      in_ignore_arr = 0
+      while (match(s, /"[^"\\]*"/)) {
+        tok = substr(s, RSTART + 1, RLENGTH - 2)
+        s = substr(s, RSTART + RLENGTH)
+
+        # Detect end of ignore array before next token
+        if (in_ignore_arr && match(s, /^[ \t\r\n]*\]/)) {
+          # handled after current token
+        }
+
+        if (tok == "package_name" || tok == "package") {
+          if (match(s, /^[ \t\r\n]*:[ \t\r\n]*"[^"\\]*"/)) {
+            val = substr(s, RSTART, RLENGTH)
+            sub(/^[ \t\r\n]*:[ \t\r\n]*"/, "", val)
+            sub(/"$/, "", val)
+            if (val ~ /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+$/) {
+              pkg = val
+            }
+            s = substr(s, RSTART + RLENGTH)
+          }
+          continue
+        }
+
+        if (tok == "endpoint_key" || tok == "endpoint") {
+          if (match(s, /^[ \t\r\n]*:[ \t\r\n]*"[^"\\]*"/)) {
+            val = substr(s, RSTART, RLENGTH)
+            sub(/^[ \t\r\n]*:[ \t\r\n]*"/, "", val)
+            sub(/"$/, "", val)
+            if (pkg != "" && val ~ /^[A-Z*]+ [^\t\r\n]+$/) {
+              print pkg "\t" val
+            }
+            s = substr(s, RSTART + RLENGTH)
+          }
+          continue
+        }
+
+        if (tok == "noise_endpoints_excluded" || tok == "ignore_endpoints" || tok == "settled_endpoints") {
+          if (match(s, /^[ \t\r\n]*:[ \t\r\n]*\[[^\]]*\]/)) {
+            arr = substr(s, RSTART, RLENGTH)
+            s = substr(s, RSTART + RLENGTH)
+            while (match(arr, /"[A-Z*]+ [a-zA-Z0-9._-]+\/[^"\\]*"/)) {
+              val = substr(arr, RSTART + 1, RLENGTH - 2)
+              if (pkg != "") print pkg "\t" val
+              arr = substr(arr, RSTART + RLENGTH)
+            }
+          }
+          continue
+        }
+      }
+    }
+  ' "$_jfile"
+}
+
+# ---------------- Subcommand: sync-settled [pkg] ----------------
+cmd_sync_settled() {
+  _target_pkg="$1"
+  if [ -n "$_target_pkg" ]; then
+    is_valid_package "$_target_pkg" || emit_error "Invalid package name"
+  fi
+
+  _tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ph_settled.XXXXXX" 2>/dev/null || mktemp -d "$ACTIVE_DIR/.ph_settled.XXXXXX") || emit_error "Cannot create temp workspace"
+  _pairs_file="$_tmp_dir/pairs.tsv"
+  : > "$_pairs_file"
+
+  for _tdir in "$TOOLS_DIR" "$SDCARD_TOOLS_DIR"; do
+    [ -d "$_tdir" ] && [ ! -L "$_tdir" ] || continue
+    for _f in "$_tdir"/*.json; do
+      [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+      _bn=$(basename "$_f")
+      is_valid_tool_filename "$_bn" || continue
+      _sz=$(wc -c < "$_f" 2>/dev/null | tr -dc '0-9')
+      [ -n "$_sz" ] && [ "$_sz" -gt 0 ] && [ "$_sz" -le 524288 ] || continue
+      _stem="${_bn%.json}"
+      extract_settled_rules_from_json "$_f" "$_stem" >> "$_pairs_file"
+    done
+  done
+
+  _pkgs=$(LC_ALL=C awk -F '\t' -v tp="$_target_pkg" '
+    NF >= 2 && $1 != "" && (tp == "" || $1 == tp) { seen[$1] = 1 }
+    END { for (p in seen) print p }
+  ' "$_pairs_file" | LC_ALL=C sort)
+
+  _synced_json="["
+  _first="1"
+  if [ -n "$_pkgs" ]; then
+    _old_ifs="$IFS"
+    IFS='
+'
+    for _pkg in $_pkgs; do
+      is_valid_package "$_pkg" || continue
+      _rules_file="$_tmp_dir/rules_$_pkg.txt"
+      LC_ALL=C awk -F '\t' -v p="$_pkg" '$1 == p && NF >= 2 { print $2 }' "$_pairs_file" \
+        | LC_ALL=C sort -u | head -n 512 > "$_rules_file"
+      _rcount=$(wc -l < "$_rules_file" | tr -dc '0-9')
+      [ -n "$_rcount" ] || _rcount=0
+
+      _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures"
+      _int_dir=$(resolve_internal_capture_dir "$_pkg")
+      _dst_dir="$_ext_dir"
+      if [ -d "$_ext_dir" ] && [ ! -L "$_ext_dir" ]; then
+        _dst_dir="$_ext_dir"
+      elif [ -d "$_int_dir" ] && [ ! -L "$_int_dir" ]; then
+        _dst_dir="$_int_dir"
+      else
+        mkdir -p "$_ext_dir" 2>/dev/null || continue
+        _dst_dir="$_ext_dir"
+      fi
+
+      _manifest="$_dst_dir/settled_endpoints.txt"
+      [ ! -L "$_manifest" ] || continue
+      _stage=$(mktemp "$_dst_dir/.settled.tmp.XXXXXX" 2>/dev/null) || continue
+      {
+        printf '%s\n' "# Auto-synced by ProtoHub from settled contracts"
+        printf '%s\n' "# mode=drop"
+        cat "$_rules_file"
+      } > "$_stage"
+      chmod 0644 "$_stage" 2>/dev/null || true
+      if mv -f "$_stage" "$_manifest"; then
+        [ "$_first" = "1" ] || _synced_json="$_synced_json,"
+        _first="0"
+        _synced_json="$_synced_json{\"package\":$(json_str "$_pkg"),\"rules\":$_rcount,\"path\":$(json_str "$_manifest")}"
+      else
+        rm -f -- "$_stage"
+      fi
+    done
+    IFS="$_old_ifs"
+  fi
+  _synced_json="$_synced_json]"
+
+  rm -rf -- "$_tmp_dir"
+  emit_b64 "{\"ok\":true,\"synced\":$_synced_json}"
+}
+
+# ---------------- Subcommand: bridge-info [pkg] ----------------
+cmd_bridge_info() {
+  _target_pkg="$1"
+  if [ -n "$_target_pkg" ]; then
+    is_valid_package "$_target_pkg" || emit_error "Invalid package name"
+    _pkgs="$_target_pkg"
+  else
+    _pkgs=""
+    if _parsed=$(parse_scope_file "$SCOPE_FILE"); then
+      if [ -n "$_parsed" ]; then
+        _pkgs=$(printf '%s\n' "$_parsed" | sed 's/:.*//' | LC_ALL=C sort -u)
+      fi
+    fi
+  fi
+
+  _arr="["
+  _first="1"
+  if [ -n "$_pkgs" ]; then
+    _old_ifs="$IFS"
+    IFS='
+'
+    for _pkg in $_pkgs; do
+      is_valid_package "$_pkg" || continue
+      _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures/.bridge_endpoint"
+      _int_dir=$(resolve_internal_capture_dir "$_pkg")
+      _int_ep="$_int_dir/.bridge_endpoint"
+      _ep_file=""
+      if [ -f "$_ext_ep" ] && [ ! -L "$_ext_ep" ]; then
+        _ep_file="$_ext_ep"
+      elif [ -f "$_int_ep" ] && [ ! -L "$_int_ep" ]; then
+        _ep_file="$_int_ep"
+      fi
+
+      _has="false"
+      _port="0"
+      _pid="0"
+      _alive="false"
+      if [ -n "$_ep_file" ]; then
+        _has="true"
+        _port=$(LC_ALL=C awk 'match($0, /"port"[ \t]*:[ \t]*([0-9]+)/) { s=substr($0, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[ \t]/, "", s); print s; exit }' "$_ep_file")
+        _pid=$(LC_ALL=C awk 'match($0, /"pid"[ \t]*:[ \t]*([0-9]+)/) { s=substr($0, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[ \t]/, "", s); print s; exit }' "$_ep_file")
+        is_uint "$_port" || _port=0
+        is_uint "$_pid" || _pid=0
+        if [ "$_port" -gt 0 ]; then
+          if [ "$_pid" -gt 0 ] && [ -d "$PROC_ROOT/$_pid" ]; then
+            _alive="true"
+          elif [ "$_pid" -eq 0 ]; then
+            _alive="true"
+          fi
+        fi
+      fi
+
+      [ "$_first" = "1" ] || _arr="$_arr,"
+      _first="0"
+      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"has_endpoint\":$_has,\"port\":$_port,\"pid\":$_pid,\"alive\":$_alive,\"path\":$(json_str "$_ep_file")}"
+    done
+    IFS="$_old_ifs"
+  fi
+  _arr="$_arr]"
+  emit_b64 "{\"ok\":true,\"bridges\":$_arr}"
+}
+
 # ---------------- Subcommand: logs [lines] ----------------
 cmd_logs() {
   _lines="${1:-120}"
@@ -938,6 +1256,14 @@ case "$CMD" in
     [ "$#" -eq 2 ] || emit_error "Usage: webui.sh scope-set <base64_content>"
     cmd_scope_set "$2"
     ;;
+  scope-add)
+    [ "$#" -eq 2 ] || emit_error "Usage: webui.sh scope-add <pkg>"
+    cmd_scope_add "$2"
+    ;;
+  scope-remove)
+    [ "$#" -eq 2 ] || emit_error "Usage: webui.sh scope-remove <pkg>"
+    cmd_scope_remove "$2"
+    ;;
   restart)
     [ "$#" -eq 2 ] || emit_error "Usage: webui.sh restart <pkg>"
     cmd_restart "$2"
@@ -965,6 +1291,14 @@ case "$CMD" in
   tool-delete)
     [ "$#" -eq 3 ] || emit_error "Usage: webui.sh tool-delete <module|download> <filename.json>"
     cmd_tool_delete "$2" "$3"
+    ;;
+  sync-settled)
+    [ "$#" -le 2 ] || emit_error "Usage: webui.sh sync-settled [pkg]"
+    cmd_sync_settled "${2:-}"
+    ;;
+  bridge-info)
+    [ "$#" -le 2 ] || emit_error "Usage: webui.sh bridge-info [pkg]"
+    cmd_bridge_info "${2:-}"
     ;;
   logs)
     [ "$#" -le 2 ] || emit_error "Usage: webui.sh logs [lines]"

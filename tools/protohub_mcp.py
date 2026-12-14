@@ -70,7 +70,7 @@ META_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "protohub_contract_upsert",
-        "description": "Save a refined per-app contract JSON or patch a single tool's response_format/description, and automatically sync settled_endpoints.txt + reload live host bridge.",
+        "description": "Save a refined per-app contract JSON or patch a single tool's response_format/response_projection/description, and automatically sync settled_endpoints.txt + reload live host bridge.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -79,6 +79,11 @@ META_TOOLS: List[Dict[str, Any]] = [
                 "target": {"type": "string", "enum": ["adb", "module", "download"], "default": "adb"},
                 "tool_name": {"type": "string", "description": "Patch a single existing tool instead of writing a full file"},
                 "response_format": {"type": "object", "description": "Updated response_format object when patching tool_name"},
+                "response_projection": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Updated response_projection path list when patching tool_name",
+                },
                 "pagination": {"type": "object", "description": "Updated pagination spec when patching tool_name"},
                 "transport": {"type": "object", "description": "Updated transport spec (keep_alive, max_concurrency, request_delay_ms, retry_on_429)"},
                 "description": {"type": "string", "description": "Updated description when patching tool_name"},
@@ -170,6 +175,48 @@ META_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "protohub_response_samples",
+        "description": "List, inspect (with JSON schema tree and formatting diagnostics), offline dry-run test new response_format/response_projection rules (optionally applying them to the contract), or clear locally retained tool call response samples without re-issuing live network requests.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "inspect", "test_format", "clear"],
+                    "description": "Operation to perform on the local response sample pool",
+                },
+                "tool_name": {"type": "string", "description": "Tool name (for list filter, inspect, test_format, or clear)"},
+                "sample_id": {"type": "string", "description": "Optional specific sample_id for inspect or test_format"},
+                "package": {"type": "string", "description": "Optional Android package filter for list or clear"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20, "description": "Max entries for action='list'"},
+                "section": {
+                    "type": "string",
+                    "enum": ["summary", "schema", "raw", "formatted", "diff"],
+                    "default": "summary",
+                    "description": "View section for action='inspect'",
+                },
+                "max_chars": {"type": "integer", "default": 16000, "description": "Max characters for raw/preview output in action='inspect'"},
+                "response_format": {"type": "object", "description": "Candidate response_format object for action='test_format'"},
+                "response_projection": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Candidate response_projection path list for action='test_format'",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["auto", "projected", "markdown"],
+                    "default": "auto",
+                    "description": "Optional output mode override for action='test_format'",
+                },
+                "apply": {"type": "boolean", "default": False, "description": "Persist tested rules into contract JSON in action='test_format'"},
+                "description": {"type": "string", "description": "Optional updated tool description when apply=True"},
+                "sync_settled": {"type": "boolean", "default": True, "description": "Sync settled_endpoints.txt when apply=True"},
+                "all": {"type": "boolean", "default": False, "description": "Clear all retained samples when action='clear'"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
         "name": "protohub_call_tool",
         "description": "Invoke any settled ProtoHub app tool by name (snapshot-first with automatic headless bridge fallback) and declarative response formatting.",
         "inputSchema": {
@@ -184,6 +231,7 @@ META_TOOLS: List[Dict[str, Any]] = [
                 "pagination_strategy": {"type": "string", "enum": ["auto", "page_parallel", "cursor_sequential"], "default": "auto"},
                 "format": {"type": "string", "enum": ["auto", "projected", "markdown", "raw"], "default": "auto"},
                 "max_items": {"type": "integer"},
+                "save_sample": {"type": "boolean", "description": "Override whether to retain raw response sample locally"},
             },
             "required": ["tool_name"],
         },
@@ -334,6 +382,7 @@ class ProtoHubMcpServer:
                 res = protohub_cli.refine_tool_format(
                     str(args["tool_name"]),
                     response_format=args.get("response_format"),
+                    response_projection=args.get("response_projection"),
                     description=args.get("description"),
                     pagination=args.get("pagination"),
                     transport=args.get("transport"),
@@ -418,6 +467,54 @@ class ProtoHubMcpServer:
             )
             return bool(res.get("ok")), res
 
+        if name == "protohub_response_samples":
+            action = str(args.get("action") or "").strip().lower()
+            if action == "list":
+                res = protohub_cli.list_response_samples(
+                    tool_name=args.get("tool_name"),
+                    package_name=args.get("package"),
+                    limit=int(args.get("limit") or 20),
+                    cfg=cfg,
+                )
+                return bool(res.get("ok")), res
+            if action == "inspect":
+                target = str(args.get("tool_name") or args.get("sample_id") or "").strip()
+                if not target:
+                    return False, {"ok": False, "error": "Provide tool_name or sample_id for action='inspect'"}
+                res = protohub_cli.show_response_sample(
+                    target,
+                    sample_id=args.get("sample_id") if args.get("tool_name") else None,
+                    section=str(args.get("section") or "summary"),
+                    max_chars=int(args.get("max_chars") or 16000),
+                    cfg=cfg,
+                )
+                return bool(res.get("ok")), res
+            if action == "test_format":
+                target = str(args.get("tool_name") or args.get("sample_id") or "").strip()
+                if not target:
+                    return False, {"ok": False, "error": "Provide tool_name or sample_id for action='test_format'"}
+                res = protohub_cli.test_response_sample_format(
+                    target,
+                    sample_id=args.get("sample_id") if args.get("tool_name") else None,
+                    response_format=args.get("response_format"),
+                    response_projection=args.get("response_projection"),
+                    format_mode=str(args.get("format") or "auto"),
+                    apply=bool(args.get("apply", False)),
+                    description=args.get("description"),
+                    do_sync_settled=bool(args.get("sync_settled", True)),
+                    cfg=cfg,
+                )
+                return bool(res.get("ok")), res
+            if action == "clear":
+                res = protohub_cli.clear_response_samples(
+                    tool_name=args.get("tool_name"),
+                    package_name=args.get("package"),
+                    clear_all=bool(args.get("all", False)),
+                    cfg=cfg,
+                )
+                return bool(res.get("ok")), res
+            return False, {"ok": False, "error": f"Unsupported response_samples action: {action}"}
+
         if name == "protohub_call_tool":
             res = protohub_cli.call_tool(
                 str(args.get("tool_name") or ""),
@@ -430,6 +527,7 @@ class ProtoHubMcpServer:
                 concurrency=int(args.get("concurrency") or 0),
                 pagination_strategy=str(args.get("pagination_strategy") or "auto"),
                 cfg=cfg,
+                _save_sample=args.get("save_sample"),
             )
             return bool(res.get("ok")), res
 
@@ -488,7 +586,11 @@ class ProtoHubMcpServer:
             tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             try:
                 ok, payload = self.call_tool(tool_name, tool_args)
-                if isinstance(payload, dict) and payload.get("format", {}).get("mode") == "markdown":
+                if (
+                    tool_name != "protohub_response_samples"
+                    and isinstance(payload, dict)
+                    and payload.get("format", {}).get("mode") == "markdown"
+                ):
                     text = payload["format"].get("text", "")
                     pag = payload.get("pagination")
                     if isinstance(pag, dict) and pag.get("pages_fetched", 0) > 1:

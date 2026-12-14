@@ -38,6 +38,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import distill_ndjson  # noqa: E402
 import response_formatter  # noqa: E402
+import response_sample_store  # noqa: E402
 
 DEFAULT_MOD_ID = "protohub_zygisk"
 DEFAULT_ACTIVE_DIR = os.environ.get("PROTOHUB_ACTIVE_DIR", f"/data/adb/modules/{DEFAULT_MOD_ID}")
@@ -46,6 +47,7 @@ DEFAULT_SDCARD_ROOT = os.environ.get("PROTOHUB_SDCARD_ROOT", "/sdcard")
 DEFAULT_DATA_ROOT = os.environ.get("PROTOHUB_DATA_ROOT", "/data/data")
 DEFAULT_PROC1_DATA_ROOT = os.environ.get("PROTOHUB_PROC1_DATA_ROOT", "/proc/1/root/data/user/0")
 DEFAULT_ADB_TOOLS_DIR = os.environ.get("PROTOHUB_ADB_TOOLS_DIR", "/data/adb/protohub/tools")
+DEFAULT_SAMPLES_DIR = os.environ.get("PROTOHUB_SAMPLES_DIR", "/data/adb/protohub/call_samples")
 DEFAULT_TOOLS_DIR = os.environ.get("PROTOHUB_TOOLS_DIR", f"{DEFAULT_ACTIVE_DIR}/tools")
 DEFAULT_SDCARD_TOOLS_DIR = os.environ.get("PROTOHUB_SDCARD_TOOLS_DIR", DEFAULT_ADB_TOOLS_DIR)
 
@@ -105,6 +107,16 @@ def get_config() -> Dict[str, str]:
             adb_tools_dir = "/proc/1/root/data/adb/protohub/tools"
         else:
             adb_tools_dir = "/data/adb/protohub/tools"
+    samples_dir = os.environ.get("PROTOHUB_SAMPLES_DIR")
+    if not samples_dir:
+        if active_dir.startswith("/proc/1/root/"):
+            samples_dir = "/proc/1/root/data/adb/protohub/call_samples"
+        elif os.path.isdir("/data/adb"):
+            samples_dir = "/data/adb/protohub/call_samples"
+        elif os.path.isdir("/proc/1/root/data/adb"):
+            samples_dir = "/proc/1/root/data/adb/protohub/call_samples"
+        else:
+            samples_dir = "/data/adb/protohub/call_samples"
     return {
         "active_dir": active_dir,
         "modules_root": modules_root,
@@ -115,6 +127,7 @@ def get_config() -> Dict[str, str]:
         "tools_dir": os.environ.get("PROTOHUB_TOOLS_DIR", f"{active_dir}/tools"),
         "adb_tools_dir": adb_tools_dir,
         "sdcard_tools_dir": adb_tools_dir,
+        "samples_dir": samples_dir,
     }
 
 
@@ -2259,6 +2272,7 @@ def _call_tool_multipage(
     conf: Dict[str, str],
     pagination_override: Optional[Dict[str, Any]] = None,
     transport_override: Optional[Dict[str, Any]] = None,
+    _save_sample: Optional[bool] = None,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     tool_name = match["name"]
@@ -2288,6 +2302,7 @@ def _call_tool_multipage(
             headless_wait_sec=headless_wait_sec,
             pages=1,
             cfg=conf,
+            _save_sample=_save_sample,
         )
         single["pagination"] = {
             "strategy": "none",
@@ -2842,6 +2857,35 @@ def _call_tool_multipage(
         out["escalation_reason"] = escalation_reason
     if not out["ok"] and last_resp and last_resp.get("error"):
         out["error"] = last_resp["error"]
+
+    if response_sample_store.should_save_sample(_save_sample) and per_page_telemetry:
+        try:
+            sample_id = response_sample_store.record_call_sample(
+                tool_name=tool_name,
+                package_name=pkg,
+                endpoint_key=str(match["contract"].get("endpoint_key") or ""),
+                method=str(match["contract"].get("method") or ""),
+                status_code=out["status_code"],
+                execution_mode=out["execution_mode"],
+                params=base_params,
+                raw_body=merged_payload,
+                formatted=formatted,
+                tool_contract=match["contract"],
+                pages_fetched=len(per_page_telemetry),
+                pagination_summary={
+                    "strategy": strategy,
+                    "pages_requested": pages,
+                    "pages_fetched": len(per_page_telemetry),
+                    "total_items_raw": total_items_raw,
+                    "unique_items": len(merged_items),
+                    "stopped_reason": stopped_reason,
+                },
+                cfg=conf,
+            )
+            if sample_id:
+                out["sample_id"] = sample_id
+        except Exception:
+            pass
     return out
 
 
@@ -2859,6 +2903,7 @@ def call_tool(
     pagination_strategy: str = "auto",
     cfg: Optional[Dict[str, str]] = None,
     _is_refresh_attempt: bool = False,
+    _save_sample: Optional[bool] = None,
 ) -> Dict[str, Any]:
     conf = cfg or get_config()
     all_tools = load_all_tools(cfg=conf)
@@ -2881,6 +2926,7 @@ def call_tool(
             keep_alive=keep_alive,
             headless_wait_sec=headless_wait_sec,
             conf=conf,
+            _save_sample=_save_sample,
         )
 
     pkg = match["package_name"]
@@ -3064,6 +3110,7 @@ def call_tool(
                         timeout_s=timeout_s,
                         cfg=conf,
                         _is_refresh_attempt=True,
+                        _save_sample=False,
                     )
                     if ref_res.get("ok"):
                         _sp2, snap2 = load_auth_snapshot(pkg, conf)
@@ -3139,6 +3186,29 @@ def call_tool(
         out["escalation_reason"] = escalation_reason
     if bridge_error and execution_mode in ("auth_snapshot", "replay_fallback"):
         out["bridge_fallback_reason"] = bridge_error
+
+    if response_sample_store.should_save_sample(_save_sample) and (
+        raw_resp.get("status_code", 0) or raw_resp.get("body")
+    ):
+        try:
+            sample_id = response_sample_store.record_call_sample(
+                tool_name=tool_name,
+                package_name=pkg,
+                endpoint_key=str(match["contract"].get("endpoint_key") or ""),
+                method=str(match["contract"].get("method") or ""),
+                status_code=int(raw_resp.get("status_code") or 0),
+                execution_mode=execution_mode,
+                params=params or {},
+                raw_body=raw_resp.get("body", ""),
+                formatted=formatted,
+                tool_contract=match["contract"],
+                pages_fetched=1,
+                cfg=conf,
+            )
+            if sample_id:
+                out["sample_id"] = sample_id
+        except Exception:
+            pass
     return out
 
 
@@ -3307,6 +3377,7 @@ def probe_tool_pagination(
         format_mode="raw",
         timeout_s=timeout_s,
         cfg=conf,
+        _save_sample=False,
     )
     base_ms = int((time.monotonic() - bt0) * 1000)
     if not base_res.get("ok"):
@@ -3404,6 +3475,7 @@ def probe_tool_pagination(
             conf=conf,
             pagination_override=pag_cfg,
             transport_override=trans_override,
+            _save_sample=False,
         )
         pinfo = res.get("pagination") or {}
         per_page = pinfo.get("per_page") or []
@@ -3655,6 +3727,7 @@ def put_contract(
 def refine_tool_format(
     tool_name: str,
     response_format: Optional[Dict[str, Any]] = None,
+    response_projection: Optional[List[str]] = None,
     description: Optional[str] = None,
     pagination: Optional[Dict[str, Any]] = None,
     transport: Optional[Dict[str, Any]] = None,
@@ -3662,6 +3735,11 @@ def refine_tool_format(
     cfg: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     conf = cfg or get_config()
+    if response_format is not None and not isinstance(response_format, dict):
+        return {"ok": False, "error": "response_format must be a JSON object"}
+    if response_projection is not None and not isinstance(response_projection, list):
+        return {"ok": False, "error": "response_projection must be a JSON array of path strings"}
+
     all_tools = load_all_tools(cfg=conf)
     match = next((t for t in all_tools if t["name"] == tool_name), None)
     if match is None:
@@ -3681,6 +3759,8 @@ def refine_tool_format(
             if str(item.get("name") or item.get("tool_name") or "") == tool_name:
                 if response_format is not None:
                     item["response_format"] = response_format
+                if response_projection is not None:
+                    item["response_projection"] = [str(x) for x in response_projection]
                 if description is not None:
                     item["description"] = description
                 if pagination is not None:
@@ -3709,6 +3789,133 @@ def refine_tool_format(
     if do_sync_settled:
         res["settled_sync"] = sync_settled_endpoints(target_pkg=match["package_name"], cfg=conf)
     return res
+
+
+# ---------------- Response Sample Inspection & Offline Format Dry-Run ----------------
+
+
+def list_response_samples(
+    tool_name: Optional[str] = None,
+    package_name: Optional[str] = None,
+    limit: int = 20,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    conf = cfg or get_config()
+    return response_sample_store.list_samples(
+        tool_name=tool_name,
+        package_name=package_name,
+        limit=limit,
+        cfg=conf,
+    )
+
+
+def show_response_sample(
+    tool_or_sample_id: str,
+    sample_id: Optional[str] = None,
+    section: str = "summary",
+    max_chars: int = response_sample_store.DEFAULT_SHOW_MAX_CHARS,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    conf = cfg or get_config()
+    sample = response_sample_store.load_sample(
+        tool_or_sample_id,
+        sample_id=sample_id,
+        cfg=conf,
+    )
+    if sample is None:
+        detail = f"{tool_or_sample_id} (sample_id={sample_id})" if sample_id else str(tool_or_sample_id)
+        return {"ok": False, "error": f"Sample not found: {detail}"}
+
+    actual_tool = str(sample.get("tool") or "")
+    all_tools = load_all_tools(cfg=conf)
+    match = next((t for t in all_tools if t["name"] == actual_tool), None)
+    tool_contract = match["contract"] if match is not None else None
+    return response_sample_store.inspect_response_sample(
+        sample,
+        tool_contract=tool_contract,
+        section=section,
+        max_chars=max_chars,
+    )
+
+
+def test_response_sample_format(
+    tool_name: str,
+    sample_id: Optional[str] = None,
+    response_format: Optional[Dict[str, Any]] = None,
+    response_projection: Optional[List[str]] = None,
+    format_mode: str = "auto",
+    apply: bool = False,
+    description: Optional[str] = None,
+    do_sync_settled: bool = True,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    conf = cfg or get_config()
+    if response_format is None and response_projection is None:
+        return {"ok": False, "error": "Provide at least one of response_format (--format-json) or response_projection (--projection-json)"}
+
+    sample = response_sample_store.load_sample(
+        tool_name,
+        sample_id=sample_id,
+        cfg=conf,
+    )
+    if sample is None:
+        detail = f"{tool_name} (sample_id={sample_id})" if sample_id else str(tool_name)
+        return {"ok": False, "error": f"Sample not found: {detail}"}
+
+    actual_tool = str(sample.get("tool") or tool_name)
+    all_tools = load_all_tools(cfg=conf)
+    match = next((t for t in all_tools if t["name"] == actual_tool), None)
+    if match is None:
+        if apply:
+            return {"ok": False, "error": f"Tool not found in contracts: {actual_tool}"}
+        base_contract: Dict[str, Any] = {"name": actual_tool}
+        snap = sample.get("contract_snapshot")
+        if isinstance(snap, dict):
+            base_contract.update(snap)
+    else:
+        base_contract = match["contract"]
+
+    res = response_sample_store.test_format_on_sample(
+        sample,
+        tool_contract=base_contract,
+        response_format=response_format,
+        response_projection=response_projection,
+        format_mode=format_mode,
+    )
+    if not res.get("ok"):
+        return res
+
+    if apply:
+        apply_res = refine_tool_format(
+            actual_tool,
+            response_format=response_format,
+            response_projection=response_projection,
+            description=description,
+            do_sync_settled=do_sync_settled,
+            cfg=conf,
+        )
+        res["applied"] = bool(apply_res.get("ok"))
+        res["applied_path"] = str(apply_res.get("path") or "")
+        res["apply_result"] = apply_res
+        if not apply_res.get("ok"):
+            res["ok"] = False
+            res["error"] = str(apply_res.get("error") or "Failed to apply contract update")
+    return res
+
+
+def clear_response_samples(
+    tool_name: Optional[str] = None,
+    package_name: Optional[str] = None,
+    clear_all: bool = False,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    conf = cfg or get_config()
+    return response_sample_store.clear_samples(
+        tool_name=tool_name,
+        package_name=package_name,
+        clear_all=clear_all,
+        cfg=conf,
+    )
 
 
 def distill_package(
@@ -4140,10 +4347,41 @@ def build_parser() -> argparse.ArgumentParser:
     tl_ref = tl_sub.add_parser("refine-format")
     tl_ref.add_argument("tool_name")
     tl_ref.add_argument("--format-json", default=None, help="JSON string or @file for response_format")
+    tl_ref.add_argument("--projection-json", default=None, help="JSON array string or @file for response_projection")
     tl_ref.add_argument("--pagination-json", default=None, help="JSON string or @file for pagination spec")
     tl_ref.add_argument("--transport-json", default=None, help="JSON string or @file for transport spec")
     tl_ref.add_argument("--description", help="Optional updated description")
     tl_ref.add_argument("--no-sync-settled", dest="sync_settled", action="store_false", default=True)
+
+    sm = sub.add_parser("samples", help="Inspect locally retained tool response samples and dry-run formatting rules")
+    sm_sub = sm.add_subparsers(dest="samples_cmd", required=True)
+    sm_list = sm_sub.add_parser("list", help="List recent retained call sample summaries")
+    sm_list.add_argument("--tool", default=None, help="Filter by tool name")
+    sm_list.add_argument("--app", default=None, help="Filter by Android package name")
+    sm_list.add_argument("--limit", type=int, default=20, help="Max sample summaries to return (default 20)")
+    sm_show = sm_sub.add_parser("show", help="Inspect a retained sample with schema extraction and formatting diagnostics")
+    sm_show.add_argument("tool_or_sample_id", help="Tool name (latest sample) or specific sample_id")
+    sm_show.add_argument("--sample-id", default=None, help="Specific sample_id when looking up by tool name")
+    sm_show.add_argument(
+        "--section",
+        choices=["summary", "raw", "formatted", "schema", "diff"],
+        default="summary",
+        help="Inspection view (default: summary)",
+    )
+    sm_show.add_argument("--max-chars", type=int, default=response_sample_store.DEFAULT_SHOW_MAX_CHARS)
+    sm_tf = sm_sub.add_parser("test-format", help="Offline dry-run of candidate response_format / response_projection on a saved sample")
+    sm_tf.add_argument("tool_name", help="Tool name (or sample_id) to test against")
+    sm_tf.add_argument("--sample-id", default=None, help="Specific sample_id to test against")
+    sm_tf.add_argument("--format-json", default=None, help="Candidate response_format JSON object or @file")
+    sm_tf.add_argument("--projection-json", default=None, help="Candidate response_projection JSON array or @file")
+    sm_tf.add_argument("--format", dest="fmt", choices=["auto", "projected", "markdown"], default="auto")
+    sm_tf.add_argument("--apply", action="store_true", help="Persist candidate rules into the tool contract JSON")
+    sm_tf.add_argument("--description", default=None, help="Optional updated description when --apply is set")
+    sm_tf.add_argument("--no-sync-settled", dest="sync_settled", action="store_false", default=True)
+    sm_clr = sm_sub.add_parser("clear", help="Clear retained response samples")
+    sm_clr.add_argument("--tool", default=None, help="Clear samples for a specific tool")
+    sm_clr.add_argument("--app", default=None, help="Clear samples for a specific Android package")
+    sm_clr.add_argument("--all", dest="clear_all", action="store_true", help="Clear all retained samples")
 
     ss = sub.add_parser("sync-settled", help="Sync settled_endpoints.txt from contracts")
     ss.add_argument("package", nargs="?")
@@ -4204,6 +4442,7 @@ def build_parser() -> argparse.ArgumentParser:
     call_p.add_argument("--format", dest="fmt", choices=["auto", "projected", "markdown", "raw"], default="auto")
     call_p.add_argument("--max-items", type=int, default=None)
     call_p.add_argument("--timeout", type=float, default=15.0)
+    call_p.add_argument("--no-save-sample", dest="save_sample", action="store_false", default=None, help="Do not retain response sample for this call")
 
     pr_p = sub.add_parser("probe-pagination", help="Empirically benchmark pagination strategies and optionally save verified config")
     pr_p.add_argument("tool_name")
@@ -4383,17 +4622,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.tools_cmd == "refine-format":
                 if (
                     args.format_json is None
+                    and args.projection_json is None
                     and args.pagination_json is None
                     and args.transport_json is None
                     and args.description is None
                 ):
-                    raise ValueError("Provide at least one of --format-json, --pagination-json, --transport-json, or --description")
+                    raise ValueError(
+                        "Provide at least one of --format-json, --projection-json, --pagination-json, --transport-json, or --description"
+                    )
                 fmt_obj = _parse_json_arg(args.format_json, "--format-json")
+                proj_obj = _parse_json_arg(args.projection_json, "--projection-json")
                 pag_obj = _parse_json_arg(args.pagination_json, "--pagination-json")
                 trans_obj = _parse_json_arg(args.transport_json, "--transport-json")
                 res = refine_tool_format(
                     args.tool_name,
                     response_format=fmt_obj,
+                    response_projection=proj_obj,
                     description=args.description,
                     pagination=pag_obj,
                     transport=trans_obj,
@@ -4402,6 +4646,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 _print_result(res, args.json)
                 return 0 if res.get("ok") else 1
+
+        if args.cmd == "samples":
+            if args.samples_cmd == "list":
+                res = list_response_samples(
+                    tool_name=args.tool,
+                    package_name=args.app,
+                    limit=args.limit,
+                    cfg=cfg,
+                )
+            elif args.samples_cmd == "show":
+                res = show_response_sample(
+                    args.tool_or_sample_id,
+                    sample_id=args.sample_id,
+                    section=args.section,
+                    max_chars=args.max_chars,
+                    cfg=cfg,
+                )
+            elif args.samples_cmd == "test-format":
+                fmt_obj = _parse_json_arg(args.format_json, "--format-json")
+                proj_obj = _parse_json_arg(args.projection_json, "--projection-json")
+                res = test_response_sample_format(
+                    args.tool_name,
+                    sample_id=args.sample_id,
+                    response_format=fmt_obj,
+                    response_projection=proj_obj,
+                    format_mode=args.fmt,
+                    apply=args.apply,
+                    description=args.description,
+                    do_sync_settled=args.sync_settled,
+                    cfg=cfg,
+                )
+            else:
+                res = clear_response_samples(
+                    tool_name=args.tool,
+                    package_name=args.app,
+                    clear_all=args.clear_all,
+                    cfg=cfg,
+                )
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
 
         if args.cmd == "sync-settled":
             res = sync_settled_endpoints(target_pkg=args.package, cfg=cfg)
@@ -4474,6 +4758,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 concurrency=args.concurrency,
                 pagination_strategy=args.pagination_strategy,
                 cfg=cfg,
+                _save_sample=args.save_sample,
             )
             _print_result(res, args.json)
             return 0 if res.get("ok") else 1

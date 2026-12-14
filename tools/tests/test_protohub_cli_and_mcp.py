@@ -1745,6 +1745,291 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_response_samples_lifecycle_multipage_probe_isolation_cli_and_mcp(self) -> None:
+        long_url = "https://video.example.test/play?" + ("k=abcdefghij&" * 45)
+        self.assertGreater(len(long_url), 500)
+
+        class _SampleMockHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                page = int(qs.get("page", ["1"])[0])
+                items = [
+                    {
+                        "id": page * 100 + i,
+                        "value": f"item-{page}-{i}",
+                        "play_url": f"{long_url}id={page * 100 + i}",
+                        "owner": {"name": f"up-{page}-{i}"},
+                    }
+                    for i in range(1, 4)
+                ]
+                body = json.dumps({"code": 0, "data": {"list": items}}, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SampleMockHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            pkg = "com.example.sampleapp"
+            samples_dir = self.root / "adb" / "protohub" / "call_samples"
+            cfg = dict(self.cfg, samples_dir=str(samples_dir))
+            cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            (cap_dir / "auth_snapshot.json").write_text(
+                json.dumps({
+                    "package": pkg,
+                    "hosts": {"127.0.0.1": {"headers": {"User-Agent": "SampleApp/1.0"}}},
+                }),
+                encoding="utf-8",
+            )
+            contract_doc = {
+                "package_name": pkg,
+                "app_name": "SampleApp",
+                "tools": [
+                    {
+                        "name": "sample_list_videos",
+                        "description": "List videos",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{port}/v1/videos",
+                        "endpoint_key": f"GET 127.0.0.1:{port}/v1/videos",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "page": {"type": "integer", "in": "query", "default": 1},
+                                "keyword": {"type": "string", "in": "query"},
+                                "access_key": {"type": "string", "in": "query"},
+                                "token": {"type": "string", "in": "query"},
+                            },
+                        },
+                        "response_format": {
+                            "mode": "markdown",
+                            "items_path": "data.list",
+                            "fields": {
+                                "keyword": "wrong_keyword_field",
+                                "play_url": "play_url",
+                            },
+                            "max_field_chars": 400,
+                            "markdown_template": "- {keyword}: {play_url}",
+                        },
+                        "pagination": {
+                            "strategy": "page_parallel",
+                            "page_param": "page",
+                            "start_page": 1,
+                            "items_path": "data.list",
+                            "dedup_key": "id",
+                            "max_concurrency": 2,
+                        },
+                    }
+                ],
+            }
+            protohub_cli.put_contract(contract_doc, do_sync_settled=False, cfg=cfg)
+
+            # 1. Single-page call auto-saves sample, strips sensitive params, attaches sample_id
+            res1 = protohub_cli.call_tool(
+                "sample_list_videos",
+                params={"page": 1, "keyword": "demo", "access_key": "secret-ak", "token": "secret-tok"},
+                mode="snapshot",
+                cfg=cfg,
+            )
+            self.assertTrue(res1["ok"])
+            self.assertIn("sample_id", res1)
+            self.assertNotIn("sample_id", res1["format"])
+            sid1 = res1["sample_id"]
+
+            listed = protohub_cli.list_response_samples(tool_name="sample_list_videos", cfg=cfg)
+            self.assertEqual(1, listed["count"])
+            self.assertEqual(sid1, listed["samples"][0]["sample_id"])
+            self.assertEqual({"page": 1, "keyword": "demo"}, listed["samples"][0]["params"])
+            self.assertEqual(1, listed["samples"][0]["pages_fetched"])
+
+            # 2. PROTOHUB_SAVE_SAMPLES=0 skips sample storage
+            with mock.patch.dict(os.environ, {"PROTOHUB_SAVE_SAMPLES": "0"}):
+                res_nosave = protohub_cli.call_tool(
+                    "sample_list_videos",
+                    params={"page": 1, "keyword": "nosave"},
+                    mode="snapshot",
+                    cfg=cfg,
+                )
+            self.assertTrue(res_nosave["ok"])
+            self.assertNotIn("sample_id", res_nosave)
+            self.assertEqual(1, protohub_cli.list_response_samples(tool_name="sample_list_videos", cfg=cfg)["count"])
+
+            # 3. probe-pagination must NOT pollute sample store
+            probe_res = protohub_cli.probe_tool_pagination(
+                "sample_list_videos",
+                params={"page": 1},
+                sample_pages=2,
+                max_concurrency=2,
+                mode="snapshot",
+                cfg=cfg,
+            )
+            self.assertTrue(probe_res["ok"])
+            self.assertEqual(1, protohub_cli.list_response_samples(tool_name="sample_list_videos", cfg=cfg)["count"])
+
+            # 4. Multi-page call saves merged payload with pages_fetched=2
+            res_mp = protohub_cli.call_tool(
+                "sample_list_videos",
+                params={"page": 1, "keyword": "multi"},
+                mode="snapshot",
+                pages=2,
+                concurrency=2,
+                cfg=cfg,
+            )
+            self.assertTrue(res_mp["ok"])
+            self.assertIn("sample_id", res_mp)
+            sid_mp = res_mp["sample_id"]
+            listed_after_mp = protohub_cli.list_response_samples(tool_name="sample_list_videos", cfg=cfg)
+            self.assertEqual(2, listed_after_mp["count"])
+            latest_meta = listed_after_mp["samples"][0]
+            self.assertEqual(sid_mp, latest_meta["sample_id"])
+            self.assertEqual(2, latest_meta["pages_fetched"])
+            self.assertEqual(6, latest_meta["item_count"])
+
+            # 5. CLI subprocess: --no-save-sample, samples list/show/test-format(--apply), tools refine-format --projection-json
+            env = os.environ.copy()
+            env["PROTOHUB_ACTIVE_DIR"] = str(self.active_dir)
+            env["PROTOHUB_TOOLS_DIR"] = str(self.tools_dir)
+            env["PROTOHUB_ADB_TOOLS_DIR"] = str(self.adb_tools_dir)
+            env["PROTOHUB_SDCARD_ROOT"] = str(self.sdcard_root)
+            env["PROTOHUB_SAMPLES_DIR"] = str(samples_dir)
+            env["PROTOHUB_DISABLE_NSENTER"] = "1"
+            cli_py = str(TOOLS_DIR / "protohub_cli.py")
+
+            proc_nosave = subprocess.run(
+                [sys.executable, cli_py, "call", "sample_list_videos", "--params", '{"page":1}', "--mode", "snapshot", "--no-save-sample", "--json"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            cli_nosave = json.loads(proc_nosave.stdout)
+            self.assertTrue(cli_nosave["ok"])
+            self.assertNotIn("sample_id", cli_nosave)
+
+            proc_show = subprocess.run(
+                [sys.executable, cli_py, "samples", "show", "sample_list_videos", "--section", "summary", "--json"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            show_out = json.loads(proc_show.stdout)
+            self.assertTrue(show_out["ok"])
+            self.assertEqual("keyword", show_out["diagnostics"]["missing_or_null_fields"][0]["field"])
+            self.assertEqual("play_url", show_out["diagnostics"]["truncated_fields"][0]["field"])
+
+            fmt_file = self.root / "new_fmt.json"
+            fmt_file.write_text(
+                json.dumps({
+                    "mode": "markdown",
+                    "items_path": "data.list",
+                    "fields": {"keyword": "value", "author": "owner.name", "play_url": "play_url"},
+                    "max_field_chars": 1200,
+                    "markdown_template": "- {keyword} by {author}: {play_url}",
+                }),
+                encoding="utf-8",
+            )
+            proc_tf = subprocess.run(
+                [
+                    sys.executable, cli_py, "samples", "test-format", "sample_list_videos",
+                    "--format-json", f"@{fmt_file}",
+                    "--projection-json", '["data.list[].id","data.list[].value","data.list[].play_url"]',
+                    "--apply", "--no-sync-settled",
+                    "--description", "Fixed video list",
+                    "--json",
+                ],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            tf_out = json.loads(proc_tf.stdout)
+            self.assertTrue(tf_out["ok"])
+            self.assertTrue(tf_out["applied"])
+            self.assertEqual(0, len(tf_out["after"]["missing_or_null_fields"]))
+            self.assertEqual(0, len(tf_out["after"]["truncated_fields"]))
+            self.assertIn("item-1-1 by up-1-1", tf_out["after"]["preview"]["text"])
+
+            # Verify refine-format --projection-json standalone
+            proc_ref = subprocess.run(
+                [
+                    sys.executable, cli_py, "tools", "refine-format", "sample_list_videos",
+                    "--projection-json", '["data.list[].id","data.list[].value"]',
+                    "--no-sync-settled", "--json",
+                ],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(json.loads(proc_ref.stdout)["ok"])
+            persisted = json.loads((self.adb_tools_dir / f"{pkg}.json").read_text(encoding="utf-8"))
+            self.assertEqual(["data.list[].id", "data.list[].value"], persisted["tools"][0]["response_projection"])
+
+            # 6. MCP protohub_response_samples end-to-end dispatch (list, inspect, test_format, clear)
+            srv = protohub_mcp.ProtoHubMcpServer(cfg=cfg)
+            tool_names = [item["name"] for item in srv.build_tools_list()]
+            self.assertIn("protohub_response_samples", tool_names)
+
+            ok_l, pl_l = srv.call_tool("protohub_response_samples", {"action": "list", "tool_name": "sample_list_videos"})
+            self.assertTrue(ok_l)
+            self.assertEqual(2, pl_l["count"])
+
+            ok_i, pl_i = srv.call_tool(
+                "protohub_response_samples",
+                {"action": "inspect", "tool_name": "sample_list_videos", "section": "schema"},
+            )
+            self.assertTrue(ok_i)
+            self.assertIn("data.list[].owner.name", "\n".join(pl_i["schema"]["lines"]))
+
+            # Verify MCP handle_message returns structured JSON even for section="formatted" (markdown mode)
+            rpc_fmt = srv.handle_message({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "protohub_response_samples",
+                    "arguments": {"action": "inspect", "tool_name": "sample_list_videos", "section": "formatted"},
+                },
+            })
+            parsed_rpc_fmt = json.loads(rpc_fmt["result"]["content"][0]["text"])
+            self.assertEqual("formatted", parsed_rpc_fmt["section"])
+            self.assertEqual("markdown", parsed_rpc_fmt["format"]["mode"])
+
+            ok_tf, pl_tf = srv.call_tool(
+                "protohub_response_samples",
+                {
+                    "action": "test_format",
+                    "tool_name": "sample_list_videos",
+                    "response_format": {
+                        "mode": "projected",
+                        "items_path": "data.list",
+                        "fields": {"id": "id", "keyword": "value"},
+                    },
+                    "apply": True,
+                    "sync_settled": False,
+                },
+            )
+            self.assertTrue(ok_tf)
+            self.assertTrue(pl_tf["applied"])
+            self.assertEqual("projected", pl_tf["after"]["mode"])
+
+            ok_up, pl_up = srv.call_tool(
+                "protohub_contract_upsert",
+                {
+                    "tool_name": "sample_list_videos",
+                    "response_projection": ["data.list[].id"],
+                    "sync_settled": False,
+                },
+            )
+            self.assertTrue(ok_up)
+            persisted2 = json.loads((self.adb_tools_dir / f"{pkg}.json").read_text(encoding="utf-8"))
+            self.assertEqual(["data.list[].id"], persisted2["tools"][0]["response_projection"])
+
+            ok_c, pl_c = srv.call_tool("protohub_response_samples", {"action": "clear", "tool_name": "sample_list_videos"})
+            self.assertTrue(ok_c)
+            self.assertEqual(2, pl_c["deleted_samples"])
+            self.assertEqual(0, protohub_cli.list_response_samples(cfg=cfg)["count"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

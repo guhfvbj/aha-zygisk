@@ -790,22 +790,108 @@ raw_mode_to_external() {
   esac
 }
 
-# Count complete entries in captured_endpoints.idx (tab-delimited column 2 == 1/true).
-count_captured_index_entries() {
+# Count complete & partial entries in captured_endpoints.idx (supports v1 & v2).
+# Outputs "<complete> <partial>".
+count_captured_index_counts() {
   _idx="$1"
   if [ ! -f "$_idx" ] || [ -L "$_idx" ]; then
-    printf '0'
+    printf '0 0'
     return 0
   fi
   LC_ALL=C awk -F '\t' '
-    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    BEGIN { is_v1 = 0; comp = 0; part = 0 }
+    /^[ \t]*#/ {
+      if (index($0, "captured_index.v1") > 0) is_v1 = 1
+      else if (index($0, "captured_index.v2") > 0) is_v1 = 0
+      next
+    }
+    /^[ \t]*$/ { next }
     {
       c = tolower($2)
       gsub(/^[ \t]+|[ \t]+$/, "", c)
-      if (c == "1" || c == "true") n++
+      if (!is_v1 && NF >= 6) {
+        if (c == "2") comp++
+        else if (c == "1") part++
+      } else {
+        if (c == "1" || c == "true" || c == "2") comp++
+      }
     }
-    END { printf "%d", n + 0 }
+    END { printf "%d %d", comp + 0, part + 0 }
   ' "$_idx"
+}
+
+# Read dedup_mode ("once_complete" | "off") from capture_policy.conf.
+read_policy_dedup_mode() {
+  _pf="$1"
+  if [ ! -f "$_pf" ] || [ -L "$_pf" ]; then
+    printf 'once_complete'
+    return 0
+  fi
+  LC_ALL=C awk '
+    BEGIN { m = "once_complete" }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    {
+      line = $0
+      sub(/#.*/, "", line)
+      idx = index(line, "=")
+      if (idx <= 1) next
+      k = tolower(substr(line, 1, idx - 1))
+      v = tolower(substr(line, idx + 1))
+      gsub(/^[ \t]+|[ \t]+$/, "", k)
+      gsub(/^[ \t]+|[ \t]+$/, "", v)
+      if (k == "dedup_mode") {
+        if (v == "off" || v == "none" || v == "disabled") m = "off"
+        else if (v == "once_complete" || v == "on") m = "once_complete"
+      }
+    }
+    END { printf "%s", m }
+  ' "$_pf"
+}
+
+# Read upgrade_on_new_params ("true" | "false") from capture_policy.conf.
+read_policy_upgrade_params() {
+  _pf="$1"
+  if [ ! -f "$_pf" ] || [ -L "$_pf" ]; then
+    printf 'true'
+    return 0
+  fi
+  LC_ALL=C awk '
+    BEGIN { u = "true" }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    {
+      line = $0
+      sub(/#.*/, "", line)
+      idx = index(line, "=")
+      if (idx <= 1) next
+      k = tolower(substr(line, 1, idx - 1))
+      v = tolower(substr(line, idx + 1))
+      gsub(/^[ \t]+|[ \t]+$/, "", k)
+      gsub(/^[ \t]+|[ \t]+$/, "", v)
+      if (k == "upgrade_on_new_params") {
+        if (v == "false" || v == "0" || v == "off" || v == "no") u = "false"
+        else if (v == "true" || v == "1" || v == "on" || v == "yes") u = "true"
+      }
+    }
+    END { printf "%s", u }
+  ' "$_pf"
+}
+
+is_valid_policy_pattern() {
+  _pat="$1"
+  [ -n "$_pat" ] && [ "${#_pat}" -le 255 ] || return 1
+  printf '%s\n' "$_pat" | LC_ALL=C awk '
+    NR == 1 && /^[A-Za-z0-9_.:\/*{}\-\[\] ]+$/ && $0 !~ /^[ \t]*$/ { ok = 1 }
+    END { exit (ok ? 0 : 1) }
+  '
+}
+
+is_valid_endpoint_key() {
+  _ek="$1"
+  [ -n "$_ek" ] && [ "${#_ek}" -le 255 ] || return 1
+  printf '%s\n' "$_ek" | LC_ALL=C awk '
+    NR == 1 && /^[A-Za-z]+ [A-Za-z0-9._:\/{}\-\[\]~@+%]+$/ { ok = 1 }
+    END { exit (ok ? 0 : 1) }
+  '
 }
 
 # Resolve preferred capture directory for a package (existing ext -> existing int -> ext).
@@ -877,19 +963,25 @@ cmd_captures() {
 
       _cap_raw_mode=$(read_settled_raw_mode "$_primary_path/settled_endpoints.txt")
       _cap_ext_mode=$(raw_mode_to_external "$_cap_raw_mode")
-      _cap_unique=$(count_captured_index_entries "$_primary_path/captured_endpoints.idx")
-      if [ "$_cap_unique" -eq 0 ]; then
+      _cap_dedup=$(read_policy_dedup_mode "$_primary_path/capture_policy.conf")
+      _idx_counts=$(count_captured_index_counts "$_primary_path/captured_endpoints.idx")
+      _cap_unique=${_idx_counts%% *}
+      _cap_partial=${_idx_counts#* }
+      if [ "${_cap_unique:-0}" -eq 0 ] && [ "${_cap_partial:-0}" -eq 0 ]; then
         if [ "$_primary_path" = "$_ext_dir" ]; then
-          _cap_unique=$(count_captured_index_entries "$_int_dir/captured_endpoints.idx")
+          _idx_counts=$(count_captured_index_counts "$_int_dir/captured_endpoints.idx")
         else
-          _cap_unique=$(count_captured_index_entries "$_ext_dir/captured_endpoints.idx")
+          _idx_counts=$(count_captured_index_counts "$_ext_dir/captured_endpoints.idx")
         fi
+        _cap_unique=${_idx_counts%% *}
+        _cap_partial=${_idx_counts#* }
       fi
       is_uint "$_cap_unique" || _cap_unique="0"
+      is_uint "$_cap_partial" || _cap_partial="0"
 
       [ "$_first" = "1" ] || _arr="$_arr,"
       _first="0"
-      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"shards\":$_shards,\"external_shards\":$_ext_shards,\"internal_shards\":$_int_shards,\"total_bytes\":$_total_bytes,\"latest_mtime\":$_latest_mtime,\"capture_mode\":$(json_str "$_cap_ext_mode"),\"captured_unique_endpoints\":$_cap_unique,\"path\":$(json_str "$_primary_path")}"
+      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"shards\":$_shards,\"external_shards\":$_ext_shards,\"internal_shards\":$_int_shards,\"total_bytes\":$_total_bytes,\"latest_mtime\":$_latest_mtime,\"capture_mode\":$(json_str "$_cap_ext_mode"),\"dedup_mode\":$(json_str "$_cap_dedup"),\"captured_unique_endpoints\":$_cap_unique,\"captured_partial_endpoints\":$_cap_partial,\"path\":$(json_str "$_primary_path")}"
     done
     IFS="$_old_ifs"
   fi
@@ -1341,6 +1433,354 @@ cmd_capture_mode() {
   emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"mode\":$(json_str "$_new_ext"),\"raw_mode\":$(json_str "$_new_raw"),\"rules\":$_rcount,\"path\":$(json_str "$_manifest")}"
 }
 
+# Emit current capture_policy.conf + settled + captured index summary for a package.
+emit_capture_policy_summary() {
+  _pkg="$1"
+  _dst_dir="$2"
+  _policy="$_dst_dir/capture_policy.conf"
+  _manifest="$_dst_dir/settled_endpoints.txt"
+  _idx_file="$_dst_dir/captured_endpoints.idx"
+
+  _raw_mode=$(read_settled_raw_mode "$_manifest")
+  _ext_mode=$(raw_mode_to_external "$_raw_mode")
+  _dedup_mode=$(read_policy_dedup_mode "$_policy")
+  _upgrade_params=$(read_policy_upgrade_params "$_policy")
+
+  _settled_cnt=0
+  if [ -f "$_manifest" ] && [ ! -L "$_manifest" ]; then
+    _settled_cnt=$(LC_ALL=C awk '!/^[ \t]*#/ && NF > 0 { c++ } END { print c + 0 }' "$_manifest")
+  fi
+  _idx_counts=$(count_captured_index_counts "$_idx_file")
+  _cap_comp=${_idx_counts%% *}
+  _cap_part=${_idx_counts#* }
+  is_uint "$_cap_comp" || _cap_comp=0
+  is_uint "$_cap_part" || _cap_part=0
+
+  _inc_json="[]"
+  _exc_json="[]"
+  if [ -f "$_policy" ] && [ ! -L "$_policy" ]; then
+    _inc_lines=$(LC_ALL=C awk '
+      /^[ \t]*#/ || /^[ \t]*$/ { next }
+      {
+        line = $0; sub(/#.*/, "", line)
+        idx = index(line, "=")
+        if (idx <= 1) next
+        k = tolower(substr(line, 1, idx - 1)); gsub(/^[ \t]+|[ \t]+$/, "", k)
+        v = substr(line, idx + 1); gsub(/^[ \t]+|[ \t]+$/, "", v)
+        if (k == "include" && v != "") print v
+      }
+    ' "$_policy")
+    if [ -n "$_inc_lines" ]; then
+      _inc_json=$(printf '%s\n' "$_inc_lines" | lines_to_json_array)
+    fi
+    _exc_lines=$(LC_ALL=C awk '
+      /^[ \t]*#/ || /^[ \t]*$/ { next }
+      {
+        line = $0; sub(/#.*/, "", line)
+        idx = index(line, "=")
+        if (idx <= 1) next
+        k = tolower(substr(line, 1, idx - 1)); gsub(/^[ \t]+|[ \t]+$/, "", k)
+        v = substr(line, idx + 1); gsub(/^[ \t]+|[ \t]+$/, "", v)
+        if (k == "exclude" && v != "") print v
+      }
+    ' "$_policy")
+    if [ -n "$_exc_lines" ]; then
+      _exc_json=$(printf '%s\n' "$_exc_lines" | lines_to_json_array)
+    fi
+  fi
+
+  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"capture_mode\":$(json_str "$_ext_mode"),\"dedup_mode\":$(json_str "$_dedup_mode"),\"upgrade_on_new_params\":$_upgrade_params,\"include\":$_inc_json,\"exclude\":$_exc_json,\"settled_rules\":$_settled_cnt,\"captured_complete\":$_cap_comp,\"captured_partial\":$_cap_part,\"policy_path\":$(json_str "$_policy")}"
+}
+
+# ---------------- Subcommand: capture-policy <pkg> <action> [args...] ----------------
+cmd_capture_policy() {
+  _pkg="$1"
+  _action="${2:-show}"
+  _arg1="${3:-}"
+  _arg2="${4:-}"
+  is_valid_package "$_pkg" || emit_error "Invalid package name"
+
+  _dst_dir=$(resolve_pkg_capture_dir "$_pkg")
+  _policy="$_dst_dir/capture_policy.conf"
+  [ ! -L "$_policy" ] || emit_error "Policy path must not be a symlink"
+
+  if [ "$_action" = "show" ]; then
+    emit_capture_policy_summary "$_pkg" "$_dst_dir"
+    return 0
+  fi
+
+  _cur_dedup=$(read_policy_dedup_mode "$_policy")
+  _cur_upgrade=$(read_policy_upgrade_params "$_policy")
+  _new_dedup="$_cur_dedup"
+  _new_upgrade="$_cur_upgrade"
+  _add_inc=""
+  _add_exc=""
+  _rm_pat=""
+  _clear_rules="0"
+
+  case "$_action" in
+    set)
+      if [ -n "$_arg1" ] && [ "$_arg1" != "-" ]; then
+        case "$_arg1" in
+          once_complete|off) _new_dedup="$_arg1" ;;
+          *) emit_error "Invalid dedup_mode: must be once_complete, off, or -" ;;
+        esac
+      fi
+      if [ -n "$_arg2" ] && [ "$_arg2" != "-" ]; then
+        case "$_arg2" in
+          true|on|1) _new_upgrade="true" ;;
+          false|off|0) _new_upgrade="false" ;;
+          *) emit_error "Invalid upgrade_on_new_params: must be true, false, on, off, or -" ;;
+        esac
+      fi
+      ;;
+    include)
+      is_valid_policy_pattern "$_arg1" || emit_error "Invalid include pattern"
+      _add_inc="$_arg1"
+      ;;
+    exclude)
+      is_valid_policy_pattern "$_arg1" || emit_error "Invalid exclude pattern"
+      _add_exc="$_arg1"
+      ;;
+    remove-rule)
+      is_valid_policy_pattern "$_arg1" || emit_error "Invalid rule pattern"
+      _rm_pat="$_arg1"
+      ;;
+    clear-rules)
+      _clear_rules="1"
+      ;;
+    *)
+      emit_error "Unsupported capture-policy action: $_action"
+      ;;
+  esac
+
+  mkdir -p "$_dst_dir" 2>/dev/null || emit_error "Cannot create capture directory"
+  _stage=$(mktemp "$_dst_dir/.capture_policy.tmp.XXXXXX" 2>/dev/null) || emit_error "Cannot create staging file"
+  {
+    printf '%s\n' "# ProtoHub per-app capture policy"
+    printf 'dedup_mode=%s\n' "$_new_dedup"
+    printf 'upgrade_on_new_params=%s\n' "$_new_upgrade"
+    if [ "$_clear_rules" = "0" ] && [ -f "$_policy" ]; then
+      LC_ALL=C awk -v rm_pat="$_rm_pat" -v add_inc="$_add_inc" -v add_exc="$_add_exc" '
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        {
+          line = $0; sub(/#.*/, "", line)
+          idx = index(line, "=")
+          if (idx <= 1) next
+          k = tolower(substr(line, 1, idx - 1)); gsub(/^[ \t]+|[ \t]+$/, "", k)
+          v = substr(line, idx + 1); gsub(/^[ \t]+|[ \t]+$/, "", v)
+          if ((k == "include" || k == "exclude") && v != "") {
+            if (rm_pat != "" && v == rm_pat) next
+            if (k == "include" && v == add_inc) seen_inc = 1
+            if (k == "exclude" && v == add_exc) seen_exc = 1
+            key = k "=" v
+            if (!(key in emitted)) {
+              emitted[key] = 1
+              print key
+            }
+          }
+        }
+        END {
+          if (add_inc != "" && !seen_inc) print "include=" add_inc
+          if (add_exc != "" && !seen_exc) print "exclude=" add_exc
+        }
+      ' "$_policy"
+    else
+      [ -n "$_add_inc" ] && printf 'include=%s\n' "$_add_inc"
+      [ -n "$_add_exc" ] && printf 'exclude=%s\n' "$_add_exc"
+    fi
+  } > "$_stage"
+  chmod 0644 "$_stage" 2>/dev/null || true
+  if ! mv -f "$_stage" "$_policy"; then
+    rm -f -- "$_stage"
+    emit_error "Failed to update capture_policy.conf"
+  fi
+  fix_app_file_perms "$_dst_dir" "$_policy" "$_pkg"
+
+  emit_capture_policy_summary "$_pkg" "$_dst_dir"
+}
+
+# ---------------- Subcommand: capture-index <pkg> <action> [endpoint_key] ----------------
+cmd_capture_index() {
+  _pkg="$1"
+  _action="${2:-list}"
+  _ep_key="${3:-}"
+  is_valid_package "$_pkg" || emit_error "Invalid package name"
+
+  _dst_dir=$(resolve_pkg_capture_dir "$_pkg")
+  _int_dir=$(resolve_internal_capture_dir "$_pkg")
+  _idx_file="$_dst_dir/captured_endpoints.idx"
+  [ ! -L "$_idx_file" ] || emit_error "Index path must not be a symlink"
+
+  case "$_action" in
+    list)
+      _comp=0
+      _part=0
+      _entries_json="[]"
+      if [ -f "$_idx_file" ]; then
+        _idx_counts=$(count_captured_index_counts "$_idx_file")
+        _comp=${_idx_counts%% *}
+        _part=${_idx_counts#* }
+        is_uint "$_comp" || _comp=0
+        is_uint "$_part" || _part=0
+        _entries_json=$(LC_ALL=C awk -F '\t' '
+          function jesc(s,   r) {
+            r = s
+            gsub(/\\/, "\\\\", r)
+            gsub(/"/, "\\\"", r)
+            gsub(/\r/, "", r)
+            return "\"" r "\""
+          }
+          BEGIN { is_v1 = 0; first = 1; printf "[" }
+          /^[ \t]*#/ {
+            if (index($0, "captured_index.v1") > 0) is_v1 = 1
+            else if (index($0, "captured_index.v2") > 0) is_v1 = 0
+            next
+          }
+          /^[ \t]*$/ { next }
+          {
+            ek = $1; gsub(/^[ \t]+|[ \t]+$/, "", ek)
+            if (ek == "") next
+            c = tolower($2); gsub(/^[ \t]+|[ \t]+$/, "", c)
+            if (!is_v1 && NF >= 6) {
+              lvl = (c == "2") ? 2 : ((c == "1") ? 1 : 0)
+              if (lvl == 0) next
+              score = $3 + 0
+              kept = $4 + 0
+              ts = $5 + 0
+              fp = $6; if (fp == "-") fp = ""
+              pk_raw = (NF >= 7) ? $7 : "-"
+              lk_raw = (NF >= 8) ? tolower($8) : "0"
+              locked = (lk_raw == "1" || lk_raw == "true") ? "true" : "false"
+            } else {
+              if (c != "1" && c != "true" && c != "2") next
+              lvl = 2
+              score = 600
+              kept = (NF >= 3) ? ($3 + 0) : 1
+              ts = (NF >= 4) ? ($4 + 0) : 0
+              fp = (NF >= 5) ? $5 : ""
+              pk_raw = "-"
+              locked = "false"
+            }
+            st = (lvl == 2) ? "COMPLETE" : ((lvl == 1) ? "PARTIAL" : "INCOMPLETE")
+            pk_json = "["
+            if (pk_raw != "" && pk_raw != "-") {
+              n = split(pk_raw, pks, ",")
+              pf = 1
+              for (i = 1; i <= n; i++) {
+                gsub(/^[ \t]+|[ \t]+$/, "", pks[i])
+                if (pks[i] == "") continue
+                if (!pf) pk_json = pk_json ","
+                pf = 0
+                pk_json = pk_json jesc(pks[i])
+              }
+            }
+            pk_json = pk_json "]"
+            if (!first) printf ","
+            first = 0
+            printf "{\"endpoint_key\":%s,\"level\":%d,\"status\":%s,\"score\":%d,\"samples_kept\":%d,\"captured_at_ms\":%s,\"schema_fingerprint\":%s,\"param_keys\":%s,\"manual_locked\":%s}", jesc(ek), lvl, jesc(st), score, kept, ts, jesc(fp), pk_json, locked
+          }
+          END { printf "]" }
+        ' "$_idx_file")
+      fi
+      emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"path\":$(json_str "$_idx_file"),\"complete\":$_comp,\"partial\":$_part,\"entries\":$_entries_json}"
+      ;;
+    reset)
+      if [ -z "$_ep_key" ]; then
+        _removed=0
+        for _d in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$_int_dir"; do
+          [ -d "$_d" ] && [ ! -L "$_d" ] || continue
+          if [ -f "$_d/captured_endpoints.idx" ] && [ ! -L "$_d/captured_endpoints.idx" ]; then
+            _c=$(LC_ALL=C awk '!/^[ \t]*#/ && NF > 0 { n++ } END { print n + 0 }' "$_d/captured_endpoints.idx")
+            rm -f -- "$_d/captured_endpoints.idx"
+            _removed=$((_removed + _c))
+          fi
+          for _tf in "$_d"/.captured_endpoints.idx.tmp*; do
+            [ -f "$_tf" ] && [ ! -L "$_tf" ] || continue
+            rm -f -- "$_tf" 2>/dev/null || true
+          done
+        done
+        emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"reset_all\":true,\"removed\":$_removed,\"path\":$(json_str "$_idx_file")}"
+        return 0
+      fi
+      is_valid_endpoint_key "$_ep_key" || emit_error "Invalid endpoint_key"
+      _removed=0
+      if [ -f "$_idx_file" ]; then
+        _stage=$(mktemp "$_dst_dir/.captured_endpoints.idx.tmp.XXXXXX" 2>/dev/null) || emit_error "Cannot create staging file"
+        _removed=$(LC_ALL=C awk -F '\t' -v target="$_ep_key" -v out="$_stage" '
+          BEGIN { rem = 0 }
+          /^[ \t]*#/ || /^[ \t]*$/ { print $0 > out; next }
+          {
+            ek = $1; gsub(/^[ \t]+|[ \t]+$/, "", ek)
+            if (ek == target) {
+              rem++
+              next
+            }
+            print $0 > out
+          }
+          END { printf "%d", rem + 0 }
+        ' "$_idx_file")
+        chmod 0644 "$_stage" 2>/dev/null || true
+        if ! mv -f "$_stage" "$_idx_file"; then
+          rm -f -- "$_stage"
+          emit_error "Failed to update captured_endpoints.idx"
+        fi
+        fix_app_file_perms "$_dst_dir" "$_idx_file" "$_pkg"
+      fi
+      emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"reset_all\":false,\"endpoint_key\":$(json_str "$_ep_key"),\"removed\":$_removed,\"path\":$(json_str "$_idx_file")}"
+      ;;
+    lock)
+      is_valid_endpoint_key "$_ep_key" || emit_error "Invalid endpoint_key"
+      mkdir -p "$_dst_dir" 2>/dev/null || emit_error "Cannot create capture directory"
+      _now_ms=$(date +%s 2>/dev/null || echo 0)
+      is_uint "$_now_ms" || _now_ms=0
+      _now_ms="${_now_ms}000"
+      _stage=$(mktemp "$_dst_dir/.captured_endpoints.idx.tmp.XXXXXX" 2>/dev/null) || emit_error "Cannot create staging file"
+      {
+        printf '%s\n' "# protohub.captured_index.v2"
+        printf '%s\n' "# app_version_code=0"
+        if [ -f "$_idx_file" ]; then
+          LC_ALL=C awk -F '\t' -v target="$_ep_key" '
+            BEGIN { is_v1 = 0 }
+            /^[ \t]*#/ {
+              if (index($0, "captured_index.v1") > 0) is_v1 = 1
+              else if (index($0, "captured_index.v2") > 0) is_v1 = 0
+              next
+            }
+            /^[ \t]*$/ { next }
+            {
+              ek = $1; gsub(/^[ \t]+|[ \t]+$/, "", ek)
+              if (ek == "" || ek == target) next
+              if (!is_v1 && NF >= 6) {
+                print $0
+              } else {
+                c = tolower($2); gsub(/^[ \t]+|[ \t]+$/, "", c)
+                if (c == "1" || c == "true" || c == "2") {
+                  kept = (NF >= 3) ? ($3 + 0) : 1
+                  ts = (NF >= 4) ? ($4 + 0) : 0
+                  fp = (NF >= 5 && $5 != "") ? $5 : "-"
+                  printf "%s\t2\t600\t%d\t%s\t%s\t-\t0\n", ek, kept, ts, fp
+                }
+              }
+            }
+          ' "$_idx_file"
+        fi
+        printf '%s\t2\t1000\t1\t%s\t-\t-\t1\n' "$_ep_key" "$_now_ms"
+      } > "$_stage"
+      chmod 0644 "$_stage" 2>/dev/null || true
+      if ! mv -f "$_stage" "$_idx_file"; then
+        rm -f -- "$_stage"
+        emit_error "Failed to update captured_endpoints.idx"
+      fi
+      fix_app_file_perms "$_dst_dir" "$_idx_file" "$_pkg"
+      emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"endpoint_key\":$(json_str "$_ep_key"),\"locked\":true,\"path\":$(json_str "$_idx_file")}"
+      ;;
+    *)
+      emit_error "Unsupported capture-index action: $_action"
+      ;;
+  esac
+}
+
 # ---------------- Subcommand: bridge-info [pkg] ----------------
 cmd_bridge_info() {
   _target_pkg="$1"
@@ -1707,6 +2147,14 @@ case "$CMD" in
   capture-mode)
     [ "$#" -ge 2 ] && [ "$#" -le 3 ] || emit_error "Usage: webui.sh capture-mode <pkg> [get|full|auth_only|errors_only]"
     cmd_capture_mode "$2" "${3:-get}"
+    ;;
+  capture-policy)
+    [ "$#" -ge 2 ] && [ "$#" -le 5 ] || emit_error "Usage: webui.sh capture-policy <pkg> <show|set|include|exclude|remove-rule|clear-rules> [args...]"
+    cmd_capture_policy "$2" "${3:-show}" "${4:-}" "${5:-}"
+    ;;
+  capture-index)
+    [ "$#" -ge 2 ] && [ "$#" -le 4 ] || emit_error "Usage: webui.sh capture-index <pkg> <list|reset|lock> [endpoint_key]"
+    cmd_capture_index "$2" "${3:-list}" "${4:-}"
     ;;
   bridge-info)
     [ "$#" -le 2 ] || emit_error "Usage: webui.sh bridge-info [pkg]"

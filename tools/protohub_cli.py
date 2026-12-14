@@ -323,8 +323,15 @@ def ping_bridge(pkg: str, cfg: Optional[Dict[str, str]] = None, timeout_s: float
                 "settled_rules": resp.get("settled_rules", 0),
                 "settled_skipped": resp.get("settled_skipped", 0),
                 "captured_index_count": int(resp.get("captured_index_count", 0) or 0),
+                "captured_index_complete": int(resp.get("captured_index_complete", resp.get("captured_index_count", 0)) or 0),
+                "captured_index_partial": int(resp.get("captured_index_partial", 0) or 0),
                 "captured_index_skipped": int(resp.get("captured_index_skipped", 0) or 0),
                 "capture_mode": resp.get("capture_mode", "full"),
+                "dedup_mode": resp.get("dedup_mode", "once_complete"),
+                "upgrade_on_new_params": bool(resp.get("upgrade_on_new_params", True)),
+                "policy_include_count": int(resp.get("policy_include_count", 0) or 0),
+                "policy_exclude_count": int(resp.get("policy_exclude_count", 0) or 0),
+                "policy_skipped": int(resp.get("policy_skipped", 0) or 0),
                 "jsse_passthrough": bool(resp.get("jsse_passthrough", False)),
                 "jsse_early_body_skips": int(resp.get("jsse_early_body_skips", 0) or 0),
                 "endpoint_file": ep.get("endpoint_file", ""),
@@ -633,6 +640,142 @@ def set_or_get_capture_mode(
         if jsse_passthrough is not None:
             res["jsse_passthrough"] = jsse_passthrough
     return res
+
+
+def _notify_bridge_policy_reload(pkg: str, conf: Dict[str, str]) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    ep = find_bridge_endpoint(pkg, conf)
+    if not ep:
+        return False, None
+    try:
+        r = send_bridge_rpc(ep, "reload_policy", timeout_s=2.0)
+        if r.get("ok"):
+            return True, r
+        # Backwards compatibility if an older DEX without reload_policy is still loaded
+        r2 = send_bridge_rpc(ep, "reload_settled", timeout_s=2.0)
+        return bool(r2.get("ok")), r2
+    except Exception:
+        return False, None
+
+
+def manage_capture_policy(
+    pkg: str,
+    action: str = "show",
+    mode: Optional[str] = None,
+    dedup_mode: Optional[str] = None,
+    upgrade_on_new_params: Optional[Any] = None,
+    pattern: Optional[str] = None,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    conf = cfg or get_config()
+    if not is_valid_package(pkg):
+        return {"ok": False, "error": f"Invalid package name: {pkg}"}
+
+    act = (action or "show").strip().lower().replace("_", "-")
+    if act == "show":
+        return run_webui(["capture-policy", pkg, "show"], conf)
+
+    mutated = False
+    if act == "set":
+        if mode is not None:
+            norm_m = str(mode).strip().lower()
+            if norm_m not in ("full", "auth_only", "errors_only"):
+                return {"ok": False, "error": f"Invalid capture mode: {mode}"}
+            m_res = run_webui(["capture-mode", pkg, norm_m], conf)
+            if not m_res.get("ok"):
+                return m_res
+            mutated = True
+
+        dm_arg = "-"
+        if dedup_mode is not None:
+            norm_dm = str(dedup_mode).strip().lower()
+            if norm_dm not in ("once_complete", "off"):
+                return {"ok": False, "error": f"Invalid dedup_mode: {dedup_mode}"}
+            dm_arg = norm_dm
+
+        up_arg = "-"
+        if upgrade_on_new_params is not None:
+            if isinstance(upgrade_on_new_params, bool):
+                up_arg = "true" if upgrade_on_new_params else "false"
+            else:
+                norm_up = str(upgrade_on_new_params).strip().lower()
+                if norm_up in ("true", "on", "1", "yes"):
+                    up_arg = "true"
+                elif norm_up in ("false", "off", "0", "no"):
+                    up_arg = "false"
+                else:
+                    return {"ok": False, "error": f"Invalid upgrade_on_new_params: {upgrade_on_new_params}"}
+
+        if dm_arg != "-" or up_arg != "-":
+            res = run_webui(["capture-policy", pkg, "set", dm_arg, up_arg], conf)
+            mutated = True
+        else:
+            res = run_webui(["capture-policy", pkg, "show"], conf)
+    elif act in ("include", "exclude", "remove-rule"):
+        pat = (pattern or "").strip()
+        if not pat:
+            return {"ok": False, "error": f"pattern is required for {act}"}
+        res = run_webui(["capture-policy", pkg, act, pat], conf)
+        mutated = True
+    elif act == "clear-rules":
+        res = run_webui(["capture-policy", pkg, "clear-rules"], conf)
+        mutated = True
+    else:
+        return {"ok": False, "error": f"Unsupported capture-policy action: {action}"}
+
+    if mutated and res.get("ok"):
+        reloaded, _ = _notify_bridge_policy_reload(pkg, conf)
+        res["bridge_reloaded"] = reloaded
+    return res
+
+
+def manage_capture_index(
+    pkg: str,
+    action: str = "list",
+    endpoint_key: Optional[str] = None,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    conf = cfg or get_config()
+    if not is_valid_package(pkg):
+        return {"ok": False, "error": f"Invalid package name: {pkg}"}
+
+    act = (action or "list").strip().lower()
+    ek = (endpoint_key or "").strip()
+    if act == "list":
+        return run_webui(["capture-index", pkg, "list"], conf)
+
+    if act == "reset":
+        cmd = ["capture-index", pkg, "reset"] + ([ek] if ek else [])
+        res = run_webui(cmd, conf)
+        if res.get("ok"):
+            bridge_updated = False
+            ep = find_bridge_endpoint(pkg, conf)
+            if ep:
+                try:
+                    payload = {"endpoint_key": ek} if ek else None
+                    r = send_bridge_rpc(ep, "reset_captured_index", payload=payload, timeout_s=2.0)
+                    bridge_updated = bool(r.get("ok"))
+                except Exception:
+                    bridge_updated = False
+            res["bridge_updated"] = bridge_updated
+        return res
+
+    if act == "lock":
+        if not ek:
+            return {"ok": False, "error": "endpoint_key is required for lock"}
+        res = run_webui(["capture-index", pkg, "lock", ek], conf)
+        if res.get("ok"):
+            bridge_updated = False
+            ep = find_bridge_endpoint(pkg, conf)
+            if ep:
+                try:
+                    r = send_bridge_rpc(ep, "lock_captured_endpoint", payload={"endpoint_key": ek}, timeout_s=2.0)
+                    bridge_updated = bool(r.get("ok"))
+                except Exception:
+                    bridge_updated = False
+            res["bridge_updated"] = bridge_updated
+        return res
+
+    return {"ok": False, "error": f"Unsupported capture-index action: {action}"}
 
 
 # ---------------- Passive Auth Snapshot & Headless Process Control ----------------
@@ -3353,6 +3496,31 @@ def build_parser() -> argparse.ArgumentParser:
     cm.add_argument("package")
     cm.add_argument("mode", nargs="?", choices=["get", "full", "auth_only", "errors_only"], default="get")
 
+    cp = sub.add_parser("capture-policy", help="Inspect or configure per-app capture policy & scope rules")
+    cp.add_argument("package")
+    cp_sub = cp.add_subparsers(dest="policy_cmd", required=True)
+    cp_sub.add_parser("show")
+    cp_set = cp_sub.add_parser("set")
+    cp_set.add_argument("--mode", choices=["full", "auth_only", "errors_only"], default=None)
+    cp_set.add_argument("--dedup-mode", choices=["once_complete", "off"], default=None)
+    cp_set.add_argument("--upgrade-on-new-params", choices=["on", "off", "true", "false"], default=None)
+    cp_inc = cp_sub.add_parser("include")
+    cp_inc.add_argument("pattern")
+    cp_exc = cp_sub.add_parser("exclude")
+    cp_exc.add_argument("pattern")
+    cp_rm = cp_sub.add_parser("remove-rule")
+    cp_rm.add_argument("pattern")
+    cp_sub.add_parser("clear-rules")
+
+    ci = sub.add_parser("capture-index", help="Inspect or manage cross-restart captured endpoint dedup index")
+    ci.add_argument("package")
+    ci_sub = ci.add_subparsers(dest="index_cmd", required=True)
+    ci_sub.add_parser("list")
+    ci_rst = ci_sub.add_parser("reset")
+    ci_rst.add_argument("endpoint_key", nargs="?", default=None)
+    ci_lck = ci_sub.add_parser("lock")
+    ci_lck.add_argument("endpoint_key")
+
     au = sub.add_parser("auth-status", help="Inspect passive auth_snapshot.json freshness and version alignment")
     au.add_argument("package", nargs="?")
 
@@ -3578,6 +3746,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.cmd == "capture-mode":
             res = set_or_get_capture_mode(args.package, mode=args.mode, cfg=cfg)
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "capture-policy":
+            if args.policy_cmd == "show":
+                res = manage_capture_policy(args.package, action="show", cfg=cfg)
+            elif args.policy_cmd == "set":
+                res = manage_capture_policy(
+                    args.package,
+                    action="set",
+                    mode=args.mode,
+                    dedup_mode=args.dedup_mode,
+                    upgrade_on_new_params=args.upgrade_on_new_params,
+                    cfg=cfg,
+                )
+            elif args.policy_cmd in ("include", "exclude", "remove-rule"):
+                res = manage_capture_policy(args.package, action=args.policy_cmd, pattern=args.pattern, cfg=cfg)
+            else:
+                res = manage_capture_policy(args.package, action="clear-rules", cfg=cfg)
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "capture-index":
+            if args.index_cmd == "list":
+                res = manage_capture_index(args.package, action="list", cfg=cfg)
+            elif args.index_cmd == "reset":
+                res = manage_capture_index(args.package, action="reset", endpoint_key=args.endpoint_key, cfg=cfg)
+            else:
+                res = manage_capture_index(args.package, action="lock", endpoint_key=args.endpoint_key, cfg=cfg)
             _print_result(res, args.json)
             return 0 if res.get("ok") else 1
 

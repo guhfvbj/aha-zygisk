@@ -768,6 +768,99 @@ exit 0
         by_app = {a["package"]: a for a in caps_res["apps"]}
         self.assertEqual("auth_only", by_app["com.demo.idle"]["capture_mode"])
 
+    def test_capture_policy_and_capture_index_subcommands(self) -> None:
+        pkg = "com.example.shop"
+        cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+        cap_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Default capture-policy show
+        rc, p0 = self._run_webui("capture-policy", pkg, "show")
+        self.assertEqual(0, rc)
+        self.assertTrue(p0["ok"])
+        self.assertEqual("once_complete", p0["dedup_mode"])
+        self.assertTrue(p0["upgrade_on_new_params"])
+        self.assertEqual([], p0["include"])
+        self.assertEqual([], p0["exclude"])
+
+        # 2. Set dedup_mode=off, upgrade_on_new_params=false, add include/exclude rules
+        rc, p1 = self._run_webui("capture-policy", pkg, "set", "off", "false")
+        self.assertEqual(0, rc)
+        self.assertEqual("off", p1["dedup_mode"])
+        self.assertFalse(p1["upgrade_on_new_params"])
+
+        rc, p2 = self._run_webui("capture-policy", pkg, "include", "api.shop.test/v1/*")
+        self.assertEqual(0, rc)
+        self.assertEqual(["api.shop.test/v1/*"], p2["include"])
+
+        rc, p3 = self._run_webui("capture-policy", pkg, "exclude", "log.shop.test/*")
+        self.assertEqual(0, rc)
+        self.assertEqual(["log.shop.test/*"], p3["exclude"])
+
+        # Idempotent re-add + remove-rule + clear-rules preserving dedup_mode
+        rc, p3b = self._run_webui("capture-policy", pkg, "exclude", "log.shop.test/*")
+        self.assertEqual(0, rc)
+        self.assertEqual(1, len(p3b["exclude"]))
+
+        rc, p4 = self._run_webui("capture-policy", pkg, "remove-rule", "log.shop.test/*")
+        self.assertEqual(0, rc)
+        self.assertEqual([], p4["exclude"])
+        self.assertEqual(["api.shop.test/v1/*"], p4["include"])
+
+        rc, p5 = self._run_webui("capture-policy", pkg, "clear-rules")
+        self.assertEqual(0, rc)
+        self.assertEqual([], p5["include"])
+        self.assertEqual("off", p5["dedup_mode"])
+
+        # 3. capture-index list (v2 with COMPLETE + PARTIAL), lock, targeted reset, full reset
+        idx_file = cap_dir / "captured_endpoints.idx"
+        idx_file.write_text(
+            "# protohub.captured_index.v2\n"
+            "# app_version_code=200\n"
+            "GET api.shop.test/v1/feed\t2\t640\t2\t1797250000000\tfp1\tlastItem,page\t0\n"
+            "GET api.shop.test/v1/search\t1\t140\t1\t1797250001000\t-\tq\t0\n",
+            encoding="utf-8",
+        )
+
+        rc, caps = self._run_webui("captures")
+        self.assertEqual(0, rc)
+        app_info = {a["package"]: a for a in caps["apps"]}[pkg]
+        self.assertEqual(1, app_info["captured_unique_endpoints"])
+        self.assertEqual(1, app_info["captured_partial_endpoints"])
+        self.assertEqual("off", app_info["dedup_mode"])
+
+        rc, lst = self._run_webui("capture-index", pkg, "list")
+        self.assertEqual(0, rc)
+        self.assertEqual(1, lst["complete"])
+        self.assertEqual(1, lst["partial"])
+        by_key = {e["endpoint_key"]: e for e in lst["entries"]}
+        self.assertEqual("COMPLETE", by_key["GET api.shop.test/v1/feed"]["status"])
+        self.assertEqual(["lastItem", "page"], by_key["GET api.shop.test/v1/feed"]["param_keys"])
+        self.assertEqual("PARTIAL", by_key["GET api.shop.test/v1/search"]["status"])
+
+        rc, lck = self._run_webui("capture-index", pkg, "lock", "POST api.shop.test/v1/manual")
+        self.assertEqual(0, rc)
+        self.assertTrue(lck["locked"])
+
+        rc, lst2 = self._run_webui("capture-index", pkg, "list")
+        self.assertEqual(2, lst2["complete"])
+        by_key2 = {e["endpoint_key"]: e for e in lst2["entries"]}
+        self.assertTrue(by_key2["POST api.shop.test/v1/manual"]["manual_locked"])
+
+        rc, rst_one = self._run_webui("capture-index", pkg, "reset", "GET api.shop.test/v1/search")
+        self.assertEqual(0, rc)
+        self.assertFalse(rst_one["reset_all"])
+        self.assertEqual(1, rst_one["removed"])
+
+        rc, lst3 = self._run_webui("capture-index", pkg, "list")
+        self.assertEqual(2, lst3["complete"])
+        self.assertEqual(0, lst3["partial"])
+
+        rc, rst_all = self._run_webui("capture-index", pkg, "reset")
+        self.assertEqual(0, rc)
+        self.assertTrue(rst_all["reset_all"])
+        self.assertEqual(2, rst_all["removed"])
+        self.assertFalse(idx_file.exists())
+
         rc, sm2 = self._run_webui("capture-mode", "com.demo.idle", "errors_only")
         self.assertEqual(0, rc)
         self.assertEqual("errors_only", sm2["mode"])

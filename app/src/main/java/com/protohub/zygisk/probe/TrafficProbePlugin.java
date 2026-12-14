@@ -14,6 +14,7 @@ import com.protohub.zygisk.bridge.HostBridgeServer;
 import com.protohub.zygisk.bridge.HostClientRegistry;
 import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CapturePipeline;
+import com.protohub.zygisk.capture.CapturePolicyRegistry;
 import com.protohub.zygisk.capture.CaptureRecordProcessor;
 import com.protohub.zygisk.capture.CaptureSink;
 import com.protohub.zygisk.capture.CapturedEndpointIndex;
@@ -121,6 +122,7 @@ public final class TrafficProbePlugin implements HostPlugin {
 
     private volatile CapturePipeline pipeline;
     private volatile SettledEndpointRegistry settledRegistry;
+    private volatile CapturePolicyRegistry policyRegistry;
     private volatile CapturedEndpointIndex capturedIndex;
     private volatile AuthSnapshotVault authVault;
     private volatile HostBridgeServer bridgeServer;
@@ -682,6 +684,10 @@ public final class TrafficProbePlugin implements HostPlugin {
         return settledRegistry;
     }
 
+    public CapturePolicyRegistry getPolicyRegistry() {
+        return policyRegistry;
+    }
+
     public CapturedEndpointIndex getCapturedIndex() {
         return capturedIndex;
     }
@@ -740,6 +746,10 @@ public final class TrafficProbePlugin implements HostPlugin {
             this.settledRegistry = settled;
             pipeline.setSettledRegistry(settled);
 
+            CapturePolicyRegistry policy = CapturePolicyRegistry.forCaptureDir(captureDir);
+            this.policyRegistry = policy;
+            pipeline.setPolicyRegistry(policy);
+
             PackageVersionInfo verInfo = resolvePackageVersionInfo(context);
             CapturedEndpointIndex capIdx = CapturedEndpointIndex.forCaptureDir(captureDir, verInfo.versionCode);
             this.capturedIndex = capIdx;
@@ -763,7 +773,8 @@ public final class TrafficProbePlugin implements HostPlugin {
                     context,
                     settled,
                     vault,
-                    capIdx
+                    capIdx,
+                    policy
             );
             if (srv.start()) {
                 this.bridgeServer = srv;
@@ -872,9 +883,11 @@ public final class TrafficProbePlugin implements HostPlugin {
                 + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP)
                 + ", jsse=" + jsseProbe.formatStatusSummary()
                 + ", captureMode=" + (pipeline != null ? pipeline.getCaptureModeName() : "full")
+                + ", dedup=" + (policyRegistry != null ? policyRegistry.getDedupModeName() : "once_complete")
                 + ", settledRules=" + (settledRegistry != null ? settledRegistry.getRuleCount() : 0)
                 + "(skipped=" + (settledRegistry != null ? settledRegistry.getSuppressedCount() : 0L) + ")"
                 + ", capturedIdx=" + (capturedIndex != null ? capturedIndex.getCompleteCount() : 0)
+                + "/" + (capturedIndex != null ? capturedIndex.getPartialCount() : 0)
                 + "(skipped=" + (pipeline != null ? pipeline.getSuppressedByCapturedIndex() : 0L) + ")"
                 + ", jsseBodySkips=" + jsseProbe.getTotalEarlyBodySkips()
                 + ", authHosts=" + (authVault != null ? authVault.getHostCount() : 0)

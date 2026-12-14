@@ -31,7 +31,10 @@ class _MockBridgeServer(socketserver.ThreadingTCPServer):
     def __init__(self, token: str):
         self.token = token
         self.reloaded_count = 0
+        self.reload_policy_count = 0
         self.reset_index_count = 0
+        self.last_reset_endpoint = ""
+        self.locked_endpoints = []
         self.last_execute_req = None
         super().__init__(("127.0.0.1", 0), _MockBridgeHandler)
 
@@ -54,9 +57,17 @@ class _MockBridgeHandler(socketserver.StreamRequestHandler):
         elif req.get("action") == "reload_settled":
             self.server.reloaded_count += 1
             resp = {"ok": True, "settled_rules": 2}
+        elif req.get("action") == "reload_policy":
+            self.server.reload_policy_count += 1
+            resp = {"ok": True, "dedup_mode": "once_complete"}
         elif req.get("action") == "reset_captured_index":
             self.server.reset_index_count += 1
+            self.server.last_reset_endpoint = str(req.get("endpoint_key") or "")
             resp = {"ok": True, "reset": True, "cleared": 3, "captured_index_count": 0}
+        elif req.get("action") == "lock_captured_endpoint":
+            ek = str(req.get("endpoint_key") or "")
+            self.server.locked_endpoints.append(ek)
+            resp = {"ok": True, "locked": True, "endpoint_key": ek}
         elif req.get("action") == "execute":
             self.server.last_execute_req = req.get("request")
             resp = {
@@ -1256,6 +1267,53 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
             self.assertEqual(1, bridge.reset_index_count)
             self.assertFalse(shard_f.exists())
             self.assertFalse(idx_f.exists())
+
+            # 6. CLI capture-policy & capture-index notify live bridge + MCP protohub_capture_policy
+            with mock.patch.dict(os.environ, {"PROTOHUB_DISABLE_NSENTER": "1"}):
+                pol_set = protohub_cli.manage_capture_policy(
+                    pkg, action="set", mode="full", dedup_mode="once_complete", upgrade_on_new_params=False, cfg=self.cfg
+                )
+                self.assertTrue(pol_set["ok"])
+                self.assertTrue(pol_set["bridge_reloaded"])
+                self.assertFalse(pol_set["upgrade_on_new_params"])
+                self.assertEqual(1, bridge.reload_policy_count)
+
+                pol_inc = protohub_cli.manage_capture_policy(
+                    pkg, action="include", pattern="api.shop.test/v1/*", cfg=self.cfg
+                )
+                self.assertTrue(pol_inc["ok"])
+                self.assertEqual(["api.shop.test/v1/*"], pol_inc["include"])
+                self.assertEqual(2, bridge.reload_policy_count)
+
+                idx_lck = protohub_cli.manage_capture_index(
+                    pkg, action="lock", endpoint_key="GET api.shop.test/v1/feed", cfg=self.cfg
+                )
+                self.assertTrue(idx_lck["ok"])
+                self.assertTrue(idx_lck["bridge_updated"])
+                self.assertEqual(["GET api.shop.test/v1/feed"], bridge.locked_endpoints)
+
+                idx_rst = protohub_cli.manage_capture_index(
+                    pkg, action="reset", endpoint_key="GET api.shop.test/v1/feed", cfg=self.cfg
+                )
+                self.assertTrue(idx_rst["ok"])
+                self.assertTrue(idx_rst["bridge_updated"])
+                self.assertEqual("GET api.shop.test/v1/feed", bridge.last_reset_endpoint)
+
+                # MCP protohub_capture_policy tool
+                self.assertIn("protohub_capture_policy", tool_names)
+                ok_mcp_inc, res_mcp_inc = srv.call_tool(
+                    "protohub_capture_policy",
+                    {"package": pkg, "action": "exclude", "pattern": "log.shop.test/*"},
+                )
+                self.assertTrue(ok_mcp_inc)
+                self.assertEqual(["log.shop.test/*"], res_mcp_inc["exclude"])
+
+                ok_mcp_list, res_mcp_list = srv.call_tool(
+                    "protohub_capture_policy",
+                    {"package": pkg, "action": "index_list"},
+                )
+                self.assertTrue(ok_mcp_list)
+                self.assertEqual(0, res_mcp_list["complete"])
         finally:
             bridge.shutdown()
             bridge.server_close()

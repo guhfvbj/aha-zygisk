@@ -4,6 +4,7 @@ import android.os.Process;
 
 import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CaptureObservationScope;
+import com.protohub.zygisk.capture.CapturePolicyRegistry;
 import com.protohub.zygisk.capture.CapturedEndpointIndex;
 import com.protohub.zygisk.capture.SettledEndpointRegistry;
 import com.protohub.zygisk.probe.JsseTlsNetworkProbe;
@@ -59,6 +60,7 @@ public final class HostBridgeServer {
     private final SettledEndpointRegistry settledRegistry;
     private final AuthSnapshotVault authVault;
     private final CapturedEndpointIndex capturedIndex;
+    private final CapturePolicyRegistry policyRegistry;
 
     private final String authToken;
     private final byte[] authTokenBytes;
@@ -102,6 +104,20 @@ public final class HostBridgeServer {
             AuthSnapshotVault authVault,
             CapturedEndpointIndex capturedIndex
     ) {
+        this(captureDir, packageName, registry, executor, runtimeContext, settledRegistry, authVault, capturedIndex, null);
+    }
+
+    public HostBridgeServer(
+            File captureDir,
+            String packageName,
+            HostClientRegistry registry,
+            CompositeProtocolExecutor executor,
+            AppRuntimeContext runtimeContext,
+            SettledEndpointRegistry settledRegistry,
+            AuthSnapshotVault authVault,
+            CapturedEndpointIndex capturedIndex,
+            CapturePolicyRegistry policyRegistry
+    ) {
         this.endpointFile = captureDir != null ? new File(captureDir, ENDPOINT_FILENAME) : null;
         this.packageName = packageName != null ? packageName : "";
         this.registry = registry;
@@ -110,6 +126,7 @@ public final class HostBridgeServer {
         this.settledRegistry = settledRegistry;
         this.authVault = authVault;
         this.capturedIndex = capturedIndex;
+        this.policyRegistry = policyRegistry;
         this.authToken = generateRandomHexToken();
         this.authTokenBytes = this.authToken.getBytes(StandardCharsets.UTF_8);
     }
@@ -244,8 +261,12 @@ public final class HostBridgeServer {
                 return handlePing();
             case "reload_settled":
                 return handleReloadSettled();
+            case "reload_policy":
+                return handleReloadPolicy();
             case "reset_captured_index":
-                return handleResetCapturedIndex();
+                return handleResetCapturedIndex(req.optString("endpoint_key", ""));
+            case "lock_captured_endpoint":
+                return handleLockCapturedEndpoint(req.optString("endpoint_key", ""));
             case "auth_snapshot":
                 return handleAuthSnapshot();
             case "execute":
@@ -273,8 +294,15 @@ public final class HostBridgeServer {
             out.put("settled_rules", settledRegistry != null ? settledRegistry.getRuleCount() : 0);
             out.put("settled_skipped", settledRegistry != null ? settledRegistry.getSuppressedCount() : 0L);
             out.put("captured_index_count", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
+            out.put("captured_index_complete", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
+            out.put("captured_index_partial", capturedIndex != null ? capturedIndex.getPartialCount() : 0);
             out.put("captured_index_skipped", capturedIndex != null ? capturedIndex.getSuppressedCount() : 0L);
             out.put("capture_mode", settledRegistry != null ? settledRegistry.getExternalModeName() : "full");
+            out.put("dedup_mode", policyRegistry != null ? policyRegistry.getDedupModeName() : "once_complete");
+            out.put("upgrade_on_new_params", policyRegistry == null || policyRegistry.isUpgradeOnNewParams());
+            out.put("policy_include_count", policyRegistry != null ? policyRegistry.getIncludeRuleCount() : 0);
+            out.put("policy_exclude_count", policyRegistry != null ? policyRegistry.getExcludeRuleCount() : 0);
+            out.put("policy_skipped", policyRegistry != null ? policyRegistry.getSuppressedCount() : 0L);
             out.put("auth_hosts", authVault != null ? authVault.getHostCount() : 0);
             JsseTlsNetworkProbe jsse = JsseTlsNetworkProbe.getInstance();
             out.put("jsse_passthrough", jsse.shouldBypassNewSocket());
@@ -300,12 +328,24 @@ public final class HostBridgeServer {
 
     private JSONObject handleReloadSettled() {
         int rules = settledRegistry != null ? settledRegistry.forceReload() : 0;
+        if (policyRegistry != null) {
+            policyRegistry.forceReload();
+        }
+        if (capturedIndex != null) {
+            capturedIndex.reloadFromDisk();
+        }
         JsseTlsNetworkProbe jsse = JsseTlsNetworkProbe.getInstance();
         JSONObject out = new JSONObject();
         try {
             out.put("ok", true);
             out.put("settled_rules", rules);
             out.put("capture_mode", settledRegistry != null ? settledRegistry.getExternalModeName() : "full");
+            out.put("dedup_mode", policyRegistry != null ? policyRegistry.getDedupModeName() : "once_complete");
+            out.put("upgrade_on_new_params", policyRegistry == null || policyRegistry.isUpgradeOnNewParams());
+            out.put("policy_include_count", policyRegistry != null ? policyRegistry.getIncludeRuleCount() : 0);
+            out.put("policy_exclude_count", policyRegistry != null ? policyRegistry.getExcludeRuleCount() : 0);
+            out.put("captured_index_complete", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
+            out.put("captured_index_partial", capturedIndex != null ? capturedIndex.getPartialCount() : 0);
             out.put("jsse_passthrough", jsse.shouldBypassNewSocket());
             out.put("jsse_early_body_skips", jsse.getTotalEarlyBodySkips());
         } catch (Throwable ignored) {
@@ -313,19 +353,73 @@ public final class HostBridgeServer {
         return out;
     }
 
-    private JSONObject handleResetCapturedIndex() {
+    private JSONObject handleReloadPolicy() {
+        if (policyRegistry != null) {
+            policyRegistry.forceReload();
+        }
+        int rules = settledRegistry != null ? settledRegistry.forceReload() : 0;
+        if (capturedIndex != null) {
+            capturedIndex.reloadFromDisk();
+        }
         JSONObject out = new JSONObject();
+        try {
+            out.put("ok", true);
+            out.put("settled_rules", rules);
+            out.put("capture_mode", settledRegistry != null ? settledRegistry.getExternalModeName() : "full");
+            out.put("dedup_mode", policyRegistry != null ? policyRegistry.getDedupModeName() : "once_complete");
+            out.put("upgrade_on_new_params", policyRegistry == null || policyRegistry.isUpgradeOnNewParams());
+            out.put("policy_include_count", policyRegistry != null ? policyRegistry.getIncludeRuleCount() : 0);
+            out.put("policy_exclude_count", policyRegistry != null ? policyRegistry.getExcludeRuleCount() : 0);
+            out.put("captured_index_complete", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
+            out.put("captured_index_partial", capturedIndex != null ? capturedIndex.getPartialCount() : 0);
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private JSONObject handleResetCapturedIndex(String endpointKey) {
+        JSONObject out = new JSONObject();
+        String trimmedKey = endpointKey != null ? endpointKey.trim() : "";
         int cleared = 0;
         boolean resetDone = false;
         if (capturedIndex != null) {
-            cleared = capturedIndex.reset();
-            resetDone = true;
+            if (!trimmedKey.isEmpty()) {
+                resetDone = capturedIndex.resetEndpoint(trimmedKey);
+                cleared = resetDone ? 1 : 0;
+            } else {
+                cleared = capturedIndex.reset();
+                resetDone = true;
+            }
         }
         try {
             out.put("ok", true);
             out.put("reset", resetDone);
+            out.put("endpoint_key", trimmedKey);
             out.put("cleared", cleared);
             out.put("captured_index_count", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
+            out.put("captured_index_complete", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
+            out.put("captured_index_partial", capturedIndex != null ? capturedIndex.getPartialCount() : 0);
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private JSONObject handleLockCapturedEndpoint(String endpointKey) {
+        String trimmedKey = endpointKey != null ? endpointKey.trim() : "";
+        if (trimmedKey.isEmpty()) {
+            return errorJson("missing-endpoint-key");
+        }
+        boolean locked = capturedIndex != null && capturedIndex.lockEndpoint(trimmedKey);
+        JSONObject out = new JSONObject();
+        try {
+            out.put("ok", locked);
+            if (!locked) {
+                out.put("error", capturedIndex == null ? "captured-index-unavailable" : "invalid-endpoint-key");
+            }
+            out.put("endpoint_key", trimmedKey);
+            out.put("locked", locked);
+            out.put("captured_index_complete", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
+            out.put("captured_index_partial", capturedIndex != null ? capturedIndex.getPartialCount() : 0);
         } catch (Throwable ignored) {
         }
         return out;

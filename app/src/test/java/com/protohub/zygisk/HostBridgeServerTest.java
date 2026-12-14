@@ -8,6 +8,7 @@ import com.protohub.zygisk.bridge.ProtocolRequest;
 import com.protohub.zygisk.bridge.ProtocolResponse;
 import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CaptureObservationScope;
+import com.protohub.zygisk.capture.CapturePolicyRegistry;
 import com.protohub.zygisk.capture.CapturedEndpointIndex;
 import com.protohub.zygisk.capture.SettledEndpointRegistry;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
@@ -77,10 +78,18 @@ public class HostBridgeServerTest {
                 capDir, "com.example.bridge", "2.1.0", 210L, 1797200000000L);
         CapturedEndpointIndex capturedIndex = new CapturedEndpointIndex(capDir, 210L, 0L, System::currentTimeMillis);
         capturedIndex.markComplete("GET api.example.com/v1/feed", "fp1", 1797200001000L);
+        capturedIndex.markComplete("GET api.example.com/v1/other", "fp2", 1797200002000L);
         capturedIndex.recordSuppressed();
 
+        File policyFile = new File(capDir, CapturePolicyRegistry.FILENAME);
+        try (FileOutputStream fos = new FileOutputStream(policyFile)) {
+            fos.write("dedup_mode=once_complete\nupgrade_on_new_params=true\ninclude=api.example.com/*\n"
+                    .getBytes(StandardCharsets.UTF_8));
+        }
+        CapturePolicyRegistry policy = new CapturePolicyRegistry(policyFile, 0L);
+
         HostBridgeServer server = new HostBridgeServer(
-                capDir, "com.example.bridge", registry, executor, ctx, settled, authVault, capturedIndex);
+                capDir, "com.example.bridge", registry, executor, ctx, settled, authVault, capturedIndex, policy);
         assertTrue(server.start());
         try {
             File epFile = new File(capDir, HostBridgeServer.ENDPOINT_FILENAME);
@@ -102,8 +111,13 @@ public class HostBridgeServerTest {
             assertEquals("com.example.bridge", ping.getString("package"));
             assertEquals(1, ping.getJSONObject("clients").getInt("okhttp"));
             assertEquals(1, ping.getInt("settled_rules"));
-            assertEquals(1, ping.getInt("captured_index_count"));
+            assertEquals(2, ping.getInt("captured_index_count"));
+            assertEquals(2, ping.getInt("captured_index_complete"));
+            assertEquals(0, ping.getInt("captured_index_partial"));
             assertEquals(1L, ping.getLong("captured_index_skipped"));
+            assertEquals("once_complete", ping.getString("dedup_mode"));
+            assertTrue(ping.getBoolean("upgrade_on_new_params"));
+            assertEquals(1, ping.getInt("policy_include_count"));
 
             // 3. Execute through OkHttpProtocolExecutor
             JSONObject execReq = new JSONObject()
@@ -157,12 +171,40 @@ public class HostBridgeServerTest {
             assertTrue(reload.getBoolean("ok"));
             assertEquals(2, reload.getInt("settled_rules"));
 
-            // 6. reset_captured_index clears in-memory index and deletes captured_endpoints.idx live
+            // 6. reload_policy picks up updated capture_policy.conf immediately
+            try (FileOutputStream fos = new FileOutputStream(policyFile)) {
+                fos.write("dedup_mode=off\nupgrade_on_new_params=false\nexclude=log.example.com/*\n"
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            JSONObject reloadPol = rpc(port, new JSONObject().put("token", token).put("action", "reload_policy"));
+            assertTrue(reloadPol.getBoolean("ok"));
+            assertEquals("off", reloadPol.getString("dedup_mode"));
+            assertFalse(reloadPol.getBoolean("upgrade_on_new_params"));
+            assertEquals(1, reloadPol.getInt("policy_exclude_count"));
+
+            // 7. Targeted reset_captured_index removes only one endpoint, lock_captured_endpoint locks, full reset clears all
             assertTrue(new File(capDir, CapturedEndpointIndex.FILENAME).isFile());
+            JSONObject resetOne = rpc(port, new JSONObject()
+                    .put("token", token)
+                    .put("action", "reset_captured_index")
+                    .put("endpoint_key", "GET api.example.com/v1/feed"));
+            assertTrue(resetOne.getBoolean("ok"));
+            assertTrue(resetOne.getBoolean("reset"));
+            assertEquals(1, resetOne.getInt("cleared"));
+            assertEquals(1, resetOne.getInt("captured_index_complete"));
+
+            JSONObject lockResp = rpc(port, new JSONObject()
+                    .put("token", token)
+                    .put("action", "lock_captured_endpoint")
+                    .put("endpoint_key", "POST api.example.com/v1/manual"));
+            assertTrue(lockResp.getBoolean("ok"));
+            assertTrue(lockResp.getBoolean("locked"));
+            assertEquals(2, lockResp.getInt("captured_index_complete"));
+
             JSONObject resetResp = rpc(port, new JSONObject().put("token", token).put("action", "reset_captured_index"));
             assertTrue(resetResp.getBoolean("ok"));
             assertTrue(resetResp.getBoolean("reset"));
-            assertEquals(1, resetResp.getInt("cleared"));
+            assertEquals(2, resetResp.getInt("cleared"));
             assertEquals(0, resetResp.getInt("captured_index_count"));
             assertFalse(new File(capDir, CapturedEndpointIndex.FILENAME).exists());
         } finally {

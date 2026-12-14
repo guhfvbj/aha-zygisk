@@ -109,6 +109,27 @@ META_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "protohub_capture_policy",
+        "description": "Inspect or update per-app capture policy (dedup_mode, upgrade_on_new_params, include/exclude host/endpoint rules) and manage the monotonic cross-restart captured endpoint dedup index (list, reset single/all, lock).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "package": {"type": "string", "description": "Target Android package name"},
+                "action": {
+                    "type": "string",
+                    "enum": ["show", "set", "include", "exclude", "remove_rule", "clear_rules", "index_list", "index_reset", "index_lock"],
+                    "default": "show",
+                },
+                "mode": {"type": "string", "enum": ["full", "auth_only", "errors_only"], "description": "Optional capture mode for action='set'"},
+                "dedup_mode": {"type": "string", "enum": ["once_complete", "off"], "description": "Optional dedup_mode for action='set'"},
+                "upgrade_on_new_params": {"type": "boolean", "description": "Optional upgrade_on_new_params for action='set'"},
+                "pattern": {"type": "string", "description": "Host/endpoint rule pattern for include/exclude/remove_rule"},
+                "endpoint_key": {"type": "string", "description": "Endpoint key ('METHOD host/path') for index_reset/index_lock"},
+            },
+            "required": ["package"],
+        },
+    },
+    {
         "name": "protohub_auth_status",
         "description": "Inspect passive auth_snapshot.json freshness, captured hosts, app version metadata, and alignment with the installed APK.",
         "inputSchema": {
@@ -341,6 +362,31 @@ class ProtoHubMcpServer:
                 mode=str(args.get("mode") or "get"),
                 cfg=cfg,
             )
+            return bool(res.get("ok")), res
+
+        if name == "protohub_capture_policy":
+            pkg = str(args.get("package") or "")
+            act = str(args.get("action") or "show").strip().lower()
+            if act == "index_list":
+                res = protohub_cli.manage_capture_index(pkg, action="list", cfg=cfg)
+            elif act == "index_reset":
+                res = protohub_cli.manage_capture_index(
+                    pkg, action="reset", endpoint_key=args.get("endpoint_key"), cfg=cfg
+                )
+            elif act == "index_lock":
+                res = protohub_cli.manage_capture_index(
+                    pkg, action="lock", endpoint_key=args.get("endpoint_key"), cfg=cfg
+                )
+            else:
+                res = protohub_cli.manage_capture_policy(
+                    pkg,
+                    action=act,
+                    mode=args.get("mode"),
+                    dedup_mode=args.get("dedup_mode"),
+                    upgrade_on_new_params=args.get("upgrade_on_new_params"),
+                    pattern=args.get("pattern"),
+                    cfg=cfg,
+                )
             return bool(res.get("ok")), res
 
         if name == "protohub_auth_status":

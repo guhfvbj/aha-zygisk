@@ -623,6 +623,108 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         self.assertEqual(1001, b0["pid"])
         self.assertNotIn("token", b0)
 
+    def test_wake_headless_stop_headless_and_sync_settled_perms(self) -> None:
+        # Mock dumpsys, content, cmd, chcon, and extend pidof/am for headless wakeup testing
+        wake_log = self.root / "wake.log"
+        cap_dir = self.sdcard_root / "Android" / "data" / "com.demo.idle" / "files" / "protohub_captures"
+        cap_dir.mkdir(parents=True, exist_ok=True)
+        (self.proc_root / "2020").mkdir(parents=True, exist_ok=True)
+
+        _write_executable(
+            self.fake_bin / "cmd",
+            f"""#!/bin/sh
+echo "cmd $*" >> "{wake_log}"
+exit 0
+""",
+        )
+        _write_executable(
+            self.fake_bin / "dumpsys",
+            """#!/bin/sh
+if [ "$1" = "package" ] && [ "$2" = "com.demo.idle" ]; then
+  cat <<'EOF'
+  ContentProvider Authorities:
+    [com.demo.idle.fileprovider]:
+      Provider{111 com.demo.idle/androidx.core.content.FileProvider}
+    [com.demo.idle.push.provider]:
+      Provider{222 com.demo.idle/com.demo.idle.PushProvider}
+        processName=com.demo.idle:push
+    [com.demo.idle.androidx-startup]:
+      Provider{333 com.demo.idle/androidx.startup.InitializationProvider}
+        applicationInfo=ApplicationInfo{444 com.demo.idle}
+  Key Set Manager:
+EOF
+fi
+""",
+        )
+        _write_executable(
+            self.fake_bin / "content",
+            f"""#!/bin/sh
+echo "content $*" >> "{wake_log}"
+cat > "{cap_dir}/.bridge_endpoint" <<'EOF'
+{{"port":49111,"token":"supersecrettoken","pid":2020,"package":"com.demo.idle"}}
+EOF
+exit 0
+""",
+        )
+
+        # 1. wake-headless discovers androidx-startup authority (ignoring FileProvider & :push),
+        #    whitelists app, queries provider, polls .bridge_endpoint, and hides token.
+        rc, woken = self._run_webui("wake-headless", "com.demo.idle", "3")
+        self.assertEqual(0, rc)
+        self.assertTrue(woken["ok"])
+        self.assertTrue(woken["woken"])
+        self.assertEqual("provider", woken["method"])
+        self.assertEqual("com.demo.idle.androidx-startup", woken["authority"])
+        self.assertEqual(2020, woken["pid"])
+        self.assertEqual(49111, woken["port"])
+        self.assertTrue(woken["bridge_ready"])
+        self.assertNotIn("token", woken)
+        log_text = wake_log.read_text(encoding="utf-8")
+        self.assertIn("cmd deviceidle tempwhitelist -d 30000 com.demo.idle", log_text)
+        self.assertIn("content query --uri content://com.demo.idle.androidx-startup/", log_text)
+
+        # 2. stop-headless invokes am force-stop and removes stale .bridge_endpoint
+        rc, stopped = self._run_webui("stop-headless", "com.demo.idle")
+        self.assertEqual(0, rc)
+        self.assertTrue(stopped["ok"])
+        self.assertTrue(stopped["stopped"])
+        self.assertFalse((cap_dir / ".bridge_endpoint").exists())
+        self.assertIn("force-stop com.demo.idle", self.am_log.read_text(encoding="utf-8"))
+
+        # 3. Broadcast fallback when dumpsys has no ContentProvider authorities
+        rc, bc = self._run_webui("wake-headless", "com.demo.extra", "1")
+        self.assertEqual(0, rc)
+        self.assertTrue(bc["ok"])
+        self.assertEqual("broadcast", bc["method"])
+        self.assertEqual("", bc["authority"])
+        self.assertIn("broadcast -p com.demo.extra -a com.protohub.zygisk.HEADLESS_WAKE", self.am_log.read_text(encoding="utf-8"))
+
+        # 4. Already running package with live bridge returns method=already_running without waking
+        shop_cap = self.sdcard_root / "Android" / "data" / "com.example.shop" / "files" / "protohub_captures"
+        shop_cap.mkdir(parents=True, exist_ok=True)
+        (shop_cap / ".bridge_endpoint").write_text(
+            json.dumps({"port": 45123, "token": "secret1234", "pid": 1001}),
+            encoding="utf-8",
+        )
+        rc, already = self._run_webui("wake-headless", "com.example.shop", "2")
+        self.assertEqual(0, rc)
+        self.assertTrue(already["ok"])
+        self.assertFalse(already["woken"])
+        self.assertEqual("already_running", already["method"])
+        self.assertTrue(already["bridge_ready"])
+
+        # 5. sync-settled produces world-readable settled_endpoints.txt (0644 in non-media dir)
+        contract = {
+            "package_name": "com.demo.idle",
+            "tools": [{"name": "idle_feed", "endpoint_key": "GET api.idle.test/v1/feed"}],
+        }
+        (self.sdcard_tools_dir / "com.demo.idle.json").write_text(json.dumps(contract), encoding="utf-8")
+        rc, synced = self._run_webui("sync-settled", "com.demo.idle")
+        self.assertEqual(0, rc)
+        self.assertTrue(synced["ok"])
+        manifest = Path(synced["synced"][0]["path"])
+        self.assertEqual(0o644, stat.S_IMODE(manifest.stat().st_mode))
+
 
 if __name__ == "__main__":
     unittest.main()

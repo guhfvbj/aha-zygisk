@@ -5,12 +5,14 @@ import gzip
 import http.server
 import io
 import json
+import os
 import socketserver
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_DIR) not in sys.path:
@@ -75,9 +77,51 @@ class _MockBridgeHandler(socketserver.StreamRequestHandler):
 
 class _MockReplayHttpHandler(http.server.BaseHTTPRequestHandler):
     captured_headers = {}
+    mode = "ok"
+    call_count = 0
 
     def do_GET(self) -> None:  # noqa: N802
+        _MockReplayHttpHandler.call_count += 1
         _MockReplayHttpHandler.captured_headers = dict(self.headers.items())
+        if self.path.startswith("/v1/refresh"):
+            payload = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", "SESSID=refreshed-sess; Path=/; HttpOnly")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if _MockReplayHttpHandler.mode == "401":
+            payload = json.dumps({"error": "unauthorized"}).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if _MockReplayHttpHandler.mode == "coolapk_200_expired":
+            payload = json.dumps({"status": -1, "message": "X-App-Token expired"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if _MockReplayHttpHandler.mode == "require_refreshed_cookie":
+            cookie_hdr = self.headers.get("Cookie", "")
+            if "SESSID=refreshed-sess" not in cookie_hdr:
+                payload = json.dumps({"status": -1, "message": "请先登录"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
         payload = gzip.compress(json.dumps({"data": [{"id": 99, "title": "Replay Works"}]}).encode("utf-8"))
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -285,6 +329,213 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
             sync_payload = json.loads(sync_res["content"][0]["text"])
             self.assertTrue(sync_payload["ok"])
         finally:
+            bridge.shutdown()
+            bridge.server_close()
+
+    def test_snapshot_first_zero_process_and_auto_headless_escalation(self) -> None:
+        _MockReplayHttpHandler.mode = "ok"
+        _MockReplayHttpHandler.call_count = 0
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), _MockReplayHttpHandler)
+        http_port = httpd.server_address[1]
+        t_http = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t_http.start()
+
+        bridge = _MockBridgeServer(token="c" * 32)
+        t_bridge = threading.Thread(target=bridge.serve_forever, daemon=True)
+        t_bridge.start()
+
+        try:
+            pkg = "com.example.cool"
+            cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            (cap_dir / "auth_snapshot.json").write_text(
+                json.dumps({
+                    "schema_version": "protohub.auth_snapshot.v1",
+                    "package_name": pkg,
+                    "app_version_name": "16.7.5",
+                    "app_version_code": 2612081,
+                    "apk_mtime_ms": 1797200000000,
+                    "updated_at_ms": 1797242485000,
+                    "hosts": {
+                        "127.0.0.1": {
+                            "updated_at_ms": 1797242485000,
+                            "headers": {
+                                "X-App-Token": "snap-tok-1",
+                                "Cookie": "SESSID=old-sess",
+                            },
+                            "cookies": {"SESSID": "old-sess"},
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            contract = {
+                "package_name": pkg,
+                "auth_spec": {
+                    "tier": "auto",
+                    "auth_error_statuses": [401, 403],
+                    "auth_error_body_keywords": ["token", "expired", "请先登录"],
+                    "stop_after_headless": True,
+                },
+                "tools": [
+                    {
+                        "name": "cool_get_items",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{http_port}/v1/items",
+                        "endpoint_key": f"GET 127.0.0.1:{http_port}/v1/items",
+                        "input_schema": {"type": "object", "properties": {}},
+                        "response_projection": ["data[].id", "data[].title"],
+                    },
+                    {
+                        "name": "cool_refresh_sess",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{http_port}/v1/refresh",
+                        "endpoint_key": f"GET 127.0.0.1:{http_port}/v1/refresh",
+                        "input_schema": {"type": "object", "properties": {}},
+                    },
+                    {
+                        "name": "cool_items_with_refresh",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{http_port}/v1/items",
+                        "endpoint_key": f"GET 127.0.0.1:{http_port}/v1/items",
+                        "auth_spec": {"refresh_tool": "cool_refresh_sess"},
+                        "input_schema": {"type": "object", "properties": {}},
+                        "response_projection": ["data[].id", "data[].title"],
+                    },
+                    {
+                        "name": "cool_tier_c_signed",
+                        "method": "POST",
+                        "url": f"http://127.0.0.1:{http_port}/v1/signed",
+                        "endpoint_key": f"POST 127.0.0.1:{http_port}/v1/signed",
+                        "auth_spec": {"tier": "bridge_required"},
+                        "input_schema": {"type": "object", "properties": {}},
+                    },
+                ],
+            }
+            protohub_cli.put_contract(contract, do_sync_settled=False, cfg=self.cfg)
+
+            # 1. Snapshot-first 200 OK returns immediately with ZERO bridge/headless call
+            with mock.patch.object(protohub_cli, "wake_headless") as mock_wake:
+                res = protohub_cli.call_tool("cool_get_items", params={}, mode="auto", cfg=self.cfg)
+                self.assertTrue(res["ok"])
+                self.assertEqual("auth_snapshot", res["execution_mode"])
+                self.assertFalse(res["headless_woken"])
+                self.assertFalse(res["headless_stopped"])
+                self.assertEqual("16.7.5 (2612081)", res["auth_snapshot_version"])
+                self.assertEqual("snap-tok-1", _MockReplayHttpHandler.captured_headers.get("X-App-Token"))
+                mock_wake.assert_not_called()
+
+            # 2. Out-of-process refresh_tool updates snapshot cookies and retries without waking headless
+            _MockReplayHttpHandler.mode = "require_refreshed_cookie"
+            with mock.patch.object(protohub_cli, "wake_headless") as mock_wake:
+                res_ref = protohub_cli.call_tool("cool_items_with_refresh", params={}, mode="auto", cfg=self.cfg)
+                self.assertTrue(res_ref["ok"])
+                self.assertEqual("auth_snapshot", res_ref["execution_mode"])
+                self.assertFalse(res_ref["headless_woken"])
+                mock_wake.assert_not_called()
+
+            # 3. Auto-escalation on HTTP 401 AND Coolapk-style 200 expired JSON wakes headless -> executes -> stops
+            for err_mode in ("401", "coolapk_200_expired"):
+                _MockReplayHttpHandler.mode = err_mode
+                ep_path = cap_dir / ".bridge_endpoint"
+                if ep_path.exists():
+                    ep_path.unlink()
+
+                def fake_wake(p: str, wait_sec: int = 5, cfg=None):
+                    ep_path.write_text(
+                        json.dumps({"port": bridge.server_address[1], "token": bridge.token, "pid": 4321}),
+                        encoding="utf-8",
+                    )
+                    return {
+                        "ok": True, "package": p, "woken": True, "method": "provider",
+                        "authority": f"{p}.androidx-startup", "pid": 4321,
+                        "port": bridge.server_address[1], "bridge_ready": True, "path": str(ep_path),
+                    }
+
+                stopped_pkgs = []
+
+                def fake_stop(p: str, cfg=None):
+                    stopped_pkgs.append(p)
+                    if ep_path.exists():
+                        ep_path.unlink()
+                    return {"ok": True, "package": p, "stopped": True}
+
+                with mock.patch.object(protohub_cli, "wake_headless", side_effect=fake_wake) as mw, \
+                        mock.patch.object(protohub_cli, "stop_headless", side_effect=fake_stop) as ms:
+                    res_esc = protohub_cli.call_tool("cool_get_items", params={}, mode="auto", cfg=self.cfg)
+                    self.assertTrue(res_esc["ok"], f"Failed escalation for mode={err_mode}: {res_esc}")
+                    self.assertEqual("headless_wake_bridge", res_esc["execution_mode"])
+                    self.assertTrue(res_esc["headless_woken"])
+                    self.assertTrue(res_esc["headless_stopped"])
+                    self.assertEqual(1, mw.call_count)
+                    self.assertEqual([pkg], stopped_pkgs)
+
+            # 4. tier="bridge_required" skips snapshot HTTP completely and obeys keep_alive=True
+            _MockReplayHttpHandler.call_count = 0
+            ep_path = cap_dir / ".bridge_endpoint"
+
+            def fake_wake_tier_c(p: str, wait_sec: int = 5, cfg=None):
+                ep_path.write_text(
+                    json.dumps({"port": bridge.server_address[1], "token": bridge.token, "pid": 4322}),
+                    encoding="utf-8",
+                )
+                return {
+                    "ok": True, "package": p, "woken": True, "method": "provider",
+                    "authority": f"{p}.androidx-startup", "pid": 4322,
+                    "port": bridge.server_address[1], "bridge_ready": True, "path": str(ep_path),
+                }
+
+            with mock.patch.object(protohub_cli, "wake_headless", side_effect=fake_wake_tier_c) as mw, \
+                    mock.patch.object(protohub_cli, "stop_headless") as ms:
+                res_tc = protohub_cli.call_tool(
+                    "cool_tier_c_signed", params={}, mode="auto", keep_alive=True, cfg=self.cfg
+                )
+                self.assertTrue(res_tc["ok"])
+                self.assertEqual("headless_wake_bridge", res_tc["execution_mode"])
+                self.assertEqual(0, _MockReplayHttpHandler.call_count)
+                self.assertTrue(res_tc["headless_woken"])
+                self.assertFalse(res_tc["headless_stopped"])
+                self.assertEqual(1, mw.call_count)
+                ms.assert_not_called()
+
+            # 5. auth-status CLI helper + MCP protohub_auth_status / protohub_headless_control
+            st = protohub_cli.get_auth_status(target_pkg=pkg, cfg=self.cfg)
+            self.assertTrue(st["ok"])
+            self.assertEqual(1, st["count"])
+            self.assertTrue(st["apps"][0]["has_snapshot"])
+            self.assertEqual("16.7.5", st["apps"][0]["app_version_name"])
+            self.assertEqual(1, len(st["apps"][0]["hosts"]))
+
+            srv = protohub_mcp.ProtoHubMcpServer(cfg=self.cfg)
+            tool_names = {t["name"] for t in srv.build_tools_list()}
+            self.assertIn("protohub_auth_status", tool_names)
+            self.assertIn("protohub_headless_control", tool_names)
+
+            ok_as, payload_as = srv.call_tool("protohub_auth_status", {"package": pkg})
+            self.assertTrue(ok_as)
+            self.assertTrue(payload_as["apps"][0]["has_snapshot"])
+
+            with mock.patch.object(
+                protohub_cli, "wake_headless",
+                return_value={"ok": True, "package": pkg, "woken": True, "bridge_ready": True},
+            ) as mw, mock.patch.object(
+                protohub_cli, "stop_headless",
+                return_value={"ok": True, "package": pkg, "stopped": True},
+            ) as ms:
+                ok_w, res_w = srv.call_tool("protohub_headless_control", {"action": "wake", "package": pkg, "wait_sec": 4})
+                self.assertTrue(ok_w)
+                self.assertTrue(res_w["woken"])
+                mw.assert_called_once_with(pkg, wait_sec=4, cfg=self.cfg)
+
+                ok_s, res_s = srv.call_tool("protohub_headless_control", {"action": "stop", "package": pkg})
+                self.assertTrue(ok_s)
+                self.assertTrue(res_s["stopped"])
+                ms.assert_called_once_with(pkg, cfg=self.cfg)
+        finally:
+            _MockReplayHttpHandler.mode = "ok"
+            httpd.shutdown()
+            httpd.server_close()
             bridge.shutdown()
             bridge.server_close()
 

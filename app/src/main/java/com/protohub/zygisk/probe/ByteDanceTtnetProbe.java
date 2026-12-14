@@ -397,13 +397,36 @@ public final class ByteDanceTtnetProbe implements NetworkProbe {
         String reqContentType = readString(reqBodyObj, "mimeType", "mimeType");
         long reqContentLength = readLong(reqBodyObj, "length", "length");
 
-        if (pipeline.shouldSkipRequest(methodName, url, reqContentType, reqContentLength)) {
+        boolean insideBridgeScope = CaptureObservationScope.isClientProbeActive();
+        if (insideBridgeScope || pipeline.shouldSkipRequest(methodName, url, reqContentType, reqContentLength)) {
+            boolean trackAuth = pipeline.getAuthVault() != null && url != null && !url.isEmpty();
+            Map<String, String> authReqHeaders = trackAuth
+                    ? extractHeaderList(readObject(request, "getHeaders", "headers"))
+                    : null;
+            Object skippedResp;
             CaptureObservationScope.enter();
             try {
-                return ChainProxySupport.invokeTarget(chain, proceedMethod, new Object[]{request});
+                skippedResp = ChainProxySupport.invokeTarget(chain, proceedMethod, new Object[]{request});
             } finally {
                 CaptureObservationScope.exit();
             }
+            if (trackAuth) {
+                Map<String, String> authRespHeaders = null;
+                if (skippedResp != null) {
+                    try {
+                        authRespHeaders = extractHeaderList(AppRuntimeContext.invokeNoArg(skippedResp, "headers"));
+                        if (authRespHeaders.isEmpty()) {
+                            Object rawResp = AppRuntimeContext.invokeNoArg(skippedResp, "raw");
+                            if (rawResp != null) {
+                                authRespHeaders = extractHeaderList(readObject(rawResp, "getHeaders", "headers"));
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                pipeline.observeAuthHeaders(url, authReqHeaders, authRespHeaders);
+            }
+            return skippedResp;
         }
 
         Map<String, String> reqHeaders = extractHeaderList(readObject(request, "getHeaders", "headers"));
@@ -464,7 +487,9 @@ public final class ByteDanceTtnetProbe implements NetworkProbe {
             }
             long respContentLength = readLong(rawTypedInput, "length", "length");
 
-            if (!pipeline.shouldSkipResponse(respContentType, respContentLength)) {
+            if (pipeline.shouldSkipResponse(respContentType, respContentLength)) {
+                pipeline.observeAuthHeaders(url, reqHeaders, respHeaders);
+            } else {
                 BodySlice respSlice = readResponseBodyNonDestructive(ssResponse, rawTypedInput);
                 CaptureRecord record = CaptureRecord.builder()
                         .timestampMs(startMs)

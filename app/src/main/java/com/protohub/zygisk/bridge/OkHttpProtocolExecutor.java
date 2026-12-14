@@ -223,7 +223,23 @@ public final class OkHttpProtocolExecutor implements HostProtocolExecutor {
                         Object k = nameMid.invoke(headersObj, i);
                         Object v = valMid.invoke(headersObj, i);
                         if (k != null && v != null) {
-                            out.put(String.valueOf(k), String.valueOf(v));
+                            String ks = String.valueOf(k);
+                            String vs = String.valueOf(v);
+                            if ("set-cookie".equalsIgnoreCase(ks)) {
+                                String prev = out.get(ks);
+                                if (prev == null) {
+                                    for (Map.Entry<String, String> existing : out.entrySet()) {
+                                        if ("set-cookie".equalsIgnoreCase(existing.getKey())) {
+                                            prev = existing.getValue();
+                                            ks = existing.getKey();
+                                            break;
+                                        }
+                                    }
+                                }
+                                out.put(ks, prev == null ? vs : (prev + "\n" + vs));
+                            } else {
+                                out.put(ks, vs);
+                            }
                         }
                     } catch (Throwable ignored) {
                     }

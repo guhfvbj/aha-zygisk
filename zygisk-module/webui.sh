@@ -8,6 +8,7 @@ MODULES_ROOT="${PROTOHUB_MODULES_ROOT:-/data/adb/modules}"
 ACTIVE_DIR="${PROTOHUB_ACTIVE_DIR:-$MODULES_ROOT/$MOD_ID}"
 UPDATE_DIR="${PROTOHUB_UPDATE_DIR:-/data/adb/modules_update/$MOD_ID}"
 SDCARD_ROOT="${PROTOHUB_SDCARD_ROOT:-/sdcard}"
+DATA_MEDIA_ROOT="${PROTOHUB_DATA_MEDIA_ROOT:-/data/media/0}"
 DATA_ROOT="${PROTOHUB_DATA_ROOT:-/data/data}"
 PROC1_DATA_ROOT="${PROTOHUB_PROC1_DATA_ROOT:-/proc/1/root/data/user/0}"
 PROC_ROOT="${PROTOHUB_PROC_ROOT:-/proc}"
@@ -1063,6 +1064,55 @@ extract_settled_rules_from_json() {
   ' "$_jfile"
 }
 
+# Align UID:GID and SELinux MCS context on root-written files inside an app's capture directory
+# so untrusted_app can always read settled_endpoints.txt under Android FUSE + SELinux Enforcing.
+fix_app_file_perms() {
+  _dst_dir="$1"
+  _manifest="$2"
+  _pkg="$3"
+  _bn=$(basename "$_manifest")
+
+  _media_pkg_dir="$DATA_MEDIA_ROOT/Android/data/$_pkg"
+  _media_cap_dir="$_media_pkg_dir/files/protohub_captures"
+  _media_file="$_media_cap_dir/$_bn"
+
+  if [ "$_dst_dir" = "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" ] && [ -f "$_media_file" ] && [ ! -L "$_media_file" ]; then
+    _ref_dir=""
+    if [ -d "$_media_cap_dir" ]; then
+      _ref_dir="$_media_cap_dir"
+    elif [ -d "$_media_pkg_dir" ]; then
+      _ref_dir="$_media_pkg_dir"
+    fi
+    if [ -n "$_ref_dir" ]; then
+      _ug=$(stat -c '%u:%g' "$_ref_dir" 2>/dev/null || true)
+      _ctx=$(stat -c '%C' "$_ref_dir" 2>/dev/null || true)
+      case "$_ug" in
+        [0-9]*:[0-9]*)
+          chown "$_ug" "$_media_file" 2>/dev/null || true
+          ;;
+      esac
+      if [ -n "$_ctx" ] && [ "$_ctx" != "?" ] && command -v chcon >/dev/null 2>&1; then
+        chcon "$_ctx" "$_media_file" 2>/dev/null || true
+      fi
+      chmod 0660 "$_media_file" 2>/dev/null || chmod 0644 "$_media_file" 2>/dev/null || true
+      return 0
+    fi
+  fi
+
+  _dir_ug=$(stat -c '%u:%g' "$_dst_dir" 2>/dev/null || true)
+  case "$_dir_ug" in
+    0:0|"") ;;
+    [0-9]*:[0-9]*)
+      chown "$_dir_ug" "$_manifest" 2>/dev/null || true
+      ;;
+  esac
+  _dir_ctx=$(stat -c '%C' "$_dst_dir" 2>/dev/null || true)
+  if [ -n "$_dir_ctx" ] && [ "$_dir_ctx" != "?" ] && command -v chcon >/dev/null 2>&1; then
+    chcon "$_dir_ctx" "$_manifest" 2>/dev/null || true
+  fi
+  chmod 0644 "$_manifest" 2>/dev/null || true
+}
+
 # ---------------- Subcommand: sync-settled [pkg] ----------------
 cmd_sync_settled() {
   _target_pkg="$1"
@@ -1128,6 +1178,7 @@ cmd_sync_settled() {
       } > "$_stage"
       chmod 0644 "$_stage" 2>/dev/null || true
       if mv -f "$_stage" "$_manifest"; then
+        fix_app_file_perms "$_dst_dir" "$_manifest" "$_pkg"
         [ "$_first" = "1" ] || _synced_json="$_synced_json,"
         _first="0"
         _synced_json="$_synced_json{\"package\":$(json_str "$_pkg"),\"rules\":$_rcount,\"path\":$(json_str "$_manifest")}"
@@ -1203,6 +1254,213 @@ cmd_bridge_info() {
   fi
   _arr="$_arr]"
   emit_b64 "{\"ok\":true,\"bridges\":$_arr}"
+}
+
+# Discover the best main-process ContentProvider authority for a package from dumpsys package.
+discover_main_provider_authority() {
+  _pkg="$1"
+  command -v dumpsys >/dev/null 2>&1 || return 0
+  dumpsys package "$_pkg" 2>/dev/null | LC_ALL=C awk -v pkg="$_pkg" '
+    function flush_cand() {
+      if (cur_auth == "" || !belongs_to_pkg || bad_proc) return
+      lower = tolower(cur_auth)
+      prio = 3
+      if (index(lower, "androidx-startup") > 0) {
+        prio = 1
+      } else if (index(lower, "initprovider") > 0 || index(lower, "startup") > 0) {
+        prio = 2
+      } else if (index(lower, "fileprovider") > 0 || index(lower, "push") > 0 || index(lower, "adhost") > 0 || index(lower, "process.server") > 0 || index(lower, "workmanager") > 0) {
+        prio = 4
+      }
+      if (best_auth == "" || prio < best_prio) {
+        best_prio = prio
+        best_auth = cur_auth
+      }
+    }
+    BEGIN {
+      in_sec = 0
+      cur_auth = ""
+      belongs_to_pkg = 0
+      bad_proc = 0
+      best_prio = 99
+      best_auth = ""
+    }
+    /^[ \t]*ContentProvider Authorities:[ \t]*$/ {
+      in_sec = 1
+      next
+    }
+    in_sec == 1 {
+      # End section when a new top-level heading at column 0-2 appears without [authority]:
+      if ($0 ~ /^[^ \t]/ || ($0 ~ /^  [^ \t\[]/ && $0 ~ /:$/)) {
+        flush_cand()
+        in_sec = 0
+        next
+      }
+      if (match($0, /\[[^\[\]]+\]:/)) {
+        flush_cand()
+        cur_auth = substr($0, RSTART + 1, RLENGTH - 3)
+        belongs_to_pkg = 0
+        bad_proc = 0
+        next
+      }
+      if (cur_auth != "") {
+        if (index($0, " " pkg "/") > 0 || index($0, "{" pkg " ") > 0 || index($0, " " pkg "}") > 0) {
+          belongs_to_pkg = 1
+        }
+        if (match($0, /processName=[^ \t\}]+/)) {
+          pn = substr($0, RSTART + 12, RLENGTH - 12)
+          if (pn != "" && pn != pkg) {
+            bad_proc = 1
+          }
+        }
+      }
+    }
+    END {
+      flush_cand()
+      if (best_auth != "") print best_auth
+    }
+  '
+}
+
+# Check whether a package has a live HostBridgeServer endpoint file matching a running PID.
+# Prints: "<ready:0|1> <pid> <port> <path>"
+probe_live_bridge_endpoint() {
+  _pkg="$1"
+  _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures/.bridge_endpoint"
+  _int_dir=$(resolve_internal_capture_dir "$_pkg")
+  _int_ep="$_int_dir/.bridge_endpoint"
+  _ep_file=""
+  if [ -f "$_ext_ep" ] && [ ! -L "$_ext_ep" ]; then
+    _ep_file="$_ext_ep"
+  elif [ -f "$_int_ep" ] && [ ! -L "$_int_ep" ]; then
+    _ep_file="$_int_ep"
+  fi
+  if [ -z "$_ep_file" ]; then
+    printf '0 0 0 \n'
+    return 0
+  fi
+  _port=$(LC_ALL=C awk 'match($0, /"port"[ \t]*:[ \t]*([0-9]+)/) { s=substr($0, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[ \t]/, "", s); print s; exit }' "$_ep_file")
+  _pid=$(LC_ALL=C awk 'match($0, /"pid"[ \t]*:[ \t]*([0-9]+)/) { s=substr($0, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[ \t]/, "", s); print s; exit }' "$_ep_file")
+  is_uint "$_port" || _port=0
+  is_uint "$_pid" || _pid=0
+  _ready=0
+  if [ "$_port" -gt 0 ]; then
+    if [ "$_pid" -gt 0 ]; then
+      if [ -d "$PROC_ROOT/$_pid" ]; then
+        _ready=1
+      fi
+    else
+      _live_pids=$(pidof "$_pkg" 2>/dev/null || true)
+      if [ -n "$_live_pids" ]; then
+        _ready=1
+      fi
+    fi
+  fi
+  printf '%s %s %s %s\n' "$_ready" "$_pid" "$_port" "$_ep_file"
+}
+
+# ---------------- Subcommand: wake-headless <pkg> [wait_sec] ----------------
+cmd_wake_headless() {
+  _pkg="$1"
+  _wait_sec="${2:-5}"
+  is_valid_package "$_pkg" || emit_error "Invalid package name"
+  is_uint "$_wait_sec" && [ "$_wait_sec" -ge 1 ] || emit_error "Invalid wait_sec"
+  [ "$_wait_sec" -le 15 ] || _wait_sec=15
+
+  if command -v cmd >/dev/null 2>&1; then
+    cmd deviceidle tempwhitelist -d 30000 "$_pkg" >/dev/null 2>&1 || true
+  fi
+
+  _existing_pid=$(pidof "$_pkg" 2>/dev/null | awk '{print $1}' || true)
+  is_uint "$_existing_pid" || _existing_pid=0
+
+  if [ "$_existing_pid" -gt 0 ]; then
+    if command -v am >/dev/null 2>&1; then
+      am unfreeze "$_pkg" >/dev/null 2>&1 || true
+    fi
+    _probe=$(probe_live_bridge_endpoint "$_pkg")
+    _b_ready=$(printf '%s' "$_probe" | awk '{print $1}')
+    _b_pid=$(printf '%s' "$_probe" | awk '{print $2}')
+    _b_port=$(printf '%s' "$_probe" | awk '{print $3}')
+    _b_path=$(printf '%s' "$_probe" | awk '{print $4}')
+    if [ "$_b_ready" = "1" ]; then
+      emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"woken\":false,\"method\":\"already_running\",\"authority\":\"\",\"pid\":$_b_pid,\"port\":$_b_port,\"bridge_ready\":true,\"path\":$(json_str "$_b_path")}"
+      return 0
+    fi
+  fi
+
+  _auth=$(discover_main_provider_authority "$_pkg")
+  _method="broadcast"
+  if [ -n "$_auth" ] && command -v content >/dev/null 2>&1; then
+    _method="provider"
+    content query --uri "content://$_auth/" >/dev/null 2>&1 || true
+  else
+    _auth=""
+    if command -v am >/dev/null 2>&1; then
+      am broadcast -p "$_pkg" -a "com.protohub.zygisk.HEADLESS_WAKE" --include-stopped-packages >/dev/null 2>&1 || true
+    fi
+  fi
+
+  _b_ready="0"
+  _b_pid="0"
+  _b_port="0"
+  _b_path=""
+  _ticks=$((_wait_sec * 4))
+  _i=0
+  _subsec_ok=1
+  while [ "$_i" -le "$_ticks" ]; do
+    _probe=$(probe_live_bridge_endpoint "$_pkg")
+    _b_ready=$(printf '%s' "$_probe" | awk '{print $1}')
+    _b_pid=$(printf '%s' "$_probe" | awk '{print $2}')
+    _b_port=$(printf '%s' "$_probe" | awk '{print $3}')
+    _b_path=$(printf '%s' "$_probe" | awk '{print $4}')
+    if [ "$_b_ready" = "1" ]; then
+      break
+    fi
+    [ "$_i" -lt "$_ticks" ] || break
+    if [ "$_subsec_ok" = "1" ]; then
+      if sleep 0.25 2>/dev/null; then
+        _i=$((_i + 1))
+      else
+        _subsec_ok=0
+        sleep 1
+        _i=$((_i + 4))
+      fi
+    else
+      sleep 1
+      _i=$((_i + 4))
+    fi
+  done
+
+  if [ "$_b_pid" -eq 0 ]; then
+    _live_pid=$(pidof "$_pkg" 2>/dev/null | awk '{print $1}' || true)
+    is_uint "$_live_pid" && _b_pid="$_live_pid"
+  fi
+
+  _woken_bool="false"
+  if [ "$_b_pid" -gt 0 ] || [ "$_b_ready" = "1" ]; then
+    _woken_bool="true"
+  fi
+  _ready_bool="false"
+  [ "$_b_ready" = "1" ] && _ready_bool="true"
+
+  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"woken\":$_woken_bool,\"method\":$(json_str "$_method"),\"authority\":$(json_str "$_auth"),\"pid\":$_b_pid,\"port\":$_b_port,\"bridge_ready\":$_ready_bool,\"path\":$(json_str "$_b_path")}"
+}
+
+# ---------------- Subcommand: stop-headless <pkg> ----------------
+cmd_stop_headless() {
+  _pkg="$1"
+  is_valid_package "$_pkg" || emit_error "Invalid package name"
+  command -v am >/dev/null 2>&1 || emit_error "am command unavailable"
+  am force-stop "$_pkg" >/dev/null 2>&1 || emit_error "am force-stop failed"
+
+  _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures/.bridge_endpoint"
+  _int_dir=$(resolve_internal_capture_dir "$_pkg")
+  _int_ep="$_int_dir/.bridge_endpoint"
+  [ -f "$_ext_ep" ] && [ ! -L "$_ext_ep" ] && rm -f -- "$_ext_ep" 2>/dev/null || true
+  [ -f "$_int_ep" ] && [ ! -L "$_int_ep" ] && rm -f -- "$_int_ep" 2>/dev/null || true
+
+  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"stopped\":true}"
 }
 
 # ---------------- Subcommand: logs [lines] ----------------
@@ -1299,6 +1557,14 @@ case "$CMD" in
   bridge-info)
     [ "$#" -le 2 ] || emit_error "Usage: webui.sh bridge-info [pkg]"
     cmd_bridge_info "${2:-}"
+    ;;
+  wake-headless)
+    [ "$#" -ge 2 ] && [ "$#" -le 3 ] || emit_error "Usage: webui.sh wake-headless <pkg> [wait_sec]"
+    cmd_wake_headless "$2" "${3:-5}"
+    ;;
+  stop-headless)
+    [ "$#" -eq 2 ] || emit_error "Usage: webui.sh stop-headless <pkg>"
+    cmd_stop_headless "$2"
     ;;
   logs)
     [ "$#" -le 2 ] || emit_error "Usage: webui.sh logs [lines]"

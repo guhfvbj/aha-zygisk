@@ -2,11 +2,17 @@ package com.protohub.zygisk.probe;
 
 import android.app.Activity;
 import android.app.Application;
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.os.Build;
 
 import com.protohub.zygisk.ZygiskEntry;
 import com.protohub.zygisk.bridge.CompositeProtocolExecutor;
 import com.protohub.zygisk.bridge.HostBridgeServer;
 import com.protohub.zygisk.bridge.HostClientRegistry;
+import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.capture.CaptureRecordProcessor;
 import com.protohub.zygisk.capture.CaptureSink;
@@ -114,6 +120,7 @@ public final class TrafficProbePlugin implements HostPlugin {
 
     private volatile CapturePipeline pipeline;
     private volatile SettledEndpointRegistry settledRegistry;
+    private volatile AuthSnapshotVault authVault;
     private volatile HostBridgeServer bridgeServer;
     private volatile AppRuntimeContext currentContext;
     private volatile Thread rescanThread;
@@ -673,6 +680,10 @@ public final class TrafficProbePlugin implements HostPlugin {
         return settledRegistry;
     }
 
+    public AuthSnapshotVault getAuthVault() {
+        return authVault;
+    }
+
     public HostBridgeServer getBridgeServer() {
         return bridgeServer;
     }
@@ -723,13 +734,25 @@ public final class TrafficProbePlugin implements HostPlugin {
             this.settledRegistry = settled;
             pipeline.setSettledRegistry(settled);
 
+            PackageVersionInfo verInfo = resolvePackageVersionInfo(context);
+            AuthSnapshotVault vault = new AuthSnapshotVault(
+                    captureDir,
+                    context.getPackageName(),
+                    verInfo.versionName,
+                    verInfo.versionCode,
+                    verInfo.apkMtimeMs
+            );
+            this.authVault = vault;
+            pipeline.setAuthVault(vault);
+
             HostBridgeServer srv = new HostBridgeServer(
                     captureDir,
                     context.getPackageName(),
                     clientRegistry,
                     protocolExecutor,
                     context,
-                    settled
+                    settled,
+                    vault
             );
             if (srv.start()) {
                 this.bridgeServer = srv;
@@ -835,6 +858,7 @@ public final class TrafficProbePlugin implements HostPlugin {
                 + ", jsse=" + jsseProbe.formatStatusSummary()
                 + ", settledRules=" + (settledRegistry != null ? settledRegistry.getRuleCount() : 0)
                 + "(skipped=" + (settledRegistry != null ? settledRegistry.getSuppressedCount() : 0L) + ")"
+                + ", authHosts=" + (authVault != null ? authVault.getHostCount() : 0)
                 + ", bridgePort=" + (bridgeServer != null && bridgeServer.isRunning() ? bridgeServer.getPort() : 0)
                 + ", liveClients=" + clientRegistry.totalAliveCount()
                 + ", captureDir=" + captureDirLabel + ")");
@@ -919,5 +943,60 @@ public final class TrafficProbePlugin implements HostPlugin {
         worker.setDaemon(true);
         rescanThread = worker;
         worker.start();
+    }
+
+    private static final class PackageVersionInfo {
+        final String versionName;
+        final long versionCode;
+        final long apkMtimeMs;
+
+        PackageVersionInfo(String versionName, long versionCode, long apkMtimeMs) {
+            this.versionName = versionName != null ? versionName : "";
+            this.versionCode = Math.max(0L, versionCode);
+            this.apkMtimeMs = Math.max(0L, apkMtimeMs);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static PackageVersionInfo resolvePackageVersionInfo(AppRuntimeContext context) {
+        String verName = "";
+        long verCode = 0L;
+        long apkMtime = 0L;
+        if (context == null) {
+            return new PackageVersionInfo(verName, verCode, apkMtime);
+        }
+        Context appCtx = context.getApplicationContext();
+        String pkg = context.getPackageName();
+        if (appCtx == null || pkg == null || pkg.isEmpty()) {
+            return new PackageVersionInfo(verName, verCode, apkMtime);
+        }
+        try {
+            PackageManager pm = appCtx.getPackageManager();
+            if (pm != null) {
+                PackageInfo pi = pm.getPackageInfo(pkg, 0);
+                if (pi != null) {
+                    if (pi.versionName != null) {
+                        verName = pi.versionName;
+                    }
+                    if (Build.VERSION.SDK_INT >= 28) {
+                        verCode = pi.getLongVersionCode();
+                    } else {
+                        verCode = pi.versionCode;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            ApplicationInfo ai = appCtx.getApplicationInfo();
+            if (ai != null && ai.sourceDir != null && !ai.sourceDir.isEmpty()) {
+                File apk = new File(ai.sourceDir);
+                if (apk.isFile()) {
+                    apkMtime = apk.lastModified();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new PackageVersionInfo(verName, verCode, apkMtime);
     }
 }

@@ -137,30 +137,33 @@ python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/t
 源码：[HostBridgeServer.java](../app/src/main/java/com/protohub/zygisk/bridge/HostBridgeServer.java)
 
 - 随 `TrafficProbePlugin.onAttach()` 在 `127.0.0.1:0`（仅回环、临时端口、严格 Fail-Open）拉起，将 `{"port","token","pid","package","started_at_ms"}` 原子写入 `<captureDir>/.bridge_endpoint`（`token` 为 32 位十六进制 `SecureRandom` 随机鉴权口令，逐请求恒定时间校验）。
-- 支持行分隔 JSON-RPC 动作：`ping`、`reload_settled`、`execute`（在 `CaptureObservationScope` 作用域内经 `CompositeProtocolExecutor` 复用宿主活客户端实时签名执行，绝不触发二次自采集）。
+- 支持行分隔 JSON-RPC 动作：`ping`、`reload_settled`、`auth_snapshot`、`execute`（在 `CaptureObservationScope` 作用域内经 `CompositeProtocolExecutor` 复用宿主活客户端实时签名执行，绝不触发二次自采集，且自动将新签名请求头与响应 `Set-Cookie` 同步刷盘至 `AuthSnapshotVault`）。
 
-### 4.2 已沉淀端点零开销抑制（`SettledEndpointRegistry`）
-源码：[SettledEndpointRegistry.java](../app/src/main/java/com/protohub/zygisk/capture/SettledEndpointRegistry.java)
+### 4.2 已沉淀端点零开销抑制与被动鉴权快照（`SettledEndpointRegistry` + `AuthSnapshotVault`）
+源码：[SettledEndpointRegistry.java](../app/src/main/java/com/protohub/zygisk/capture/SettledEndpointRegistry.java)、[AuthSnapshotVault.java](../app/src/main/java/com/protohub/zygisk/capture/AuthSnapshotVault.java)
 
-- 从宿主可读的 `<captureDir>/settled_endpoints.txt` 加载已蒸馏端点（支持精确 `METHOD host/normalized_path`、`ANY host/path` 与前缀 `*`，默认 `# mode=drop`，可选 `# mode=errors_only`），每 15 秒懒检查一次 `lastModified()` 或由 `reload_settled` 立即刷新。
-- 在 `CapturePipeline.shouldSkipRequest(...)` 热路径直接命中返回 `true`，彻底跳过请求/响应正文克隆、解压与落盘。
-- 每次写入/更新契约或执行 `webui.sh sync-settled` / `tools/protohub sync-settled` 时自动同步全部应用的 `settled_endpoints.txt` 并通知运行中的 `HostBridgeServer` 立刻热重载。
+- **`SettledEndpointRegistry`**：从宿主可读的 `<captureDir>/settled_endpoints.txt` 加载已蒸馏端点（支持精确 `METHOD host/normalized_path`、`ANY host/path` 与前缀 `*`，默认 `# mode=drop`，可选 `# mode=errors_only`），每 15 秒懒检查一次 `lastModified()` 或由 `reload_settled` 立即刷新。`webui.sh sync-settled` 落盘后自动对齐 `/data/media/0/Android/data/<pkg>` 的 `UID:GID` 与 SELinux MCS 标签，确保宿主进程在 Android 11–17 FUSE 下稳定可读。
+- **`AuthSnapshotVault`（`auth_snapshot.json`）**：在常规使用与宿主桥执行期间被动按域名记录鉴权/会话/设备/版本请求头，自动剥离逐跳传输头、合并响应 `Set-Cookie` 到 `cookies` 与 `Cookie`，并记录 `app_version_name`/`app_version_code`/`apk_mtime_ms`（应用升级后首个新请求自动替换旧版头）。即使已沉淀端点在 `CapturePipeline.shouldSkipRequest(...)` 跳过正文采集与落盘，探测器仍只读取请求/响应头并调用 `observeAuthHeaders(...)` 刷新快照（按主机新出现、指纹变更或间隔 ≥ 60s 且全局 2s 防抖节流写盘）。
 
-### 4.3 声明式响应格式化与统一 CLI / MCP 服务端
+### 4.3 零 UI 无头唤醒、快照优先执行链与统一 CLI / MCP 服务端
 源码：[tools/response_formatter.py](../tools/response_formatter.py)、[tools/protohub_cli.py](../tools/protohub_cli.py)、[tools/protohub_mcp.py](../tools/protohub_mcp.py)、[tools/protohub](../tools/protohub)
 
+- **零 UI 无头进程唤醒（`webui.sh wake-headless` / `stop-headless`）**：不拉起任何 Activity 或虚拟屏幕，通过 `cmd deviceidle tempwhitelist` + 自动解析 `dumpsys package` 主进程 `ContentProvider` 权威名执行 `content query`（无 Provider 时回退显式广播）仅唤醒宿主主进程并等待 `HostBridgeServer` 就绪；调用结束后可由 `stop-headless` 立即 `am force-stop` 并清理 `.bridge_endpoint`。在 Linux chroot 环境下 `protohub_cli.py` 自动通过 `nsenter -t 1 -m -- /system/bin/sh` 桥接 Android 宿主命令。
+- **快照优先 → 无头按需升级执行链（`--mode auto`）**：
+  - 契约支持可选 `auth_spec`（`tier`: `auto`/`snapshot_only`/`bridge_required`、`refresh_tool`、`auth_error_statuses`、`auth_error_body_keywords`、`stop_after_headless`）；
+  - 默认 `--mode auto` 优先零进程直接读取 `auth_snapshot.json` 进程外请求；若返回鉴权失败则先尝试 `refresh_tool` 进程外刷新；仍失效或声明 `bridge_required` 时，再自动复用活跃 `HostBridgeServer` 或执行 `wake-headless` 实时签名调用并刷新 `auth_snapshot.json`，随后按配置自动 `stop-headless`（可加 `--keep-alive` 保持存活）。
 - **声明式响应格式化（`response_formatter.py`）**：同时支持契约中的 `response_projection`（自动将平行 `data[].*` 路径归并为对象列表）与 Agent 可热迭代的 `response_format`（`mode`、`items_path`、`filter`、`fields`、`strip_html_fields`、`max_items`、`max_field_chars`、`markdown_template`），单次调用支持 `auto`/`projected`/`markdown`/`raw` 覆盖。
 - **统一 CLI（`tools/protohub` / `tools/protohub_cli.py`）**：
   ```bash
   python3 tools/protohub_cli.py status --json
+  python3 tools/protohub_cli.py auth-status --json
   python3 tools/protohub_cli.py scope add com.coolapk.market --json
   python3 tools/protohub_cli.py distill com.coolapk.market --install --sync-settled --json
-  python3 tools/protohub_cli.py tools list --json
-  python3 tools/protohub_cli.py tools refine-format coolapk_get_home_feed --format-json '{"mode":"markdown","items_path":"data","fields":{"id":"id","author":"username","text":"message"}}'
-  python3 tools/protohub_cli.py call coolapk_get_home_feed --params '{"page":1}' --format markdown
+  python3 tools/protohub_cli.py wake-headless com.coolapk.market --wait 6 --json
+  python3 tools/protohub_cli.py call coolapk_get_home_feed --params '{"page":1}' --mode auto --format markdown
+  python3 tools/protohub_cli.py stop-headless com.coolapk.market --json
   ```
-  执行 `call` 时默认 `--mode auto`：优先通过运行中应用的 `HostBridgeServer` 实时签名执行，应用未启动时自动回退至最新捕获请求头重放（自动解压 `gzip`/`deflate`）。
-- **标准 MCP Stdio 服务端（`tools/protohub_mcp.py`）**：零第三方依赖，支持换行与 `Content-Length` 双帧，动态暴露 `protohub_*` 控制元工具（`protohub_status`、`protohub_scope_manage`、`protohub_captures_inspect`、`protohub_distill_app`、`protohub_contract_upsert`、`protohub_sync_settled`、`protohub_call_tool`）以及契约目录中所有已沉淀 App 工具，可直接注册至 Eta / Claude / Codex：
+- **标准 MCP Stdio 服务端（`tools/protohub_mcp.py`）**：零第三方依赖，支持换行与 `Content-Length` 双帧，动态暴露 `protohub_*` 控制元工具（`protohub_status`、`protohub_scope_manage`、`protohub_captures_inspect`、`protohub_distill_app`、`protohub_contract_upsert`、`protohub_sync_settled`、`protohub_auth_status`、`protohub_headless_control`、`protohub_call_tool`）以及契约目录中所有已沉淀 App 工具（支持 `_mode`、`_keep_alive`、`_format`、`_max_items` 参数覆盖），可直接注册至 Eta / Claude / Codex：
   ```json
   {
     "mcpServers": {

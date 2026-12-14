@@ -6,6 +6,7 @@ import com.protohub.zygisk.bridge.HostClientRegistry;
 import com.protohub.zygisk.bridge.HostProtocolExecutor;
 import com.protohub.zygisk.bridge.ProtocolRequest;
 import com.protohub.zygisk.bridge.ProtocolResponse;
+import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CaptureObservationScope;
 import com.protohub.zygisk.capture.SettledEndpointRegistry;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
@@ -62,6 +63,7 @@ public class HostBridgeServerTest {
                 return ProtocolResponse.builder()
                         .success(true)
                         .statusCode(200)
+                        .header("Set-Cookie", "SESSID=bridge-fresh-cookie; Path=/; HttpOnly")
                         .body("{\"echo\":\"" + request.url + "\"}")
                         .executedBy("scope-check-executor")
                         .build();
@@ -70,9 +72,11 @@ public class HostBridgeServerTest {
 
         AppRuntimeContext ctx = new AppRuntimeContext(
                 null, getClass().getClassLoader(), "com.example.bridge", "com.example.bridge");
+        AuthSnapshotVault authVault = new AuthSnapshotVault(
+                capDir, "com.example.bridge", "2.1.0", 210L, 1797200000000L);
 
         HostBridgeServer server = new HostBridgeServer(
-                capDir, "com.example.bridge", registry, executor, ctx, settled);
+                capDir, "com.example.bridge", registry, executor, ctx, settled, authVault);
         assertTrue(server.start());
         try {
             File epFile = new File(capDir, HostBridgeServer.ENDPOINT_FILENAME);
@@ -115,15 +119,28 @@ public class HostBridgeServerTest {
             assertTrue(protoResp.getString("body").contains("page=2"));
 
             // 4. Verify CaptureObservationScope is active during bridge execution (prevents self-capture)
+            //    and that execute refreshes & flushes AuthSnapshotVault immediately!
             JSONObject scopeReq = new JSONObject()
                     .put("token", token)
                     .put("action", "execute")
                     .put("request", new JSONObject()
                             .put("preferred_client", "CUSTOM")
+                            .put("headers", new JSONObject().put("X-App-Token", "bridge-signed-tok"))
                             .put("url", "https://api.example.com/v1/self"));
             JSONObject scopeResp = rpc(port, scopeReq);
             assertTrue(scopeResp.getBoolean("ok"));
             assertTrue(scopeActiveDuringExecute.get());
+
+            File authFile = new File(capDir, AuthSnapshotVault.FILENAME);
+            assertTrue(authFile.isFile());
+            JSONObject authActionResp = rpc(port, new JSONObject().put("token", token).put("action", "auth_snapshot"));
+            assertTrue(authActionResp.getBoolean("ok"));
+            JSONObject snapHost = authActionResp.getJSONObject("snapshot")
+                    .getJSONObject("hosts")
+                    .getJSONObject("api.example.com");
+            assertEquals("bridge-signed-tok", snapHost.getJSONObject("headers").getString("X-App-Token"));
+            assertEquals("bridge-fresh-cookie", snapHost.getJSONObject("cookies").getString("SESSID"));
+            assertTrue(snapHost.getJSONObject("headers").getString("Cookie").contains("SESSID=bridge-fresh-cookie"));
 
             // 5. Update settled_endpoints.txt and invoke reload_settled immediately
             try (FileOutputStream fos = new FileOutputStream(settledFile)) {

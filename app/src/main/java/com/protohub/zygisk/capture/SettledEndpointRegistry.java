@@ -1,5 +1,7 @@
 package com.protohub.zygisk.capture;
 
+import com.protohub.zygisk.runtime.RuntimeLogger;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -11,6 +13,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -82,6 +85,7 @@ public final class SettledEndpointRegistry {
     private final Object reloadLock = new Object();
     private final AtomicLong lastCheckMs = new AtomicLong(0L);
     private final AtomicLong suppressedCount = new AtomicLong(0L);
+    private final AtomicBoolean loggedReadWarning = new AtomicBoolean(false);
     private volatile Snapshot snapshot = Snapshot.EMPTY;
 
     public SettledEndpointRegistry(File manifestFile) {
@@ -147,10 +151,10 @@ public final class SettledEndpointRegistry {
             return;
         }
         try {
-            boolean exists = manifestFile.isFile() && manifestFile.canRead();
+            boolean exists = manifestFile.isFile();
             long mtime = exists ? manifestFile.lastModified() : -1L;
             Snapshot cur = this.snapshot;
-            if (mtime != cur.fileLastModified) {
+            if (mtime != cur.fileLastModified || (exists && cur.fileLastModified < 0L)) {
                 synchronized (reloadLock) {
                     this.snapshot = loadFromDisk(manifestFile);
                 }
@@ -255,8 +259,8 @@ public final class SettledEndpointRegistry {
         return false;
     }
 
-    private static Snapshot loadFromDisk(File file) {
-        if (file == null || !file.isFile() || !file.canRead()) {
+    private Snapshot loadFromDisk(File file) {
+        if (file == null || !file.isFile()) {
             return Snapshot.EMPTY;
         }
         long len = file.length();
@@ -274,6 +278,7 @@ public final class SettledEndpointRegistry {
 
         try (BufferedReader br = new BufferedReader(
                 new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+            loggedReadWarning.set(false);
             String rawLine;
             while ((rawLine = br.readLine()) != null) {
                 String trimmed = rawLine.trim();
@@ -300,7 +305,11 @@ public final class SettledEndpointRegistry {
                     count++;
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            if (loggedReadWarning.compareAndSet(false, true)) {
+                RuntimeLogger.w("SettledEndpointRegistry failed to read " + file.getAbsolutePath()
+                        + ": " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
             return Snapshot.EMPTY;
         }
 

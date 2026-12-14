@@ -14,9 +14,11 @@ import gzip
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,6 +48,26 @@ _PKG_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 _PATH_PARAM_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 _ENDPOINT_LINE_RE = re.compile(r"^[A-Z*]+\s+\S+$")
 
+DEFAULT_AUTH_ERROR_STATUSES = (401, 403)
+DEFAULT_AUTH_ERROR_BODY_KEYWORDS = (
+    "unauthorized",
+    "token expired",
+    "invalid token",
+    "token is invalid",
+    "token invalid",
+    "请先登录",
+    "登录已过期",
+    "登录失效",
+    "请求未验证",
+    "签名错误",
+    "签名失效",
+    "鉴权失败",
+    "未授权",
+)
+_COOKIE_ATTRS = frozenset({
+    "expires", "max-age", "domain", "path", "secure", "httponly", "samesite", "priority", "partitioned"
+})
+
 
 def get_config() -> Dict[str, str]:
     active_dir = os.environ.get("PROTOHUB_ACTIVE_DIR")
@@ -57,7 +79,14 @@ def get_config() -> Dict[str, str]:
             active_dir = proc1_mod
         else:
             active_dir = DEFAULT_ACTIVE_DIR
-    sdcard_root = os.environ.get("PROTOHUB_SDCARD_ROOT", DEFAULT_SDCARD_ROOT)
+    sdcard_root = os.environ.get("PROTOHUB_SDCARD_ROOT")
+    if not sdcard_root:
+        if os.path.isdir(DEFAULT_SDCARD_ROOT):
+            sdcard_root = DEFAULT_SDCARD_ROOT
+        elif os.path.isdir("/proc/1/root/sdcard"):
+            sdcard_root = "/proc/1/root/sdcard"
+        else:
+            sdcard_root = DEFAULT_SDCARD_ROOT
     modules_root = os.environ.get("PROTOHUB_MODULES_ROOT")
     if not modules_root:
         modules_root = str(Path(active_dir).parent)
@@ -79,24 +108,108 @@ def is_valid_package(pkg: str) -> bool:
     return bool(pkg and len(pkg) <= 255 and _PKG_RE.match(pkg))
 
 
+def _should_use_android_nsenter(conf: Dict[str, str]) -> bool:
+    """Returns True when running inside a Linux chroot targeting the Android host module."""
+    if os.environ.get("PROTOHUB_DISABLE_NSENTER") == "1":
+        return False
+    webui_sh = conf.get("webui_sh", "")
+    is_android_module_script = (
+        webui_sh.startswith("/data/adb/modules/")
+        or webui_sh.startswith("/proc/1/root/data/adb/modules/")
+    )
+    if not is_android_module_script:
+        return False
+    if shutil.which("am") is not None:
+        return False
+    if shutil.which("nsenter") is None:
+        return False
+    return os.path.exists("/proc/1/root/system/bin/sh")
+
+
+def _build_android_nsenter_env() -> Dict[str, str]:
+    """Builds clean Android runtime environment (ANDROID_DATA, BOOTCLASSPATH, PATH) from zygote64/system_server."""
+    env: Dict[str, str] = {}
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmd = (entry / "cmdline").read_bytes()
+                if b"zygote64" not in cmd and b"system_server" not in cmd:
+                    continue
+                raw_env = (entry / "environ").read_bytes()
+                if b"BOOTCLASSPATH=" not in raw_env:
+                    continue
+                for item in raw_env.split(b"\x00"):
+                    if b"=" not in item:
+                        continue
+                    k_b, v_b = item.split(b"=", 1)
+                    k = k_b.decode("utf-8", errors="replace")
+                    if k.startswith(("ANDROID_", "BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH", "SYSTEMSERVERCLASSPATH")):
+                        env[k] = v_b.decode("utf-8", errors="replace")
+                if "BOOTCLASSPATH" in env:
+                    break
+            except OSError:
+                continue
+    env.setdefault("ANDROID_ROOT", "/system")
+    env.setdefault("ANDROID_DATA", "/data")
+    env.setdefault("ANDROID_STORAGE", "/storage")
+    env.setdefault("ANDROID_ART_ROOT", "/apex/com.android.art")
+    env.setdefault("ANDROID_I18N_ROOT", "/apex/com.android.i18n")
+    env.setdefault("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata")
+    env["PATH"] = (
+        "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:"
+        "/system_ext/bin:/system/bin:/system/xbin:/vendor/bin:/data/adb/ksu/bin"
+    )
+    env["PROTOHUB_RAW_JSON"] = "1"
+    return env
+
+
 # ---------------- Root Backend (webui.sh) Invocation ----------------
 
 
 def run_webui(args: Sequence[str], cfg: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     conf = cfg or get_config()
     webui_sh = conf["webui_sh"]
-    if not os.path.isfile(webui_sh):
-        raise RuntimeError(f"webui.sh not found at {webui_sh}")
 
-    env = os.environ.copy()
-    env["PROTOHUB_RAW_JSON"] = "1"
-    env.setdefault("PROTOHUB_ACTIVE_DIR", conf["active_dir"])
-    env.setdefault("PROTOHUB_MODULES_ROOT", conf.get("modules_root", str(Path(conf["active_dir"]).parent)))
-    env.setdefault("PROTOHUB_SDCARD_ROOT", conf["sdcard_root"])
-    env.setdefault("PROTOHUB_TOOLS_DIR", conf["tools_dir"])
-    env.setdefault("PROTOHUB_SDCARD_TOOLS_DIR", conf["sdcard_tools_dir"])
-    cmd = ["sh", webui_sh] + list(args)
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
+    if _should_use_android_nsenter(conf):
+        android_script = (
+            webui_sh[len("/proc/1/root"):]
+            if webui_sh.startswith("/proc/1/root/")
+            else webui_sh
+        )
+        nsenter_bin = shutil.which("nsenter") or "/usr/bin/nsenter"
+        cmd = [
+            nsenter_bin,
+            "-t",
+            "1",
+            "-m",
+            "--",
+            "/system/bin/sh",
+            android_script,
+            *list(args),
+        ]
+        proc = subprocess.run(
+            cmd,
+            env=_build_android_nsenter_env(),
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+    else:
+        if not os.path.isfile(webui_sh):
+            raise RuntimeError(f"webui.sh not found at {webui_sh}")
+        env = os.environ.copy()
+        env["PROTOHUB_RAW_JSON"] = "1"
+        env.setdefault("PROTOHUB_ACTIVE_DIR", conf["active_dir"])
+        env.setdefault("PROTOHUB_MODULES_ROOT", conf.get("modules_root", str(Path(conf["active_dir"]).parent)))
+        env.setdefault("PROTOHUB_SDCARD_ROOT", conf["sdcard_root"])
+        env.setdefault("PROTOHUB_TOOLS_DIR", conf["tools_dir"])
+        env.setdefault("PROTOHUB_SDCARD_TOOLS_DIR", conf["sdcard_tools_dir"])
+        cmd = ["sh", webui_sh] + list(args)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=45)
+
     raw = (proc.stdout or "").strip()
     if not raw:
         raise RuntimeError(f"webui.sh {' '.join(args)} returned empty output (rc={proc.returncode}, stderr={proc.stderr.strip()})")
@@ -237,7 +350,7 @@ def load_all_tools(
         if not isinstance(doc, dict):
             continue
 
-        for pkg, app_name, raw_tools in _iter_doc_apps(doc, path):
+        for pkg, app_name, app_auth_spec, raw_tools in _iter_doc_apps(doc, path):
             if app_filter and pkg != app_filter:
                 continue
             for t in raw_tools:
@@ -250,6 +363,7 @@ def load_all_tools(
                     "name": name,
                     "package_name": pkg,
                     "app_name": app_name,
+                    "app_auth_spec": app_auth_spec,
                     "source": source,
                     "source_path": str(path),
                     "contract": t,
@@ -263,24 +377,28 @@ def load_all_tools(
     return tools
 
 
-def _iter_doc_apps(doc: Dict[str, Any], path: Path) -> List[Tuple[str, str, List[Dict[str, Any]]]]:
-    out: List[Tuple[str, str, List[Dict[str, Any]]]] = []
+def _iter_doc_apps(doc: Dict[str, Any], path: Path) -> List[Tuple[str, str, Dict[str, Any], List[Dict[str, Any]]]]:
+    out: List[Tuple[str, str, Dict[str, Any], List[Dict[str, Any]]]] = []
+    root_auth_spec = doc.get("auth_spec") if isinstance(doc.get("auth_spec"), dict) else {}
     if isinstance(doc.get("apps"), list):
         for app in doc["apps"]:
             if not isinstance(app, dict):
                 continue
             pkg = str(app.get("package_name") or app.get("package") or path.stem)
             app_name = str(app.get("app_name") or "")
+            app_spec = dict(root_auth_spec)
+            if isinstance(app.get("auth_spec"), dict):
+                app_spec.update(app["auth_spec"])
             raw_tools = app.get("tools") if isinstance(app.get("tools"), list) else app.get("draft_tools", [])
             if isinstance(raw_tools, list):
-                out.append((pkg, app_name, raw_tools))
+                out.append((pkg, app_name, app_spec, raw_tools))
         return out
 
     pkg = str(doc.get("package_name") or doc.get("package") or path.stem)
     app_name = str(doc.get("app_name") or doc.get("appLabel") or "")
     raw_tools = doc.get("tools") if isinstance(doc.get("tools"), list) else doc.get("draft_tools", [])
     if isinstance(raw_tools, list):
-        out.append((pkg, app_name, raw_tools))
+        out.append((pkg, app_name, root_auth_spec, raw_tools))
     return out
 
 
@@ -342,6 +460,32 @@ def sync_settled_endpoints(
     cfg: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     conf = cfg or get_config()
+
+    # On Android host (native or via Linux chroot nsenter), prefer webui.sh sync-settled so
+    # UID:GID and SELinux MCS labels on /data/media/0/Android/data/<pkg> are aligned properly.
+    if _should_use_android_nsenter(conf) or (
+        conf.get("sdcard_root") == "/sdcard" and os.path.isdir("/data/media/0/Android/data")
+    ):
+        try:
+            wargs = ["sync-settled"] + ([target_pkg] if target_pkg else [])
+            wres = run_webui(wargs, conf)
+            if wres.get("ok") and isinstance(wres.get("synced"), list):
+                for item in wres["synced"]:
+                    pkg = item.get("package", "")
+                    reloaded_bridge = False
+                    if pkg:
+                        ep = find_bridge_endpoint(pkg, conf)
+                        if ep:
+                            try:
+                                r = send_bridge_rpc(ep, "reload_settled", timeout_s=2.0)
+                                reloaded_bridge = bool(r.get("ok"))
+                            except Exception:
+                                reloaded_bridge = False
+                    item["bridge_reloaded"] = reloaded_bridge
+                return wres
+        except Exception:
+            pass
+
     by_pkg = extract_settled_endpoints_by_pkg(target_pkg=target_pkg, cfg=conf)
     synced: List[Dict[str, Any]] = []
 
@@ -361,6 +505,10 @@ def sync_settled_endpoints(
         content = "# Auto-synced by ProtoHub from settled contracts\n# mode=drop\n" + "\n".join(rules) + "\n"
         tmp = chosen_dir / f".settled_endpoints.txt.tmp.{os.getpid()}"
         tmp.write_text(content, encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
         os.replace(tmp, manifest)
 
         reloaded_bridge = False
@@ -380,6 +528,330 @@ def sync_settled_endpoints(
         })
 
     return {"ok": True, "synced": synced}
+
+
+# ---------------- Passive Auth Snapshot & Headless Process Control ----------------
+
+
+def find_auth_snapshot_path(pkg: str, cfg: Optional[Dict[str, str]] = None) -> Optional[Path]:
+    for d in resolve_capture_dirs(pkg, cfg):
+        p = d / "auth_snapshot.json"
+        if p.is_file():
+            return p
+    return None
+
+
+def load_auth_snapshot(pkg: str, cfg: Optional[Dict[str, str]] = None) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
+    p = find_auth_snapshot_path(pkg, cfg)
+    if p is None:
+        return None, None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return p, data
+    except Exception:
+        pass
+    return p, None
+
+
+def _parent_domain(host: str) -> str:
+    parts = [p for p in (host or "").strip().lower().split(".") if p]
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return host.strip().lower()
+
+
+def _select_snapshot_headers(
+    snapshot: Optional[Dict[str, Any]],
+    target_host: str,
+) -> Tuple[Dict[str, str], str]:
+    if not isinstance(snapshot, dict):
+        return {}, ""
+    hosts = snapshot.get("hosts")
+    if not isinstance(hosts, dict) or not hosts:
+        return {}, ""
+
+    want = (target_host or "").strip().lower()
+    skip_headers = {"content-length", "host", "connection", "accept-encoding"}
+
+    def clean(h_entry: Any) -> Dict[str, str]:
+        if not isinstance(h_entry, dict):
+            return {}
+        raw = h_entry.get("headers")
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(k): str(v)
+            for k, v in raw.items()
+            if str(k).lower() not in skip_headers and v is not None and str(v) != ""
+        }
+
+    if want and want in hosts:
+        hdrs = clean(hosts[want])
+        if hdrs:
+            return hdrs, want
+
+    # Fallback: same parent domain (prefer newest updated_at_ms)
+    if want:
+        parent = _parent_domain(want)
+        best_hdrs: Dict[str, str] = {}
+        best_host = ""
+        best_ts = -1
+        for hname, hentry in hosts.items():
+            if not isinstance(hentry, dict):
+                continue
+            hl = str(hname).strip().lower()
+            if hl == want or (parent and _parent_domain(hl) == parent):
+                hdrs = clean(hentry)
+                ts = int(hentry.get("updated_at_ms") or 0)
+                if hdrs and ts >= best_ts:
+                    best_hdrs = hdrs
+                    best_host = hl
+                    best_ts = ts
+        if best_hdrs:
+            return best_hdrs, best_host
+
+    return {}, ""
+
+
+def _format_snapshot_version(snapshot: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(snapshot, dict):
+        return ""
+    vname = str(snapshot.get("app_version_name") or "").strip()
+    vcode = snapshot.get("app_version_code")
+    if vname and vcode:
+        return f"{vname} ({vcode})"
+    if vname:
+        return vname
+    if vcode:
+        return str(vcode)
+    return ""
+
+
+def _parse_set_cookie_pairs(raw_val: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not raw_val:
+        return out
+    for line in str(raw_val).splitlines():
+        seg = line.strip()
+        if not seg:
+            continue
+        # Split on comma only when followed by cookieName= (not Expires=Thu, 14 Dec ...)
+        parts = re.split(r",\s*(?=[A-Za-z0-9_.-]+=)", seg)
+        for p in parts:
+            pair = p.split(";", 1)[0].strip()
+            if "=" not in pair:
+                continue
+            k, v = pair.split("=", 1)
+            k = k.strip()
+            if k and k.lower() not in _COOKIE_ATTRS:
+                out[k] = v.strip()
+    return out
+
+
+def _merge_response_cookies_into_snapshot(
+    pkg: str,
+    target_host: str,
+    resp_headers: Dict[str, str],
+    cfg: Optional[Dict[str, str]] = None,
+) -> bool:
+    if not resp_headers or not target_host:
+        return False
+    set_cookie_vals = [
+        str(v) for k, v in resp_headers.items() if str(k).lower() == "set-cookie" and v
+    ]
+    if not set_cookie_vals:
+        return False
+    new_cookies = _parse_set_cookie_pairs("\n".join(set_cookie_vals))
+    if not new_cookies:
+        return False
+
+    snap_path, snap = load_auth_snapshot(pkg, cfg)
+    if snap_path is None or not isinstance(snap, dict):
+        return False
+    hosts = snap.setdefault("hosts", {})
+    if not isinstance(hosts, dict):
+        return False
+
+    hl = target_host.strip().lower()
+    entry = hosts.setdefault(hl, {"updated_at_ms": 0, "headers": {}, "cookies": {}})
+    cookies = entry.setdefault("cookies", {})
+    headers = entry.setdefault("headers", {})
+    if not isinstance(cookies, dict) or not isinstance(headers, dict):
+        return False
+
+    changed = False
+    for ck, cv in new_cookies.items():
+        if cookies.get(ck) != cv:
+            cookies[ck] = cv
+            changed = True
+    if not changed:
+        return False
+
+    cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    # Case-insensitive replacement of Cookie header
+    for existing_k in list(headers.keys()):
+        if str(existing_k).lower() == "cookie":
+            headers.pop(existing_k, None)
+    headers["Cookie"] = cookie_str
+    now_ms = int(time.time() * 1000)
+    entry["updated_at_ms"] = now_ms
+    snap["updated_at_ms"] = now_ms
+
+    try:
+        tmp = snap_path.parent / f".auth_snapshot.json.tmp.{os.getpid()}"
+        tmp.write_text(json.dumps(snap, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, snap_path)
+        return True
+    except Exception:
+        return False
+
+
+def get_installed_app_version(pkg: str, cfg: Optional[Dict[str, str]] = None) -> Tuple[str, int]:
+    """Best-effort query of installed Android package versionName and versionCode."""
+    if not is_valid_package(pkg):
+        return "", 0
+    conf = cfg or get_config()
+    cmd: Optional[List[str]] = None
+    if _should_use_android_nsenter(conf):
+        cmd = ["nsenter", "-t", "1", "-m", "--", "/system/bin/dumpsys", "package", pkg]
+    elif shutil.which("dumpsys"):
+        cmd = ["dumpsys", "package", pkg]
+    if not cmd:
+        return "", 0
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        text = proc.stdout or ""
+    except Exception:
+        return "", 0
+    m_code = re.search(r"versionCode=(\d+)", text)
+    m_name = re.search(r"versionName=([^\s]+)", text)
+    ver_code = int(m_code.group(1)) if m_code else 0
+    ver_name = m_name.group(1).strip() if m_name else ""
+    return ver_name, ver_code
+
+
+def get_auth_status(
+    target_pkg: Optional[str] = None,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    conf = cfg or get_config()
+    pkgs: List[str] = []
+    if target_pkg:
+        if not is_valid_package(target_pkg):
+            return {"ok": False, "error": f"Invalid package name: {target_pkg}"}
+        pkgs = [target_pkg]
+    else:
+        seen = set()
+        for t in load_all_tools(cfg=conf):
+            p = t.get("package_name", "")
+            if is_valid_package(p) and p not in seen:
+                seen.add(p)
+                pkgs.append(p)
+        # Also include packages from scope.conf if readable
+        scope_path = Path(conf["active_dir"]) / "scope.conf"
+        if scope_path.is_file():
+            try:
+                for raw_line in scope_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = raw_line.split("#", 1)[0].strip()
+                    if not line:
+                        continue
+                    p = line.split(":", 1)[0].strip()
+                    if is_valid_package(p) and p not in seen:
+                        seen.add(p)
+                        pkgs.append(p)
+            except Exception:
+                pass
+        pkgs.sort()
+
+    now_ms = int(time.time() * 1000)
+    apps_out: List[Dict[str, Any]] = []
+    for pkg in pkgs:
+        snap_path, snap = load_auth_snapshot(pkg, conf)
+        inst_name, inst_code = get_installed_app_version(pkg, conf)
+        if snap is None:
+            apps_out.append({
+                "package": pkg,
+                "has_snapshot": False,
+                "path": str(snap_path) if snap_path else "",
+                "app_version_name": "",
+                "app_version_code": 0,
+                "apk_mtime_ms": 0,
+                "updated_at_ms": 0,
+                "age_seconds": None,
+                "hosts": [],
+                "installed_version_name": inst_name,
+                "installed_version_code": inst_code,
+                "version_matches_installed": None,
+            })
+            continue
+
+        snap_vname = str(snap.get("app_version_name") or "")
+        snap_vcode = int(snap.get("app_version_code") or 0)
+        updated_ms = int(snap.get("updated_at_ms") or 0)
+        age_s = max(0, (now_ms - updated_ms) // 1000) if updated_ms > 0 else None
+
+        ver_matches: Optional[bool] = None
+        if inst_code > 0 and snap_vcode > 0:
+            ver_matches = (inst_code == snap_vcode)
+        elif inst_name and snap_vname:
+            ver_matches = (inst_name == snap_vname)
+
+        hosts_summary: List[Dict[str, Any]] = []
+        raw_hosts = snap.get("hosts")
+        if isinstance(raw_hosts, dict):
+            for hname, hentry in sorted(raw_hosts.items()):
+                if not isinstance(hentry, dict):
+                    continue
+                h_ts = int(hentry.get("updated_at_ms") or 0)
+                h_age = max(0, (now_ms - h_ts) // 1000) if h_ts > 0 else None
+                hdrs = hentry.get("headers") if isinstance(hentry.get("headers"), dict) else {}
+                cks = hentry.get("cookies") if isinstance(hentry.get("cookies"), dict) else {}
+                hosts_summary.append({
+                    "host": hname,
+                    "updated_at_ms": h_ts,
+                    "age_seconds": h_age,
+                    "header_count": len(hdrs),
+                    "cookie_count": len(cks),
+                    "stale_from_prev_version": bool(hentry.get("stale_from_prev_version", False)),
+                })
+
+        apps_out.append({
+            "package": pkg,
+            "has_snapshot": True,
+            "path": str(snap_path) if snap_path else "",
+            "app_version_name": snap_vname,
+            "app_version_code": snap_vcode,
+            "apk_mtime_ms": int(snap.get("apk_mtime_ms") or 0),
+            "updated_at_ms": updated_ms,
+            "age_seconds": age_s,
+            "hosts": hosts_summary,
+            "installed_version_name": inst_name,
+            "installed_version_code": inst_code,
+            "version_matches_installed": ver_matches,
+        })
+
+    return {"ok": True, "count": len(apps_out), "apps": apps_out}
+
+
+def wake_headless(
+    pkg: str,
+    wait_sec: int = 5,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    if not is_valid_package(pkg):
+        return {"ok": False, "error": f"Invalid package name: {pkg}"}
+    w = max(1, min(15, int(wait_sec)))
+    return run_webui(["wake-headless", pkg, str(w)], cfg)
+
+
+def stop_headless(
+    pkg: str,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    if not is_valid_package(pkg):
+        return {"ok": False, "error": f"Invalid package name: {pkg}"}
+    return run_webui(["stop-headless", pkg], cfg)
 
 
 # ---------------- Tool Execution (Host Bridge + Replay Fallback) ----------------
@@ -538,9 +1010,96 @@ def _find_latest_captured_headers(
     return host_fallback or {}
 
 
-def _execute_via_replay(
+def _resolve_auth_spec(tool_entry: Dict[str, Any]) -> Dict[str, Any]:
+    merged: Dict[str, Any] = {}
+    if isinstance(tool_entry.get("app_auth_spec"), dict):
+        merged.update(tool_entry["app_auth_spec"])
+    contract = tool_entry.get("contract")
+    if isinstance(contract, dict) and isinstance(contract.get("auth_spec"), dict):
+        merged.update(contract["auth_spec"])
+
+    tier = str(merged.get("tier") or "auto").strip().lower()
+    if tier not in ("auto", "snapshot_only", "bridge_required"):
+        tier = "auto"
+
+    raw_statuses = merged.get("auth_error_statuses")
+    if isinstance(raw_statuses, list) and raw_statuses:
+        statuses = [int(s) for s in raw_statuses if isinstance(s, (int, str)) and str(s).isdigit()]
+    else:
+        statuses = list(DEFAULT_AUTH_ERROR_STATUSES)
+
+    raw_keywords = merged.get("auth_error_body_keywords")
+    if isinstance(raw_keywords, list):
+        keywords = [str(k).strip().lower() for k in raw_keywords if str(k).strip()]
+    else:
+        keywords = list(DEFAULT_AUTH_ERROR_BODY_KEYWORDS)
+
+    stop_after = merged.get("stop_after_headless")
+    stop_after_headless = True if stop_after is None else bool(stop_after)
+
+    return {
+        "tier": tier,
+        "refresh_tool": str(merged.get("refresh_tool") or "").strip(),
+        "auth_error_statuses": statuses,
+        "auth_error_body_keywords": keywords,
+        "stop_after_headless": stop_after_headless,
+    }
+
+
+def _is_auth_error_response(raw_resp: Optional[Dict[str, Any]], auth_spec: Dict[str, Any]) -> bool:
+    if not isinstance(raw_resp, dict):
+        return True
+    status_code = int(raw_resp.get("status_code") or 0)
+    if status_code in auth_spec.get("auth_error_statuses", DEFAULT_AUTH_ERROR_STATUSES):
+        return True
+
+    keywords = auth_spec.get("auth_error_body_keywords") or []
+    body = str(raw_resp.get("body") or "")
+    if not keywords or not body:
+        return False
+
+    body_lower = body.lower()
+    if status_code < 200 or status_code >= 300:
+        return any(kw in body_lower for kw in keywords)
+
+    # For HTTP 2xx responses (e.g. Coolapk {"status":-1,"message":"...token..."}),
+    # check JSON error envelopes so normal content mentioning "token" does not false-positive.
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        return len(body) < 512 and any(kw in body_lower for kw in keywords)
+
+    if not isinstance(parsed, dict):
+        return False
+
+    data_field = parsed.get("data")
+    has_non_empty_data = isinstance(data_field, (list, dict)) and len(data_field) > 0
+    neg_status = isinstance(parsed.get("status"), int) and parsed["status"] < 0
+    bad_code = isinstance(parsed.get("code"), int) and parsed["code"] in (401, 403, -1, -2)
+    false_success = parsed.get("success") is False
+    nonzero_errno = isinstance(parsed.get("errno"), int) and parsed["errno"] != 0
+
+    err_texts: List[str] = []
+    for k in ("message", "msg", "error", "errorMessage", "err_msg", "detail"):
+        val = parsed.get(k)
+        if isinstance(val, str) and val.strip():
+            err_texts.append(val.strip().lower())
+
+    is_error_envelope = neg_status or bad_code or false_success or nonzero_errno or (
+        not has_non_empty_data and bool(err_texts)
+    )
+    if not is_error_envelope:
+        return False
+
+    haystack = " ".join(err_texts) if err_texts else body_lower
+    return any(kw in haystack for kw in keywords)
+
+
+def _execute_http_out_of_process(
     pkg: str,
     proto_req: Dict[str, Any],
+    base_headers: Dict[str, str],
+    executed_by: str,
     timeout_s: float,
     cfg: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
@@ -549,10 +1108,9 @@ def _execute_via_replay(
         sep = "&" if "?" in url else "?"
         url = url + sep + urllib.parse.urlencode(proto_req["query_params"])
     parsed_url = urllib.parse.urlparse(url)
-    captured_headers = _find_latest_captured_headers(
-        pkg, proto_req.get("endpoint_key", ""), parsed_url.hostname or "", cfg
-    )
-    merged_headers = dict(captured_headers)
+    target_host = parsed_url.hostname or ""
+
+    merged_headers = dict(base_headers)
     merged_headers.update(proto_req.get("headers") or {})
     merged_headers.setdefault("Accept-Encoding", "gzip, deflate")
 
@@ -564,19 +1122,23 @@ def _execute_via_replay(
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             raw_bytes = resp.read()
-            resp_headers = {k: v for k, v in resp.headers.items()}
+            resp_headers = _extract_urllib_headers(resp.headers)
             body_text = _decode_http_bytes(raw_bytes, resp_headers.get("Content-Encoding", ""))
+            _merge_response_cookies_into_snapshot(pkg, target_host, resp_headers, cfg)
             return {
                 "success": 200 <= resp.status < 300,
                 "status_code": resp.status,
                 "headers": resp_headers,
                 "body": body_text,
                 "error": "",
-                "executed_by": "replay-fallback",
+                "executed_by": executed_by,
             }
     except urllib.error.HTTPError as he:
-        raw_bytes = he.read() if he.fp else b""
-        resp_headers = dict(he.headers.items()) if he.headers else {}
+        try:
+            raw_bytes = he.read() if he.fp else b""
+            resp_headers = _extract_urllib_headers(he.headers) if he.headers else {}
+        finally:
+            he.close()
         body_text = _decode_http_bytes(raw_bytes, resp_headers.get("Content-Encoding", ""))
         return {
             "success": False,
@@ -584,8 +1146,71 @@ def _execute_via_replay(
             "headers": resp_headers,
             "body": body_text,
             "error": str(he),
-            "executed_by": "replay-fallback",
+            "executed_by": executed_by,
         }
+
+
+def _extract_urllib_headers(hdrs_obj: Any) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if hdrs_obj is None:
+        return out
+    for k, v in hdrs_obj.items():
+        if str(k).lower() == "set-cookie":
+            existing_key = next((ek for ek in out if ek.lower() == "set-cookie"), k)
+            prev = out.get(existing_key)
+            out[existing_key] = f"{prev}\n{v}" if prev else str(v)
+        else:
+            out[str(k)] = str(v)
+    return out
+
+
+def _execute_via_replay(
+    pkg: str,
+    proto_req: Dict[str, Any],
+    timeout_s: float,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    url = proto_req["url"]
+    parsed_url = urllib.parse.urlparse(url)
+    target_host = parsed_url.hostname or ""
+    _snap_path, snap = load_auth_snapshot(pkg, cfg)
+    snap_headers, _matched_host = _select_snapshot_headers(snap, target_host)
+    if snap_headers:
+        return _execute_http_out_of_process(pkg, proto_req, snap_headers, "auth-snapshot", timeout_s, cfg)
+
+    captured_headers = _find_latest_captured_headers(
+        pkg, proto_req.get("endpoint_key", ""), target_host, cfg
+    )
+    return _execute_http_out_of_process(pkg, proto_req, captured_headers, "replay-fallback", timeout_s, cfg)
+
+
+def _execute_via_live_bridge(
+    pkg: str,
+    proto_req: Dict[str, Any],
+    timeout_s: float,
+    cfg: Optional[Dict[str, str]] = None,
+    ping_first: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    ep = find_bridge_endpoint(pkg, cfg)
+    if not ep:
+        return None, "bridge_endpoint_not_found"
+    if ping_first:
+        try:
+            pr = send_bridge_rpc(ep, "ping", timeout_s=1.2, connect_timeout_s=1.0)
+            if not pr.get("ok"):
+                return None, str(pr.get("error") or "bridge_ping_failed")
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+    try:
+        rpc_req = dict(proto_req)
+        rpc_req.pop("endpoint_key", None)
+        rpc_req["timeout_ms"] = int(timeout_s * 1000)
+        rpc = send_bridge_rpc(ep, "execute", {"request": rpc_req}, timeout_s=timeout_s)
+        if rpc.get("ok") and isinstance(rpc.get("response"), dict):
+            return rpc["response"], ""
+        return None, str(rpc.get("error") or "bridge_execute_failed")
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
 
 
 def _decode_http_bytes(raw: bytes, content_encoding: str) -> str:
@@ -614,7 +1239,10 @@ def call_tool(
     format_mode: str = "auto",
     max_items: Optional[int] = None,
     timeout_s: float = 15.0,
+    keep_alive: bool = False,
+    headless_wait_sec: int = 6,
     cfg: Optional[Dict[str, str]] = None,
+    _is_refresh_attempt: bool = False,
 ) -> Dict[str, Any]:
     conf = cfg or get_config()
     all_tools = load_all_tools(cfg=conf)
@@ -628,38 +1256,217 @@ def call_tool(
     except ValueError as ve:
         return {"ok": False, "error": str(ve), "tool": tool_name, "package": pkg}
 
+    auth_spec = _resolve_auth_spec(match)
+    parsed_url = urllib.parse.urlparse(proto_req["url"])
+    target_host = parsed_url.hostname or ""
+
     execution_mode = ""
     raw_resp: Optional[Dict[str, Any]] = None
     bridge_error = ""
+    escalation_reason = ""
+    headless_woken = False
+    headless_stopped = False
 
-    if mode in ("auto", "bridge"):
-        ep = find_bridge_endpoint(pkg, conf)
-        if ep:
-            try:
-                rpc_req = dict(proto_req)
-                rpc_req.pop("endpoint_key", None)
-                rpc_req["timeout_ms"] = int(timeout_s * 1000)
-                rpc = send_bridge_rpc(ep, "execute", {"request": rpc_req}, timeout_s=timeout_s)
-                if rpc.get("ok") and isinstance(rpc.get("response"), dict):
-                    raw_resp = rpc["response"]
-                    execution_mode = "host_bridge"
-                else:
-                    bridge_error = str(rpc.get("error") or "bridge_execute_failed")
-            except Exception as exc:
-                bridge_error = f"{type(exc).__name__}: {exc}"
+    def _run_bridge_or_headless() -> Tuple[Optional[Dict[str, Any]], str, str]:
+        nonlocal headless_woken, headless_stopped
+        # 1. Try already-live HostBridgeServer first (1.2s ping timeout)
+        b_resp, b_err = _execute_via_live_bridge(pkg, proto_req, timeout_s=timeout_s, cfg=conf, ping_first=True)
+        if b_resp is not None:
+            return b_resp, "host_bridge", ""
+
+        # 2. Zero-UI headless wake via ContentProvider / broadcast + tempwhitelist
+        try:
+            wres = wake_headless(pkg, wait_sec=headless_wait_sec, cfg=conf)
+        except Exception as exc:
+            return None, "", f"wake_headless_failed: {type(exc).__name__}: {exc} (prior: {b_err})"
+
+        if not wres.get("ok"):
+            return None, "", f"wake_headless_error: {wres.get('error', 'unknown')} (prior: {b_err})"
+
+        woken_now = bool(wres.get("woken")) and wres.get("method") != "already_running"
+        if woken_now:
+            headless_woken = True
+
+        try:
+            if not wres.get("bridge_ready"):
+                return None, "", f"bridge_not_ready_after_wake (method={wres.get('method', '')})"
+            h_resp, h_err = _execute_via_live_bridge(pkg, proto_req, timeout_s=timeout_s, cfg=conf, ping_first=False)
+            if h_resp is not None:
+                return h_resp, ("headless_wake_bridge" if woken_now else "host_bridge"), ""
+            return None, "", f"bridge_after_wake_failed: {h_err}"
+        finally:
+            if headless_woken and auth_spec["stop_after_headless"] and not keep_alive:
+                try:
+                    sres = stop_headless(pkg, cfg=conf)
+                    headless_stopped = bool(sres.get("ok"))
+                except Exception:
+                    headless_stopped = False
+
+    norm_mode = (mode or "auto").strip().lower()
+    if norm_mode in ("snapshot", "replay"):
+        _sp, snap = load_auth_snapshot(pkg, conf)
+        snap_headers, _ = _select_snapshot_headers(snap, target_host)
+        if snap_headers:
+            raw_resp = _execute_http_out_of_process(pkg, proto_req, snap_headers, "auth-snapshot", timeout_s, conf)
+            execution_mode = "auth_snapshot"
         else:
-            bridge_error = "bridge_endpoint_not_found"
+            legacy_headers = _find_latest_captured_headers(pkg, proto_req.get("endpoint_key", ""), target_host, conf)
+            raw_resp = _execute_http_out_of_process(pkg, proto_req, legacy_headers, "replay-fallback", timeout_s, conf)
+            execution_mode = "replay_fallback"
 
-    if raw_resp is None:
-        if mode == "bridge":
+    elif norm_mode == "bridge":
+        raw_resp, bridge_error = _execute_via_live_bridge(
+            pkg, proto_req, timeout_s=timeout_s, cfg=conf, ping_first=False
+        )
+        if raw_resp is None:
             return {
                 "ok": False,
                 "error": f"Host bridge unavailable for {pkg}: {bridge_error}",
                 "tool": tool_name,
                 "package": pkg,
+                "execution_mode": "host_bridge",
+                "headless_woken": False,
+                "headless_stopped": False,
+                "auth_snapshot_version": _format_snapshot_version(load_auth_snapshot(pkg, conf)[1]),
             }
-        raw_resp = _execute_via_replay(pkg, proto_req, timeout_s=timeout_s, cfg=conf)
-        execution_mode = "replay_fallback"
+        execution_mode = "host_bridge"
+
+    elif norm_mode == "headless":
+        raw_resp, execution_mode, bridge_error = _run_bridge_or_headless()
+        if raw_resp is None:
+            return {
+                "ok": False,
+                "error": f"Headless bridge execution failed for {pkg}: {bridge_error}",
+                "tool": tool_name,
+                "package": pkg,
+                "execution_mode": "headless_wake_bridge",
+                "headless_woken": headless_woken,
+                "headless_stopped": headless_stopped,
+                "auth_snapshot_version": _format_snapshot_version(load_auth_snapshot(pkg, conf)[1]),
+            }
+
+    else:
+        # mode == "auto": Snapshot-First -> Optional Refresh Tool -> Live Bridge / Zero-UI Headless Wake
+        tier = auth_spec["tier"]
+        if tier == "bridge_required":
+            escalation_reason = "tier_bridge_required"
+            raw_resp, execution_mode, bridge_error = _run_bridge_or_headless()
+            if raw_resp is None:
+                return {
+                    "ok": False,
+                    "error": f"Bridge-required tool failed for {pkg}: {bridge_error}",
+                    "tool": tool_name,
+                    "package": pkg,
+                    "execution_mode": "headless_wake_bridge",
+                    "headless_woken": headless_woken,
+                    "headless_stopped": headless_stopped,
+                    "auth_snapshot_version": _format_snapshot_version(load_auth_snapshot(pkg, conf)[1]),
+                }
+        else:
+            _sp, snap = load_auth_snapshot(pkg, conf)
+            snap_headers, _ = _select_snapshot_headers(snap, target_host)
+            need_escalation = False
+            step1_resp: Optional[Dict[str, Any]] = None
+            step1_mode = ""
+
+            if snap_headers:
+                # Step 1a: Zero-process passive auth_snapshot.json replay
+                try:
+                    step1_resp = _execute_http_out_of_process(
+                        pkg, proto_req, snap_headers, "auth-snapshot", timeout_s, conf
+                    )
+                    step1_mode = "auth_snapshot"
+                    if _is_auth_error_response(step1_resp, auth_spec):
+                        need_escalation = True
+                        escalation_reason = f"auth_error(status={step1_resp.get('status_code', 0)})"
+                except Exception as exc:
+                    need_escalation = True
+                    escalation_reason = f"snapshot_http_error:{type(exc).__name__}"
+            else:
+                # No auth_snapshot.json yet: prefer already-live bridge (which also seeds auth_snapshot.json)
+                b_resp, b_err = _execute_via_live_bridge(
+                    pkg, proto_req, timeout_s=timeout_s, cfg=conf, ping_first=True
+                )
+                if b_resp is not None:
+                    raw_resp = b_resp
+                    execution_mode = "host_bridge"
+                else:
+                    bridge_error = b_err
+                    legacy_headers = _find_latest_captured_headers(
+                        pkg, proto_req.get("endpoint_key", ""), target_host, conf
+                    )
+                    if legacy_headers:
+                        try:
+                            step1_resp = _execute_http_out_of_process(
+                                pkg, proto_req, legacy_headers, "replay-fallback", timeout_s, conf
+                            )
+                            step1_mode = "replay_fallback"
+                            if _is_auth_error_response(step1_resp, auth_spec):
+                                need_escalation = True
+                                escalation_reason = f"auth_error(status={step1_resp.get('status_code', 0)})"
+                        except Exception as exc:
+                            need_escalation = True
+                            escalation_reason = f"replay_http_error:{type(exc).__name__}"
+                    else:
+                        need_escalation = True
+                        escalation_reason = "no_auth_snapshot"
+
+            # Step 2: Optional out-of-process refresh_tool retry (still zero app launch)
+            if raw_resp is None and need_escalation and auth_spec["refresh_tool"] and not _is_refresh_attempt:
+                ref_name = auth_spec["refresh_tool"]
+                if ref_name != tool_name:
+                    ref_res = call_tool(
+                        ref_name,
+                        params={},
+                        mode="snapshot",
+                        format_mode="raw",
+                        timeout_s=timeout_s,
+                        cfg=conf,
+                        _is_refresh_attempt=True,
+                    )
+                    if ref_res.get("ok"):
+                        _sp2, snap2 = load_auth_snapshot(pkg, conf)
+                        snap2_headers, _ = _select_snapshot_headers(snap2, target_host)
+                        if snap2_headers:
+                            try:
+                                retry_resp = _execute_http_out_of_process(
+                                    pkg, proto_req, snap2_headers, "auth-snapshot", timeout_s, conf
+                                )
+                                if not _is_auth_error_response(retry_resp, auth_spec):
+                                    step1_resp = retry_resp
+                                    step1_mode = "auth_snapshot"
+                                    need_escalation = False
+                            except Exception:
+                                pass
+
+            # Step 3: Escalate to live bridge / zero-UI headless process wakeup
+            if raw_resp is None:
+                if need_escalation and tier != "snapshot_only":
+                    h_resp, h_mode, h_err = _run_bridge_or_headless()
+                    if h_resp is not None:
+                        raw_resp = h_resp
+                        execution_mode = h_mode
+                    elif step1_resp is not None:
+                        raw_resp = step1_resp
+                        execution_mode = step1_mode
+                        bridge_error = h_err
+                    else:
+                        return {
+                            "ok": False,
+                            "error": f"Auto execution failed for {pkg}: {h_err or escalation_reason}",
+                            "tool": tool_name,
+                            "package": pkg,
+                            "execution_mode": "headless_wake_bridge",
+                            "headless_woken": headless_woken,
+                            "headless_stopped": headless_stopped,
+                            "auth_snapshot_version": _format_snapshot_version(load_auth_snapshot(pkg, conf)[1]),
+                        }
+                elif step1_resp is not None:
+                    raw_resp = step1_resp
+                    execution_mode = step1_mode
+                else:
+                    raw_resp = _execute_via_replay(pkg, proto_req, timeout_s=timeout_s, cfg=conf)
+                    execution_mode = "replay_fallback"
 
     formatted = response_formatter.format_response(
         raw_resp.get("body", ""),
@@ -668,18 +1475,24 @@ def call_tool(
         max_items_override=max_items,
     )
 
+    _, latest_snap = load_auth_snapshot(pkg, conf)
     out: Dict[str, Any] = {
-        "ok": bool(raw_resp.get("success")),
+        "ok": bool(raw_resp.get("success")) and not _is_auth_error_response(raw_resp, auth_spec),
         "tool": tool_name,
         "package": pkg,
         "execution_mode": execution_mode,
+        "headless_woken": headless_woken,
+        "headless_stopped": headless_stopped,
+        "auth_snapshot_version": _format_snapshot_version(latest_snap),
         "status_code": raw_resp.get("status_code", 0),
         "executed_by": raw_resp.get("executed_by", ""),
         "format": formatted,
     }
     if raw_resp.get("error"):
         out["error"] = raw_resp["error"]
-    if bridge_error and execution_mode == "replay_fallback":
+    if escalation_reason and execution_mode in ("host_bridge", "headless_wake_bridge"):
+        out["escalation_reason"] = escalation_reason
+    if bridge_error and execution_mode in ("auth_snapshot", "replay_fallback"):
         out["bridge_fallback_reason"] = bridge_error
     return out
 
@@ -890,10 +1703,22 @@ def build_parser() -> argparse.ArgumentParser:
     ss = sub.add_parser("sync-settled", help="Sync settled_endpoints.txt from contracts")
     ss.add_argument("package", nargs="?")
 
-    call_p = sub.add_parser("call", help="Invoke a settled tool via HostBridgeServer or replay fallback")
+    au = sub.add_parser("auth-status", help="Inspect passive auth_snapshot.json freshness and version alignment")
+    au.add_argument("package", nargs="?")
+
+    wh = sub.add_parser("wake-headless", help="Wake a target app's main process headlessly (zero UI)")
+    wh.add_argument("package")
+    wh.add_argument("--wait", type=int, default=5, help="Max seconds to wait for HostBridgeServer (1..15)")
+
+    sh_p = sub.add_parser("stop-headless", help="Force-stop a headless app process and clean bridge metadata")
+    sh_p.add_argument("package")
+
+    call_p = sub.add_parser("call", help="Invoke a settled tool (snapshot-first with automatic headless bridge fallback)")
     call_p.add_argument("tool_name")
     call_p.add_argument("--params", default="{}", help="JSON object of tool input parameters")
-    call_p.add_argument("--mode", choices=["auto", "bridge", "replay"], default="auto")
+    call_p.add_argument("--mode", choices=["auto", "snapshot", "replay", "bridge", "headless"], default="auto")
+    call_p.add_argument("--keep-alive", action="store_true", help="Do not stop a freshly woken headless process after the call")
+    call_p.add_argument("--wait", type=int, default=6, help="Max seconds to wait if headless wake is triggered")
     call_p.add_argument("--format", dest="fmt", choices=["auto", "projected", "markdown", "raw"], default="auto")
     call_p.add_argument("--max-items", type=int, default=None)
     call_p.add_argument("--timeout", type=float, default=15.0)
@@ -1024,6 +1849,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _print_result(res, args.json)
             return 0 if res.get("ok") else 1
 
+        if args.cmd == "auth-status":
+            res = get_auth_status(target_pkg=args.package, cfg=cfg)
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "wake-headless":
+            res = wake_headless(args.package, wait_sec=args.wait, cfg=cfg)
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "stop-headless":
+            res = stop_headless(args.package, cfg=cfg)
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
         if args.cmd == "call":
             params = json.loads(args.params) if args.params else {}
             if not isinstance(params, dict):
@@ -1035,6 +1875,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 format_mode=args.fmt,
                 max_items=args.max_items,
                 timeout_s=args.timeout,
+                keep_alive=args.keep_alive,
+                headless_wait_sec=args.wait,
                 cfg=cfg,
             )
             _print_result(res, args.json)

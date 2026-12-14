@@ -205,6 +205,8 @@ public final class JsseTlsNetworkProbe implements NetworkProbe {
 
     private boolean submitToPipeline(CapturePipeline p, CaptureRecord raw) {
         try {
+            // Keep passive auth header snapshot fresh even if the endpoint is settled or skipped.
+            p.observeAuthHeaders(raw.url, raw.requestHeaders, raw.responseHeaders);
             long reqLen = raw.requestBody != null ? raw.requestBody.length() : -1L;
             if (p.shouldSkipRequest(raw.method, raw.url, raw.requestContentType, reqLen)) {
                 return false;

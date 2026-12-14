@@ -130,6 +130,21 @@ public class SettledEndpointRegistryTest {
         assertEquals(2, collected.size());
     }
 
+    @Test
+    public void loadsManifestCreatedAfterInitialEmptyStartupWithoutStickingEmpty() throws Exception {
+        File capDir = tempFolder.newFolder("cap_late_settled");
+        File manifest = new File(capDir, SettledEndpointRegistry.FILENAME);
+
+        // Start before manifest exists
+        SettledEndpointRegistry registry = new SettledEndpointRegistry(manifest, 0L);
+        assertEquals(0, registry.getRuleCount());
+
+        // Manifest appears later (or becomes readable after permission alignment)
+        writeUtf8(manifest, "# mode=drop\nGET api.coolapk.com/v6/topic/newTagDetail\n");
+        assertTrue(registry.isSettled("GET", "https://api.coolapk.com/v6/topic/newTagDetail?tag=test"));
+        assertEquals(1, registry.getRuleCount());
+    }
+
     private static void writeUtf8(File file, String content) throws Exception {
         try (FileOutputStream fos = new FileOutputStream(file)) {
             fos.write(content.getBytes(StandardCharsets.UTF_8));

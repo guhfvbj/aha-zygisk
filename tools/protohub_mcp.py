@@ -95,14 +95,38 @@ META_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "protohub_auth_status",
+        "description": "Inspect passive auth_snapshot.json freshness, captured hosts, app version metadata, and alignment with the installed APK.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "package": {"type": "string", "description": "Optional single package name; omit to inspect all scoped/contracted apps"},
+            },
+        },
+    },
+    {
+        "name": "protohub_headless_control",
+        "description": "Wake a target app's main process headlessly (zero UI, ContentProvider/broadcast + tempwhitelist) or force-stop it cleanly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["wake", "stop"]},
+                "package": {"type": "string", "description": "Target Android package name"},
+                "wait_sec": {"type": "integer", "description": "Max seconds to wait for HostBridgeServer on wake (1..15)", "default": 5},
+            },
+            "required": ["action", "package"],
+        },
+    },
+    {
         "name": "protohub_call_tool",
-        "description": "Invoke any settled ProtoHub app tool by name via the live in-host bridge (with automatic replay fallback) and declarative response formatting.",
+        "description": "Invoke any settled ProtoHub app tool by name (snapshot-first with automatic headless bridge fallback) and declarative response formatting.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "tool_name": {"type": "string"},
                 "params": {"type": "object", "default": {}},
-                "mode": {"type": "string", "enum": ["auto", "bridge", "replay"], "default": "auto"},
+                "mode": {"type": "string", "enum": ["auto", "snapshot", "replay", "bridge", "headless"], "default": "auto"},
+                "keep_alive": {"type": "boolean", "description": "Keep headless process alive after call if woken", "default": False},
                 "format": {"type": "string", "enum": ["auto", "projected", "markdown", "raw"], "default": "auto"},
                 "max_items": {"type": "integer"},
             },
@@ -140,6 +164,21 @@ class ProtoHubMcpServer:
                 {
                     "type": "integer",
                     "description": "Optional max item count override for list responses",
+                },
+            )
+            props.setdefault(
+                "_mode",
+                {
+                    "type": "string",
+                    "enum": ["auto", "snapshot", "bridge", "headless"],
+                    "description": "Optional execution mode override (default: auto snapshot-first)",
+                },
+            )
+            props.setdefault(
+                "_keep_alive",
+                {
+                    "type": "boolean",
+                    "description": "Keep a freshly woken headless process running after this call",
                 },
             )
             schema: Dict[str, Any] = {"type": "object", "properties": props}
@@ -234,6 +273,22 @@ class ProtoHubMcpServer:
             res = protohub_cli.sync_settled_endpoints(target_pkg=args.get("package"), cfg=cfg)
             return bool(res.get("ok")), res
 
+        if name == "protohub_auth_status":
+            res = protohub_cli.get_auth_status(target_pkg=args.get("package"), cfg=cfg)
+            return bool(res.get("ok")), res
+
+        if name == "protohub_headless_control":
+            action = str(args.get("action") or "").strip().lower()
+            pkg = str(args.get("package") or "").strip()
+            if action == "wake":
+                wait_sec = int(args.get("wait_sec") or 5)
+                res = protohub_cli.wake_headless(pkg, wait_sec=wait_sec, cfg=cfg)
+                return bool(res.get("ok")), res
+            if action == "stop":
+                res = protohub_cli.stop_headless(pkg, cfg=cfg)
+                return bool(res.get("ok")), res
+            return False, {"ok": False, "error": f"Unsupported headless action: {action}"}
+
         if name == "protohub_call_tool":
             res = protohub_cli.call_tool(
                 str(args.get("tool_name") or ""),
@@ -241,6 +296,7 @@ class ProtoHubMcpServer:
                 mode=str(args.get("mode") or "auto"),
                 format_mode=str(args.get("format") or "auto"),
                 max_items=args.get("max_items"),
+                keep_alive=bool(args.get("keep_alive", False)),
                 cfg=cfg,
             )
             return bool(res.get("ok")), res
@@ -250,12 +306,14 @@ class ProtoHubMcpServer:
         fmt_override = str(call_params.pop("_format", "auto") or "auto")
         max_items_override = call_params.pop("_max_items", None)
         mode_override = str(call_params.pop("_mode", "auto") or "auto")
+        keep_alive_override = bool(call_params.pop("_keep_alive", False))
         res = protohub_cli.call_tool(
             name,
             params=call_params,
             mode=mode_override,
             format_mode=fmt_override,
             max_items=int(max_items_override) if max_items_override is not None else None,
+            keep_alive=keep_alive_override,
             cfg=cfg,
         )
         return bool(res.get("ok")), res

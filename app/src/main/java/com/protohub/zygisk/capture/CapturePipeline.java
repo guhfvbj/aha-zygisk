@@ -34,6 +34,7 @@ public final class CapturePipeline {
     private final AtomicLong suppressedJsseDuplicates = new AtomicLong(0L);
     private final AtomicLong suppressedBySettled = new AtomicLong(0L);
     private volatile SettledEndpointRegistry settledRegistry;
+    private volatile AuthSnapshotVault authVault;
 
     public CapturePipeline(
             TrafficNoiseFilter noiseFilter,
@@ -87,6 +88,29 @@ public final class CapturePipeline {
         return settledRegistry;
     }
 
+    public void setAuthVault(AuthSnapshotVault authVault) {
+        this.authVault = authVault;
+    }
+
+    public AuthSnapshotVault getAuthVault() {
+        return authVault;
+    }
+
+    /**
+     * Header-only passive auth observation path. Safe to call even when a settled endpoint
+     * bypasses full body capture and NDJSON recording.
+     */
+    public void observeAuthHeaders(
+            String url,
+            Map<String, String> requestHeaders,
+            Map<String, String> responseHeaders
+    ) {
+        AuthSnapshotVault vault = this.authVault;
+        if (vault != null) {
+            vault.observe(url, requestHeaders, responseHeaders);
+        }
+    }
+
     public boolean shouldSkipRequest(String method, String url, String contentType, long contentLength) {
         SettledEndpointRegistry settled = this.settledRegistry;
         if (settled != null && settled.shouldSkipOnRequestPath(method, url)) {
@@ -111,6 +135,7 @@ public final class CapturePipeline {
         totalSubmitted.incrementAndGet();
 
         CaptureRecord enriched = enrichUrlAndPage(rawRecord);
+        observeAuthHeaders(enriched.url, enriched.requestHeaders, enriched.responseHeaders);
         SettledEndpointRegistry settled = this.settledRegistry;
         if (settled != null) {
             String normPath = EndpointNormalizer.normalizePath(enriched.path);
@@ -179,12 +204,20 @@ public final class CapturePipeline {
     }
 
     public void flush(long timeoutMs) {
+        AuthSnapshotVault vault = this.authVault;
+        if (vault != null) {
+            vault.flushNow();
+        }
         if (sink != null) {
             sink.flush(timeoutMs);
         }
     }
 
     public void close() {
+        AuthSnapshotVault vault = this.authVault;
+        if (vault != null) {
+            vault.flushNow();
+        }
         if (sink != null) {
             sink.close();
         }

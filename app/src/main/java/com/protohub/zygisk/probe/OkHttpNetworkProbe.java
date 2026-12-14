@@ -788,14 +788,33 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         String reqContentType = extractContentType(reqBodyObj);
         long reqContentLength = extractContentLength(reqBodyObj);
 
-        // Hot-path noise filter: skip body cloning and record allocation immediately
-        if (pipeline.shouldSkipRequest(methodName, url, reqContentType, reqContentLength)) {
+        boolean insideBridgeScope = CaptureObservationScope.isClientProbeActive();
+        // Hot-path filter: settled endpoints, noisy traffic, or in-host bridge executions skip
+        // body cloning and NDJSON capture while still keeping AuthSnapshotVault fresh via headers.
+        if (insideBridgeScope || pipeline.shouldSkipRequest(methodName, url, reqContentType, reqContentLength)) {
+            boolean trackAuth = pipeline.getAuthVault() != null && url != null && !url.isEmpty();
+            Map<String, String> authReqHeaders = trackAuth
+                    ? extractHeadersFromObject(reqDesc.readHeaders(request))
+                    : null;
+            Object resp;
             CaptureObservationScope.enter();
             try {
-                return ChainProxySupport.invokeTarget(chain, chainDesc.proceedMethod, new Object[]{request});
+                resp = ChainProxySupport.invokeTarget(chain, chainDesc.proceedMethod, new Object[]{request});
             } finally {
                 CaptureObservationScope.exit();
             }
+            if (trackAuth) {
+                Map<String, String> authRespHeaders = null;
+                if (resp != null) {
+                    try {
+                        ResponseDescriptor respDesc = resolveResponseDescriptor(resp);
+                        authRespHeaders = extractHeadersFromObject(respDesc.readHeaders(resp));
+                    } catch (Throwable ignored) {
+                    }
+                }
+                pipeline.observeAuthHeaders(url, authReqHeaders, authRespHeaders);
+            }
+            return resp;
         }
 
         Map<String, String> reqHeaders = extractHeadersFromObject(reqDesc.readHeaders(request));
@@ -849,6 +868,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
             }
             long respContentLength = extractContentLength(respBodyObj);
             if (pipeline.shouldSkipResponse(respContentType, respContentLength)) {
+                pipeline.observeAuthHeaders(url, reqHeaders, respHeaders);
                 return response;
             }
 
@@ -1740,7 +1760,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                         Object k = nameMid.invoke(headersObj, i);
                         Object v = valMid.invoke(headersObj, i);
                         if (k != null && v != null) {
-                            out.put(String.valueOf(k), String.valueOf(v));
+                            putExtractedHeader(out, String.valueOf(k), String.valueOf(v));
                         }
                     } catch (Throwable ignored) {
                     }
@@ -1757,7 +1777,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                     String[] pairs = (String[]) raw;
                     for (int i = 0; i + 1 < pairs.length; i += 2) {
                         if (pairs[i] != null && pairs[i + 1] != null) {
-                            out.put(pairs[i], pairs[i + 1]);
+                            putExtractedHeader(out, pairs[i], pairs[i + 1]);
                         }
                     }
                     return out;
@@ -1770,17 +1790,38 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         if (multimap instanceof Map) {
             for (Map.Entry<?, ?> e : ((Map<?, ?>) multimap).entrySet()) {
                 if (e.getKey() == null || e.getValue() == null) continue;
+                String k = String.valueOf(e.getKey());
                 if (e.getValue() instanceof List) {
                     List<?> vals = (List<?>) e.getValue();
-                    if (!vals.isEmpty() && vals.get(0) != null) {
-                        out.put(String.valueOf(e.getKey()), String.valueOf(vals.get(0)));
+                    for (Object v : vals) {
+                        if (v != null) {
+                            putExtractedHeader(out, k, String.valueOf(v));
+                        }
                     }
                 } else {
-                    out.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
+                    putExtractedHeader(out, k, String.valueOf(e.getValue()));
                 }
             }
         }
         return out;
+    }
+
+    private static void putExtractedHeader(Map<String, String> out, String key, String value) {
+        if ("set-cookie".equalsIgnoreCase(key)) {
+            String prev = out.get(key);
+            if (prev == null) {
+                for (Map.Entry<String, String> e : out.entrySet()) {
+                    if ("set-cookie".equalsIgnoreCase(e.getKey())) {
+                        prev = e.getValue();
+                        key = e.getKey();
+                        break;
+                    }
+                }
+            }
+            out.put(key, prev == null ? value : (prev + "\n" + value));
+        } else {
+            out.put(key, value);
+        }
     }
 
     private static String findHeaderIgnoreCase(Map<String, String> headers, String targetKey) {

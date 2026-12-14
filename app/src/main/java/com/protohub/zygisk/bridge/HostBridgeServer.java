@@ -2,6 +2,7 @@ package com.protohub.zygisk.bridge;
 
 import android.os.Process;
 
+import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CaptureObservationScope;
 import com.protohub.zygisk.capture.SettledEndpointRegistry;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
@@ -54,6 +55,7 @@ public final class HostBridgeServer {
     private final CompositeProtocolExecutor executor;
     private final AppRuntimeContext runtimeContext;
     private final SettledEndpointRegistry settledRegistry;
+    private final AuthSnapshotVault authVault;
 
     private final String authToken;
     private final byte[] authTokenBytes;
@@ -72,12 +74,25 @@ public final class HostBridgeServer {
             AppRuntimeContext runtimeContext,
             SettledEndpointRegistry settledRegistry
     ) {
+        this(captureDir, packageName, registry, executor, runtimeContext, settledRegistry, null);
+    }
+
+    public HostBridgeServer(
+            File captureDir,
+            String packageName,
+            HostClientRegistry registry,
+            CompositeProtocolExecutor executor,
+            AppRuntimeContext runtimeContext,
+            SettledEndpointRegistry settledRegistry,
+            AuthSnapshotVault authVault
+    ) {
         this.endpointFile = captureDir != null ? new File(captureDir, ENDPOINT_FILENAME) : null;
         this.packageName = packageName != null ? packageName : "";
         this.registry = registry;
         this.executor = executor;
         this.runtimeContext = runtimeContext;
         this.settledRegistry = settledRegistry;
+        this.authVault = authVault;
         this.authToken = generateRandomHexToken();
         this.authTokenBytes = this.authToken.getBytes(StandardCharsets.UTF_8);
     }
@@ -212,6 +227,8 @@ public final class HostBridgeServer {
                 return handlePing();
             case "reload_settled":
                 return handleReloadSettled();
+            case "auth_snapshot":
+                return handleAuthSnapshot();
             case "execute":
                 return handleExecute(req.optJSONObject("request"));
             default:
@@ -236,6 +253,21 @@ public final class HostBridgeServer {
             out.put("clients", clients);
             out.put("settled_rules", settledRegistry != null ? settledRegistry.getRuleCount() : 0);
             out.put("settled_skipped", settledRegistry != null ? settledRegistry.getSuppressedCount() : 0L);
+            out.put("auth_hosts", authVault != null ? authVault.getHostCount() : 0);
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private JSONObject handleAuthSnapshot() {
+        if (authVault == null) {
+            return errorJson("auth-vault-unavailable");
+        }
+        authVault.flushNow();
+        JSONObject out = new JSONObject();
+        try {
+            out.put("ok", true);
+            out.put("snapshot", authVault.toSnapshotJson());
         } catch (Throwable ignored) {
         }
         return out;
@@ -262,6 +294,7 @@ public final class HostBridgeServer {
 
         ProtocolRequest protoReq = buildProtocolRequest(reqJson);
         ProtocolResponse protoResp;
+        long beforeObs = authVault != null ? authVault.getObserveCount() : 0L;
         CaptureObservationScope.enter();
         try {
             protoResp = executor.execute(protoReq, registry, runtimeContext);
@@ -269,6 +302,19 @@ public final class HostBridgeServer {
             protoResp = ProtocolResponse.failure("host-bridge", t.getClass().getSimpleName() + ": " + t.getMessage(), 0L);
         } finally {
             CaptureObservationScope.exit();
+        }
+
+        if (authVault != null) {
+            try {
+                boolean interceptorObserved = authVault.getObserveCount() > beforeObs;
+                authVault.observe(
+                        protoReq.url,
+                        interceptorObserved ? null : protoReq.headers,
+                        protoResp.headers
+                );
+                authVault.flushNow();
+            } catch (Throwable ignored) {
+            }
         }
 
         JSONObject respObj = new JSONObject();

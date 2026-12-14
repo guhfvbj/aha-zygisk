@@ -12,3 +12,5 @@ dist/
 
 __pycache__/
 *.pyc
+
+webui-src/node_modules/

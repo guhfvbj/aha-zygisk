@@ -66,49 +66,65 @@ class WebUiStaticAssetsTest(unittest.TestCase):
         style_css = (WEBROOT_DIR / "style.css").read_text(encoding="utf-8")
         app_js = (WEBROOT_DIR / "app.js").read_text(encoding="utf-8")
 
-        # Offline self-contained: no external CDN URLs in script/link tags
-        self.assertIsNone(re.search(r'<(?:script|link)\b[^>]+(?:src|href)\s*=\s*["\']https?://', index_html, re.I))
-        # SukiSU / KernelSU Material You colors + insets stylesheets & safe area viewport
-        self.assertIn('href="/internal/colors.css"', index_html)
-        self.assertIn('href="/internal/insets.css"', index_html)
-        self.assertIn("viewport-fit=cover", index_html)
-        for tab_id in ("tab-status", "tab-scope", "tab-captures", "tab-tools", "tab-logs"):
-            self.assertIn(f'id="{tab_id}"', index_html)
-        self.assertIn('id="recordModal"', index_html)
-        self.assertIn('id="toolModal"', index_html)
-        self.assertIn('id="confirmModal"', index_html)
-        self.assertIn('id="btnSyncSettled"', index_html)
-        self.assertIn('id="btnExpandAllTools"', index_html)
-        self.assertIn('id="btnCollapseAllTools"', index_html)
+        # The manager loads a classic script from a file or custom scheme.
+        self.assertEqual({"index.html", "style.css", "app.js"}, {p.name for p in WEBROOT_DIR.iterdir()})
+        self.assertIn('name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover"', index_html)
+        self.assertIn('name="color-scheme" content="light dark"', index_html)
+        self.assertEqual(["/internal/colors.css", "/internal/insets.css", "./style.css"],
+                         re.findall(r'<link rel="stylesheet" href="([^"]+)">', index_html))
+        self.assertEqual(['<script defer src="./app.js">'], re.findall(r'<script\b[^>]*>', index_html, re.I))
+        self.assertNotRegex(index_html + style_css, r'(?i)https?://|@import|(?:src|href)=["\x27]//')
+        # Vue uses W3C namespace identifiers to create SVG and MathML elements.
+        self.assertNotRegex(app_js, r'https?://(?!www\.w3\.org/(?:2000/svg|1999/xlink|1998/Math/MathML))')
+        self.assertNotRegex(app_js, r'\b(?:import|fetch)\s*\(|\bXMLHttpRequest\b')
+        self.assertRegex(app_js, r'^\(function\(\)\s*\{')
+        self.assertIn('id="app"', index_html)
 
-        # CSS pinned viewport-locked shell + safe areas + Material You token inheritance + 5-tab nav + app icons
-        self.assertIn("position: fixed;", style_css)
-        self.assertIn("env(safe-area-inset-top", style_css)
-        self.assertIn("env(safe-area-inset-bottom", style_css)
-        self.assertIn("--window-inset-top", style_css)
-        self.assertIn("--window-inset-bottom", style_css)
-        self.assertIn("repeat(5,", style_css)
-        self.assertIn(".app-icon-wrap", style_css)
-        self.assertIn(".app-icon-img", style_css)
-        for token in ("--primary", "--onPrimary", "--surface", "--surfaceContainer", "--onSurface", "--outlineVariant", "--error"):
+        # Inspect the compiled target list. Logs belong to overview, outside the bar.
+        targets = re.findall(r'\{id:"([^"]+)",label:"([^"]+)"\}', app_js)
+        self.assertEqual([("status", "概览"), ("scope", "作用域"), ("captures", "捕获"), ("tools", "工具")], targets)
+        self.assertIn("data-tab-target", app_js)
+        for label in ('["运行","日志"]', '["应用","配置文件"]', "运行诊断", "Logcat", "加载演示数据"):
+            self.assertIn(label, app_js)
+        for component in ("Card", "Switch", "Button", "IconButton", "SearchBar", "TabRow", "SmallTitle",
+                          "Divider", "BottomSheet", "Dialog", "ProgressIndicator", "Input"):
+            self.assertIn("Miuix" + component, app_js)
+        for token in ("--primary", "--onPrimary", "--surface", "--surfaceContainer", "--onSurface",
+                      "--outlineVariant", "--error", "--m-color-primary", ".m-theme-dark",
+                      "--window-inset-top", "--window-inset-bottom", "env(safe-area-inset-top",
+                      "env(safe-area-inset-bottom", ".app-icon", "prefers-color-scheme:dark",
+                      "prefers-reduced-motion:reduce", "@keyframes shimmer", "grid-template-rows:0fr",
+                      "grid-template-rows:1fr", ".forward-enter-from", ".back-enter-from"):
             self.assertIn(token, style_css)
-        self.assertIn("prefers-color-scheme: dark", style_css)
+        def declarations(selector):
+            match = re.search(re.escape(selector) + r'\{([^}]+)\}', style_css)
+            self.assertIsNotNone(match, f"Missing CSS for {selector}")
+            return match.group(1)
 
-        # JS dual-mode bridge + native package info & icons + per-app tools + Base64 + toast + non-WebUI notice
-        self.assertIn("window.ksu", app_js)
-        self.assertIn("window.kernelsu", app_js)
-        self.assertIn("bridge.exec(cmd, '{}', cbName)", app_js)
-        self.assertIn("bridge.exec(cmd)", app_js)
-        self.assertIn("ksu.toast", app_js)
-        self.assertIn("getPackagesInfo", app_js)
-        self.assertIn("listPackages", app_js)
-        self.assertIn("ksu://icon/", app_js)
-        self.assertIn("parseToolFilesIntoAppGroups", app_js)
-        self.assertIn("toolsExpandedApps", app_js)
-        self.assertIn("data-toggle-tool-app", app_js)
-        self.assertIn("tool-item-compact", app_js)
-        self.assertIn("syncSettledFromUi", app_js)
-        self.assertIn("SukiSU Ultra", app_js)
+        bar = declarations(".floating-bar")
+        for rule in ("position:fixed", "left:20px", "right:20px", "max-width:400px", "height:64px",
+                     "bottom:calc(var(--inset-bottom) + 12px)", "padding:4px", "border-radius:9999px",
+                     "backdrop-filter:blur(24px) saturate(190%) brightness(1.04)", "-webkit-backdrop-filter:",
+                     "radial-gradient", "box-shadow:inset", "var(--nudge"):
+            self.assertIn(rule, bar)
+        self.assertIn("grid-template-columns:repeat(4,", style_css)
+        lens = declarations(".liquid-lens")
+        for rule in ("width:25%", "height:56px", "border-radius:9999px", "translate3d", "scale("):
+            self.assertIn(rule, lens)
+        self.assertIn(".pressed .liquid-lens", style_css)
+        for event in ("onPointerdown", "onPointermove", "onPointerup", "onPointercancel", "setPointerCapture"):
+            self.assertIn(event, app_js)
+
+        # Check both bridge call signatures without depending on minified local variable names.
+        self.assertRegex(app_js, r'([\w$]+)\.exec\(([\w$]+)\).{0,100}\1\.exec\(\2,"\{\}",[\w$]+\)')
+        for marker in ("window.ksu", "window.kernelsu", ".toast(", "ksu://icon/", "getPackagesInfo",
+                       "listPackages", "PROTOHUB_B64:", "atob(", "btoa(", "data-toggle-tool-app",
+                       "/data/adb/modules/protohub_zygisk/webui.sh"):
+            self.assertIn(marker, app_js)
+        for command in ("status", "scope-get", "scope-set", "packages", "restart", "captures",
+                        "capture-mode", "capture-tail", "capture-export", "capture-clear", "tools",
+                        "tool-delete", "sync-settled", "logs"):
+            self.assertIn(f'"{command}"', app_js)
 
         # action.sh must not use the grep -c ... || echo 0 double-zero pattern
         action_text = ACTION_SH.read_text(encoding="utf-8")

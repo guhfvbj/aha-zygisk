@@ -138,8 +138,8 @@ class WebUiStaticAssetsTest(unittest.TestCase):
         # Check both bridge call signatures without depending on minified local variable names.
         self.assertRegex(app_js, r'([\w$]+)\.exec\(([\w$]+)\).{0,100}\1\.exec\(\2,"\{\}",[\w$]+\)')
         for marker in ("window.ksu", "window.kernelsu", ".toast(", "ksu://icon/", "getPackagesInfo",
-                       "listPackages", "PROTOHUB_B64:", "atob(", "btoa(", "data-toggle-tool-app",
-                       "/data/adb/modules/protohub_zygisk/webui.sh"):
+                       "listPackages", "AHA_B64", "atob(", "btoa(", "data-toggle-tool-app",
+                       "/data/adb/modules/aha_zygisk/webui.sh"):
             self.assertIn(marker, app_js)
         for command in ("status", "scope-get", "scope-set", "packages", "restart", "captures",
                         "capture-mode", "capture-tail", "capture-export", "capture-clear", "tools",
@@ -148,7 +148,7 @@ class WebUiStaticAssetsTest(unittest.TestCase):
 
         # action.sh must not use the grep -c ... || echo 0 double-zero pattern
         action_text = ACTION_SH.read_text(encoding="utf-8")
-        self.assertNotIn("grep -c \"protohub_zygisk\" \"/proc/$PID/maps\" 2>/dev/null || echo 0", action_text)
+        self.assertNotIn("grep -c \"aha_zygisk\" \"/proc/$PID/maps\" 2>/dev/null || echo 0", action_text)
 
     def test_gradle_and_customize_packaging_and_hotsync_consistency(self) -> None:
         gradle_text = GRADLE_KTS.read_text(encoding="utf-8")
@@ -166,8 +166,8 @@ class WebUiStaticAssetsTest(unittest.TestCase):
         self.assertIn("webui.sh", customize_text)
         self.assertIn("webroot/index.html", customize_text)
         self.assertIn('set_perm "$MODPATH/webui.sh" 0 0 0755', customize_text)
-        self.assertIn("protohub_publish webui.sh 0755", customize_text)
-        self.assertIn("protohub_publish_webroot", customize_text)
+        self.assertIn("aha_publish webui.sh 0755", customize_text)
+        self.assertIn("aha_publish_webroot", customize_text)
 
 
 class WebUiBackendScriptTest(unittest.TestCase):
@@ -175,14 +175,14 @@ class WebUiBackendScriptTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.modules_root = self.root / "modules"
-        self.active_dir = self.modules_root / "protohub_zygisk"
-        self.update_dir = self.root / "modules_update" / "protohub_zygisk"
+        self.active_dir = self.modules_root / "aha_zygisk"
+        self.update_dir = self.root / "modules_update" / "aha_zygisk"
         self.sdcard_root = self.root / "sdcard"
         self.data_root = self.root / "data_data"
         self.proc1_data_root = self.root / "proc1_data_user_0"
         self.proc_root = self.root / "proc"
         self.tools_dir = self.active_dir / "tools"
-        self.sdcard_tools_dir = self.sdcard_root / "Download" / "ProtoHubTools"
+        self.sdcard_tools_dir = self.sdcard_root / "Download" / "AhaTools"
         self.fake_bin = self.root / "bin"
         self.am_log = self.root / "am_calls.log"
 
@@ -201,10 +201,10 @@ class WebUiBackendScriptTest(unittest.TestCase):
 
         # Module metadata & DEX fixture
         (self.active_dir / "module.prop").write_text(
-            "id=protohub_zygisk\nname=ProtoHub Zygisk Runtime\nversion=v0.2.0\nversionCode=2\n",
+            "id=aha_zygisk\nname=AHA Runtime\nversion=v0.2.0\nversionCode=2\n",
             encoding="utf-8",
         )
-        self.dex_bytes = b"dex\n039\x00" + b"PROTOHUB_MOCK_DEX" * 16
+        self.dex_bytes = b"dex\n039\x00" + b"AHA_MOCK_DEX" * 16
         (self.active_dir / "dex" / "classes.dex").write_bytes(self.dex_bytes)
         (self.active_dir / "scope.conf").write_text(
             "# Initial scope\ncom.example.shop\ncom.example.shop:worker\ncom.demo.idle\n",
@@ -221,7 +221,7 @@ class WebUiBackendScriptTest(unittest.TestCase):
         # Fake action.sh inside active_dir
         _write_executable(
             self.active_dir / "action.sh",
-            "#!/bin/sh\necho 'ProtoHub Zygisk Runtime'\necho 'Active version  v0.2.0'\n",
+            "#!/bin/sh\necho 'AHA Runtime'\necho 'Active version  v0.2.0'\n",
         )
 
         # Fake /proc/<pid>/maps fixtures
@@ -232,7 +232,7 @@ class WebUiBackendScriptTest(unittest.TestCase):
         )
         (self.proc_root / "1002").mkdir()
         (self.proc_root / "1002" / "maps").write_text(
-            "71000000-71020000 r-xp 00000000 00:00 0 /data/adb/modules/protohub_zygisk/zygisk/arm64-v8a.so\n",
+            "71000000-71020000 r-xp 00000000 00:00 0 /data/adb/modules/aha_zygisk/zygisk/arm64-v8a.so\n",
             encoding="utf-8",
         )
 
@@ -283,8 +283,8 @@ exit 0
         _write_executable(
             self.fake_bin / "logcat",
             """#!/bin/sh
-echo '12-13 16:40:01.102 I/ProtoHubZygisk(1001): Java runtime handed off for "com.example.shop"'
-echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
+echo '12-13 16:40:01.102 I/AhaRuntime(1001): Java runtime handed off for "com.example.shop"'
+echo '12-13 16:40:02.200 W/AhaRuntime(1001): Slow probe rescan \\ retry=1'
 """,
         )
 
@@ -294,15 +294,15 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
     def _run_webui(self, *args: str) -> tuple[int, dict]:
         env = os.environ.copy()
         env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
-        env["PROTOHUB_MODULES_ROOT"] = str(self.modules_root)
-        env["PROTOHUB_ACTIVE_DIR"] = str(self.active_dir)
-        env["PROTOHUB_UPDATE_DIR"] = str(self.update_dir)
-        env["PROTOHUB_SDCARD_ROOT"] = str(self.sdcard_root)
-        env["PROTOHUB_DATA_ROOT"] = str(self.data_root)
-        env["PROTOHUB_PROC1_DATA_ROOT"] = str(self.proc1_data_root)
-        env["PROTOHUB_PROC_ROOT"] = str(self.proc_root)
-        env["PROTOHUB_TOOLS_DIR"] = str(self.tools_dir)
-        env["PROTOHUB_SDCARD_TOOLS_DIR"] = str(self.sdcard_tools_dir)
+        env["AHA_MODULES_ROOT"] = str(self.modules_root)
+        env["AHA_ACTIVE_DIR"] = str(self.active_dir)
+        env["AHA_UPDATE_DIR"] = str(self.update_dir)
+        env["AHA_SDCARD_ROOT"] = str(self.sdcard_root)
+        env["AHA_DATA_ROOT"] = str(self.data_root)
+        env["AHA_PROC1_DATA_ROOT"] = str(self.proc1_data_root)
+        env["AHA_PROC_ROOT"] = str(self.proc_root)
+        env["AHA_TOOLS_DIR"] = str(self.tools_dir)
+        env["AHA_SDCARD_TOOLS_DIR"] = str(self.sdcard_tools_dir)
 
         proc = subprocess.run(
             ["sh", str(WEBUI_SH), *args],
@@ -431,8 +431,8 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
             self.assertFalse(err["ok"])
 
     def test_captures_scan_tail_export_and_clear(self) -> None:
-        ext_dir = self.sdcard_root / "Android" / "data" / "com.example.shop" / "files" / "protohub_captures"
-        int_dir = self.data_root / "com.example.shop" / "files" / "protohub_captures"
+        ext_dir = self.sdcard_root / "Android" / "data" / "com.example.shop" / "files" / "aha_captures"
+        int_dir = self.data_root / "com.example.shop" / "files" / "aha_captures"
         ext_dir.mkdir(parents=True, exist_ok=True)
         int_dir.mkdir(parents=True, exist_ok=True)
 
@@ -449,7 +449,7 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         shard2.write_text(rec1 + "\n" + rec2 + "\n{incomplete tail\n", encoding="utf-8")
         int_shard.write_text(rec1 + "\n", encoding="utf-8")
         idx_file.write_text(
-            "# protohub.captured_index.v1\n"
+            "# aha.captured_index.v1\n"
             "# app_version_code=100\n"
             "GET api.example.com/v1/feed\t1\t1\t1700000000000\tfp1\n"
             "POST api.example.com/v1/order\t0\t0\t1700000000500\t\n"
@@ -528,7 +528,7 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         self.assertEqual(0, rc)
         self.assertEqual(80, logs["lines_requested"])
         self.assertIn('Java runtime handed off for "com.example.shop"', logs["logcat"])
-        self.assertIn("ProtoHub Zygisk Runtime", logs["diagnostics"])
+        self.assertIn("AHA Runtime", logs["diagnostics"])
 
         rc, bad = self._run_webui("unknown-cmd")
         self.assertNotEqual(0, rc)
@@ -536,8 +536,8 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
 
     def test_captures_fallback_to_proc1_namespace_dir(self) -> None:
         # Simulate Android 14+ mount namespace where /data/data/<pkg> is missing but
-        # /proc/1/root/data/user/0/<pkg>/files/protohub_captures is visible.
-        ns_dir = self.proc1_data_root / "com.demo.idle" / "files" / "protohub_captures"
+        # /proc/1/root/data/user/0/<pkg>/files/aha_captures is visible.
+        ns_dir = self.proc1_data_root / "com.demo.idle" / "files" / "aha_captures"
         ns_dir.mkdir(parents=True, exist_ok=True)
         ns_shard = ns_dir / "capture-1700000009000-0001.jsonl"
         rec = json.dumps({"method": "GET", "status_code": 200, "normalized_path": "/v1/ns"})
@@ -565,7 +565,7 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
 
     def test_tools_registry_scan_and_safe_delete(self) -> None:
         draft_v1 = {
-            "schema_version": "protohub.contract.draft.v1",
+            "schema_version": "aha.contract.draft.v1",
             "apps": [
                 {
                     "package_name": "com.example.shop",
@@ -594,7 +594,7 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         self.assertEqual("module", files_by_name["com.example.shop.json"]["source"])
         self.assertEqual("adb", files_by_name["com.demo.idle.json"]["source"])
         decoded_shop = json.loads(base64.b64decode(files_by_name["com.example.shop.json"]["content_b64"]).decode("utf-8"))
-        self.assertEqual("protohub.contract.draft.v1", decoded_shop["schema_version"])
+        self.assertEqual("aha.contract.draft.v1", decoded_shop["schema_version"])
 
         # Reject invalid source, path traversal, dotfiles, non-json
         for src, name in (
@@ -659,7 +659,7 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         self.assertIn("GET api.shop.example/v1/banner", lines)
 
         # 3. bridge-info reports live .bridge_endpoint without exposing token
-        cap_dir = self.sdcard_root / "Android" / "data" / "com.example.shop" / "files" / "protohub_captures"
+        cap_dir = self.sdcard_root / "Android" / "data" / "com.example.shop" / "files" / "aha_captures"
         (cap_dir / ".bridge_endpoint").write_text(
             json.dumps({"port": 45123, "token": "secret1234", "pid": 1001}),
             encoding="utf-8",
@@ -678,7 +678,7 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
     def test_wake_headless_stop_headless_and_sync_settled_perms(self) -> None:
         # Mock dumpsys, content, cmd, chcon, and extend pidof/am for headless wakeup testing
         wake_log = self.root / "wake.log"
-        cap_dir = self.sdcard_root / "Android" / "data" / "com.demo.idle" / "files" / "protohub_captures"
+        cap_dir = self.sdcard_root / "Android" / "data" / "com.demo.idle" / "files" / "aha_captures"
         cap_dir.mkdir(parents=True, exist_ok=True)
         (self.proc_root / "2020").mkdir(parents=True, exist_ok=True)
 
@@ -749,10 +749,10 @@ exit 0
         self.assertTrue(bc["ok"])
         self.assertEqual("broadcast", bc["method"])
         self.assertEqual("", bc["authority"])
-        self.assertIn("broadcast -p com.demo.extra -a com.protohub.zygisk.HEADLESS_WAKE", self.am_log.read_text(encoding="utf-8"))
+        self.assertIn("broadcast -p com.demo.extra -a com.aha.zygisk.HEADLESS_WAKE", self.am_log.read_text(encoding="utf-8"))
 
         # 4. Already running package with live bridge returns method=already_running without waking
-        shop_cap = self.sdcard_root / "Android" / "data" / "com.example.shop" / "files" / "protohub_captures"
+        shop_cap = self.sdcard_root / "Android" / "data" / "com.example.shop" / "files" / "aha_captures"
         shop_cap.mkdir(parents=True, exist_ok=True)
         (shop_cap / ".bridge_endpoint").write_text(
             json.dumps({"port": 45123, "token": "secret1234", "pid": 1001}),
@@ -806,7 +806,7 @@ exit 0
 
     def test_capture_policy_and_capture_index_subcommands(self) -> None:
         pkg = "com.example.shop"
-        cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+        cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "aha_captures"
         cap_dir.mkdir(parents=True, exist_ok=True)
 
         # 1. Default capture-policy show
@@ -850,7 +850,7 @@ exit 0
         # 3. capture-index list (v2 with COMPLETE + PARTIAL), lock, targeted reset, full reset
         idx_file = cap_dir / "captured_endpoints.idx"
         idx_file.write_text(
-            "# protohub.captured_index.v2\n"
+            "# aha.captured_index.v2\n"
             "# app_version_code=200\n"
             "GET api.shop.test/v1/feed\t2\t640\t2\t1797250000000\tfp1\tlastItem,page\t0\n"
             "GET api.shop.test/v1/search\t1\t140\t1\t1797250001000\t-\tq\t0\n",
@@ -982,7 +982,7 @@ exit 0
         # discover_main_provider_authority returns tv.danmaku.bili.androidx-startup and triggers
         # `content call --uri content://tv.danmaku.bili.androidx-startup/ --method ping`.
         unfreeze_log = self.root / "bili_unfreeze.log"
-        cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+        cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "aha_captures"
         cap_dir.mkdir(parents=True, exist_ok=True)
         (self.proc_root / "3030").mkdir(parents=True, exist_ok=True)
         (cap_dir / ".bridge_endpoint").write_text(

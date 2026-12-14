@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline NDJSON (.jsonl) traffic distiller for ProtoHub Zygisk captures.
+"""AHA Distiller — Offline NDJSON (.jsonl) traffic distiller for AHA Runtime captures.
 
 Reads raw NDJSON capture files emitted by RotatingNdjsonWriter, aggregates requests by
 (package_name, endpoint_key), infers parameter roles (required / optional / constant /
@@ -79,7 +79,7 @@ def _slugify_tool_name(package_name: str, method: str, normalized_path: str) -> 
     path_clean = re.sub(r"\{[^}]+\}", "by_id", normalized_path or "root")
     tokens = re.findall(r"[a-zA-Z0-9]+", f"{pkg_part}_{method.lower()}_{path_clean}")
     slug = "_".join(t.lower() for t in tokens if t)
-    return slug[:64] or "protohub_tool"
+    return slug[:64] or "aha_tool"
 
 
 class SchemaNode:
@@ -460,7 +460,7 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         app_entry["endpoint_count"] = len(app_entry["endpoints"])
 
     return {
-        "schema_version": "protohub.contract.draft.v1",
+        "schema_version": "aha.contract.draft.v1",
         "total_records_processed": total_records,
         "app_count": len(apps_output),
         "apps": list(apps_output.values()),
@@ -497,7 +497,7 @@ def load_ndjson_paths(paths: Iterable[Path]) -> Tuple[List[Dict[str, Any]], int]
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Distill ProtoHub NDJSON (.jsonl) raw traffic captures into declarative protocol contract drafts."
+        description="AHA Distiller — Distill AHA NDJSON (.jsonl) raw traffic captures into declarative protocol contract drafts."
     )
     parser.add_argument(
         "inputs",

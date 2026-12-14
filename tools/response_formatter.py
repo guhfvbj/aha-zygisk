@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Declarative response formatting and projection engine for ProtoHub contracts.
+"""Declarative response formatting and projection engine for AHA contracts.
 
 Zero external dependencies (Python 3 standard library only). Supports:
   1. Legacy/compact ``response_projection`` path lists (e.g. ``["data[].id", "data[].title"]``),

@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <string.h>
 
-namespace protohub {
+namespace aha {
 
 constexpr size_t kMaxProcessNameLen = 255;
 constexpr size_t kMaxScopeBytes = 64 * 1024;
@@ -76,4 +76,4 @@ inline bool parseScope(char *buf, size_t len, const char **entries, size_t &coun
     return true;
 }
 
-} // namespace protohub
+} // namespace aha

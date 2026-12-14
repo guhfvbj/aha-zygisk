@@ -1,12 +1,12 @@
-# 04. 宿主执行桥、离线蒸馏与 MCP 网关接入详尽规格
+# 04. AHA Bridge、AHA Distiller 与 AHA MCP 接入详尽规格
 
-本文档以仓库 `bridge/` 源码与进程外工具 [tools/distill_ndjson.py](../tools/distill_ndjson.py) 为依据，详细说明弱引用客户端注册表、声明式协议执行底座、离线 NDJSON 契约蒸馏规则、进程外 MCP 统一网关协作边界以及新增协议栈扩展指南。
+本文档以 **AHA Bridge**（`bridge/`）源码、**AHA Distiller**（[tools/distill_ndjson.py](../tools/distill_ndjson.py)）、**`aha` CLI**（[tools/aha_cli.py](../tools/aha_cli.py)）、**AHA MCP**（[tools/aha_mcp.py](../tools/aha_mcp.py)）以及响应格式化与样本存储模块为依据，详细说明弱引用客户端注册表、声明式协议执行底座、离线 NDJSON 契约蒸馏规则、进程外 CLI / MCP 协同与新增协议栈扩展指南。
 
 ---
 
 ## 1. 弱引用客户端注册表（`HostClientRegistry`）
 
-源码：[HostClientRegistry.java](../app/src/main/java/com/protohub/zygisk/bridge/HostClientRegistry.java)
+源码：[HostClientRegistry.java](../app/src/main/java/com/aha/zygisk/bridge/HostClientRegistry.java)
 
 `HostClientRegistry` 统一管理端侧探测器发现的宿主存活网络客户端，严格遵守以下约束：
 - **枚举类型（`ClientType`）**：`OKHTTP`、`RETROFIT`、`MTOP`、`TTNET`、`HTTPGROUP`、`CUSTOM`。
@@ -15,19 +15,19 @@
 
 ---
 
-## 2. 宿主内声明式协议执行桥（`bridge/`）
+## 2. 宿主内声明式协议执行桥（AHA Bridge / `bridge/`）
 
 ### 2.1 请求与响应契约
-- **`ProtocolRequest`**（[ProtocolRequest.java](../app/src/main/java/com/protohub/zygisk/bridge/ProtocolRequest.java)）：不可变声明式调用描述，同时覆盖 REST/HTTP 风格与 RPC 风格协议栈：
+- **`ProtocolRequest`**（[ProtocolRequest.java](../app/src/main/java/com/aha/zygisk/bridge/ProtocolRequest.java)）：不可变声明式调用描述，同时覆盖 REST/HTTP 风格与 RPC 风格协议栈：
   - 路由字段：`preferredClient`（默认 `ClientType.OKHTTP`）、`clientTag`（可选，为空取主客户端）
   - HTTP 字段：`method`（默认 `"GET"`）、`url`、`headers`、`queryParams`、`contentType`（默认 `"application/json; charset=utf-8"`）、`body`
   - RPC 字段：`apiName`、`apiVersion`（默认 `"1.0"`）、`needEcode`（默认 `false`）、`needSession`（默认 `false`）
   - 控制字段：`timeoutMs`（默认 `15000`）
-- **`ProtocolResponse`**（[ProtocolResponse.java](../app/src/main/java/com/protohub/zygisk/bridge/ProtocolResponse.java)）：统一结构化返回对象，包含 `success`、`statusCode`、`retCode`、`retMessage`、`headers`、`body`、`durationMs`、`error`、`executedBy`。
-- **`HostProtocolExecutor` & `CompositeProtocolExecutor`**（[HostProtocolExecutor.java](../app/src/main/java/com/protohub/zygisk/bridge/HostProtocolExecutor.java)、[CompositeProtocolExecutor.java](../app/src/main/java/com/protohub/zygisk/bridge/CompositeProtocolExecutor.java)）：`CompositeProtocolExecutor` 默认内置 `OkHttpProtocolExecutor` 与 `MtopProtocolExecutor`，并通过 `registerExecutor(HostProtocolExecutor)` 支持动态扩展。
+- **`ProtocolResponse`**（[ProtocolResponse.java](../app/src/main/java/com/aha/zygisk/bridge/ProtocolResponse.java)）：统一结构化返回对象，包含 `success`、`statusCode`、`retCode`、`retMessage`、`headers`、`body`、`durationMs`、`error`、`executedBy`。
+- **`HostProtocolExecutor` & `CompositeProtocolExecutor`**（[HostProtocolExecutor.java](../app/src/main/java/com/aha/zygisk/bridge/HostProtocolExecutor.java)、[CompositeProtocolExecutor.java](../app/src/main/java/com/aha/zygisk/bridge/CompositeProtocolExecutor.java)）：`CompositeProtocolExecutor` 默认内置 `OkHttpProtocolExecutor` 与 `MtopProtocolExecutor`，并通过 `registerExecutor(HostProtocolExecutor)` 支持动态扩展。
 
 ### 2.2 `OkHttpProtocolExecutor` 反射执行细节
-源码：[OkHttpProtocolExecutor.java](../app/src/main/java/com/protohub/zygisk/bridge/OkHttpProtocolExecutor.java)
+源码：[OkHttpProtocolExecutor.java](../app/src/main/java/com/aha/zygisk/bridge/OkHttpProtocolExecutor.java)
 
 1. 按 `clientTag` 从 `HostClientRegistry` 获取存活的 `OkHttpClient`；基于客户端自身的 `ClassLoader` 与包前缀解析同包类或标准 `okhttp3.*`（`Request`、`Request$Builder`、`RequestBody`、`MediaType`），天然兼容阴影打包与测试替身。
 2. 将 `queryParams` URL 编码后拼入 `url`，写入全部 `headers`（优先 `header(k, v)`，回退 `addHeader(k, v)`）。
@@ -35,7 +35,7 @@
 4. 通过 `client.newCall(okRequest).execute()` 同步执行并提取 `code`、`headers`、`body().string()`，`finally` 块中无条件静默关闭 `response.close()` 防止连接池泄漏。
 
 ### 2.3 `MtopProtocolExecutor` 反射执行细节
-源码：[MtopProtocolExecutor.java](../app/src/main/java/com/protohub/zygisk/bridge/MtopProtocolExecutor.java)
+源码：[MtopProtocolExecutor.java](../app/src/main/java/com/aha/zygisk/bridge/MtopProtocolExecutor.java)
 
 1. 校验 `request.apiName` 非空并获取存活的 `Mtop` 实例。
 2. 反射构造 `mtopsdk.mtop.domain.MtopRequest`（或同包测试类），依次注入 `setApiName`、`setVersion`、`setNeedEcode`、`setNeedSession`、`setData`。
@@ -44,7 +44,7 @@
 
 ---
 
-## 3. 离线 NDJSON 协议蒸馏工具（`tools/distill_ndjson.py`）
+## 3. AHA Distiller — 离线 NDJSON 协议蒸馏引擎（`tools/distill_ndjson.py`）
 
 源码：[tools/distill_ndjson.py](../tools/distill_ndjson.py)（仅使用 Python 3 标准库，无第三方依赖）
 
@@ -52,13 +52,13 @@
 
 ```bash
 # 读取单个文件或目录（自动递归加载所有 *.jsonl，跳过损坏行并计数）
-python3 tools/distill_ndjson.py /path/to/protohub_captures/
+python3 tools/distill_ndjson.py /path/to/aha_captures/
 
 # 导出格式化 JSON 契约草案文件
-python3 tools/distill_ndjson.py /path/to/protohub_captures/ -o /path/to/draft_contracts.json
+python3 tools/distill_ndjson.py /path/to/aha_captures/ -o /path/to/draft_contracts.json
 
 # 输出紧凑单行 JSON（便于管道对接 AI 或网关）
-python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/to/draft.json
+python3 tools/distill_ndjson.py /path/to/aha_captures/ --compact -o /path/to/draft.json
 ```
 
 ### 3.2 确定性归约与推断规则
@@ -77,7 +77,7 @@ python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/t
 
 ```json
 {
-  "schema_version": "protohub.contract.draft.v1",
+  "schema_version": "aha.contract.draft.v1",
   "total_records_processed": 12,
   "malformed_lines_skipped": 0,
   "app_count": 1,
@@ -129,69 +129,71 @@ python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/t
 
 ---
 
-## 4. 宿主本地 RPC 桥、已沉淀去重与进程外 CLI / MCP 接入
+## 4. 宿主本地 RPC 桥、已沉淀去重与 `aha` CLI / AHA MCP 接入
 
 宿主进程内不运行任何大模型客户端或对外暴露端口，全部协议控制与 AI 消费均由进程外纯标准库工具协同完成：
 
 ### 4.1 宿主本地回环执行桥（`HostBridgeServer`）
-源码：[HostBridgeServer.java](../app/src/main/java/com/protohub/zygisk/bridge/HostBridgeServer.java)
+源码：[HostBridgeServer.java](../app/src/main/java/com/aha/zygisk/bridge/HostBridgeServer.java)
 
 - 随 `TrafficProbePlugin.onAttach()` 在 `127.0.0.1:0`（仅回环、临时端口、严格 Fail-Open）拉起，将 `{"port","token","pid","package","started_at_ms"}` 原子写入 `<captureDir>/.bridge_endpoint`（`token` 为 32 位十六进制 `SecureRandom` 随机鉴权口令，逐请求恒定时间校验）。
 - 支持行分隔 JSON-RPC 动作：`ping`（含 `capture_mode`、`dedup_mode`、`upgrade_on_new_params`、`policy_include_count`/`policy_exclude_count`/`policy_skipped`、`captured_index_complete`/`captured_index_partial`/`captured_index_skipped`、`jsse_passthrough`、`jsse_early_body_skips`）、`reload_settled`（热重载 `settled_endpoints.txt`、`capture_policy.conf` 与 `captured_endpoints.idx` 并实时切换 JSSE 透传/仅头态）、`reload_policy`、`reset_captured_index`（支持可选 `endpoint_key` 精准重置单条或清空全部）、`lock_captured_endpoint`、`auth_snapshot`、`execute`（在 `CaptureObservationScope` 作用域内经 `CompositeProtocolExecutor` 复用宿主活客户端实时签名执行，绝不触发二次自采集，且自动将新签名请求头与响应 `Set-Cookie` 同步刷盘至 `AuthSnapshotVault`）。
 
 ### 4.2 跨重启单调完整度去重、采集策略过滤、省电 `auth_only` 与被动鉴权快照
-源码：[CapturedEndpointIndex.java](../app/src/main/java/com/protohub/zygisk/capture/CapturedEndpointIndex.java)、[CapturePolicyRegistry.java](../app/src/main/java/com/protohub/zygisk/capture/CapturePolicyRegistry.java)、[SettledEndpointRegistry.java](../app/src/main/java/com/protohub/zygisk/capture/SettledEndpointRegistry.java)、[AuthSnapshotVault.java](../app/src/main/java/com/protohub/zygisk/capture/AuthSnapshotVault.java)
+源码：[CapturedEndpointIndex.java](../app/src/main/java/com/aha/zygisk/capture/CapturedEndpointIndex.java)、[CapturePolicyRegistry.java](../app/src/main/java/com/aha/zygisk/capture/CapturePolicyRegistry.java)、[SettledEndpointRegistry.java](../app/src/main/java/com/aha/zygisk/capture/SettledEndpointRegistry.java)、[AuthSnapshotVault.java](../app/src/main/java/com/aha/zygisk/capture/AuthSnapshotVault.java)
 
 - **严格过滤优先级**：`settled_endpoints.txt`（已沉淀工具或 `auth_only` 最高优先级，永不复抓） > `capture_policy.conf`（`exclude` 黑名单 / `include` 白名单） > `captured_endpoints.idx`（跨重启完整度去重） > `TrafficNoiseFilter`（静态资源/埋点噪声）。前三层命中跳过时仍执行 `observeAuthHeaders(...)` 保鲜 `auth_snapshot.json`。
 - **`CapturedEndpointIndex`（`captured_endpoints.idx` v2 单调完整度去重）**：按归一化端点键（`METHOD host/normalized_path`，上限 512 条，2s 防抖原子落盘，兼容读取 v1）记录完整度分级（`INCOMPLETE=0 < PARTIAL=1 < COMPLETE=2`）、丰富度评分（`0..1000`）、已观测参数键集合与手动锁标记：
   - 空数组 `{"data":[]}`、`data:null`、业务错误信封（非 0/200 `status`/`code` 且含 `message`）或极空对象判为 `PARTIAL`（不锁死，不阻塞下次重采）；非空 JSON 列表/实质对象、`204` 或 64 KiB 截断大响应判为 `COMPLETE`；
-  - **单调升级、绝不降级**：`PARTIAL -> COMPLETE`（或 `COMPLETE` 且出现新查询/JSON 参数键）触发 `ACCEPT_COMPLETENESS_UPGRADE` 绕过采样配额强制落盘并合并参数键；一旦 `COMPLETE`，后续空列表或 500/错误直接丢弃且绝不覆盖/降级；已 `COMPLETE` 且无新参数键的请求在读正文/解压前即 O(1) 短路跳过；
-  - 冷启动时若分片已清空则自动清理过期索引；若索引缺失但已有分片则 2 MiB 有界单调补种；可通过 `protohub capture-index <pkg> list|reset [endpoint_key]|lock <endpoint_key>` 或 MCP `protohub_capture_policy` 在线精细控制。
-- **`CapturePolicyRegistry`（`capture_policy.conf` 每应用采集策略）**：支持 `dedup_mode=once_complete|off`、`upgrade_on_new_params=true|false` 以及 `include=`/`exclude=`（支持 `host`、`*.domain.com`、`host/prefix*`、`METHOD host/path`），通过 `protohub capture-policy <pkg> show|set|include|exclude|remove-rule|clear-rules` 免重启热生效。
-
+  - **单调升级、绝不降级**：`PARTIAL -> COMPLETE`（或 `COMPLETE` 且出现新查询/JSON 参数键）触发 `ACCEPT_COMPLETENESS_UPGRADE` 突破采样配额强制落盘并合并参数键；一旦 `COMPLETE`，后续空列表或 500/错误直接丢弃且绝不覆盖/降级；已 `COMPLETE` 且无新参数键的请求在读正文/解压前即 O(1) 短路跳过；
+  - 冷启动时若分片已清空则自动清理过期索引；若索引缺失但已有分片则 2 MiB 有界单调补种；可通过 `aha capture-index <pkg> list|reset [endpoint_key]|lock <endpoint_key>` 或 MCP `aha_capture_policy` 在线精细控制。
+- **`CapturePolicyRegistry`（`capture_policy.conf` 每应用采集策略）**：支持 `dedup_mode=once_complete|off`、`upgrade_on_new_params=true|false` 以及 `include=`/`exclude=`（支持 `host`、`*.domain.com`、`host/prefix*`、`METHOD host/path`），通过 `aha capture-policy <pkg> show|set|include|exclude|remove-rule|clear-rules` 免重启热生效。
 - **`SettledEndpointRegistry`**：从宿主可读的 `<captureDir>/settled_endpoints.txt` 加载已蒸馏端点（支持精确 `METHOD host/normalized_path`、`ANY host/path` 与前缀 `*`），支持三种模式：
   - `# mode=drop`（对外显示 `full`）：跳过已沉淀端点，继续采集未沉淀接口；
   - `# mode=auth_only`（省电·仅保鲜认证）：跳过全部正文克隆、解压与 `.jsonl` 落盘，仅保持 `AuthSnapshotVault` 头级保鲜；若宿主已有高层客户端探测器（OkHttp/Retrofit/TTNet/MTOP），`JsseTlsNetworkProbe` 自动降为零开销原始套接字透传（新建连接直接返回未包装 delegate，存量连接单次 volatile 检查短路），并跳过冗余 Activity 恢复补扫；若宿主为纯 JSSE 栈，则切至仅解析请求/响应头的 `headers-only` 模式；
   - `# mode=errors_only`：仅记录非 2xx 错误以便漂移观测。
-  - 每次 `webui.sh sync-settled` 或 CLI `sync-settled` 均自动保留现有 `# mode=...` 指令并对齐 `/data/media/0/Android/data/<pkg>` 的 `UID:GID` 与 SELinux MCS 标签；可通过 WebUI「捕获」页、`protohub capture-mode <pkg> auth_only` 或 MCP `protohub_capture_mode` 随时免重启热切换。
+  - 每次 `webui.sh sync-settled` 或 CLI `sync-settled` 均自动保留现有 `# mode=...` 指令并对齐 `/data/media/0/Android/data/<pkg>` 的 `UID:GID` 与 SELinux MCS 标签；可通过 AHA Console「捕获」页、`aha capture-mode <pkg> auth_only` 或 MCP `aha_capture_mode` 随时免重启热切换。
 - **TLS 媒体/二进制/已沉淀流早丢弃**：`Http1StreamParser` 与 `Http2StreamParser` 在解析完请求/响应头后，对静态资源后缀、二进制/媒体 `Content-Type`（`image/*`、`video/*`、`audio/*`、`font/*`、`application/octet-stream`、`text/event-stream` 等）、已沉淀端点及 `headers-only` 流量立即置 `skipResponseBody=true`，零分配跳过正文缓冲与 gzip/deflate 解压。
-- **`AuthSnapshotVault`（`auth_snapshot.json`）**：在常规使用与宿主桥执行期间被动按域名记录鉴权/会话/设备/版本请求头，自动剥离逐跳传输头、合并响应 `Set-Cookie` 到 `cookies` 与 `Cookie`，并记录 `app_version_name`/`app_version_code`/`apk_mtime_ms`（应用升级后首个新请求自动替换旧版头）。即使已沉淀端点在 `CapturePipeline.shouldSkipRequest(...)` 跳过正文采集与落盘，探测器仍只读取请求/响应头并调用 `observeAuthHeaders(...)` 刷新快照（按主机新出现、指纹变更或间隔 ≥ 60s 且全局 2s 防抖节流写盘）。
+- **`AuthSnapshotVault`（`auth_snapshot.json`，schema `aha.auth_snapshot.v1`）**：在常规使用与宿主桥执行期间被动按域名记录鉴权/会话/设备/版本请求头与 `query_params`（如 `access_key`、`token`、`sid` 等），自动剥离逐跳传输头、合并响应 `Set-Cookie` 到 `cookies` 与 `Cookie`，并记录 `app_version_name`/`app_version_code`/`apk_mtime_ms`（应用升级后首个新请求自动替换旧版头）。即使已沉淀端点在 `CapturePipeline.shouldSkipRequest(...)` 跳过正文采集与落盘，探测器仍只读取请求/响应头并调用 `observeAuthHeaders(...)` 刷新快照（按主机新出现、指纹变更或间隔 ≥ 60s 且全局 2s 防抖节流写盘）。
 
-### 4.3 零 UI 无头唤醒、快照优先执行链与统一 CLI / MCP 服务端
-源码：[tools/response_formatter.py](../tools/response_formatter.py)、[tools/protohub_cli.py](../tools/protohub_cli.py)、[tools/protohub_mcp.py](../tools/protohub_mcp.py)、[tools/protohub](../tools/protohub)
+### 4.3 零 UI 无头唤醒、快照优先执行链、样本诊断与 `aha` CLI / AHA MCP
+源码：[tools/response_formatter.py](../tools/response_formatter.py)、[tools/response_sample_store.py](../tools/response_sample_store.py)、[tools/aha_cli.py](../tools/aha_cli.py)、[tools/aha_mcp.py](../tools/aha_mcp.py)、[tools/aha](../tools/aha)
 
-- **零 UI 无头进程唤醒（`webui.sh wake-headless` / `stop-headless`）**：不拉起任何 Activity 或虚拟屏幕，通过 `cmd deviceidle tempwhitelist` + 自动解析 `dumpsys package` 主进程 `ContentProvider` 权威名执行 `content query`（无 Provider 时回退显式广播）仅唤醒宿主主进程并等待 `HostBridgeServer` 就绪；调用结束后可由 `stop-headless` 立即 `am force-stop` 并清理 `.bridge_endpoint`。在 Linux chroot 环境下 `protohub_cli.py` 自动通过 `nsenter -t 1 -m -- /system/bin/sh` 桥接 Android 宿主命令。
+- **零 UI 无头进程唤醒（`webui.sh wake-headless` / `stop-headless`）**：不拉起任何 Activity 或虚拟屏幕，通过 `cmd deviceidle tempwhitelist` + 自动解析 `dumpsys package` 主进程 `ContentProvider` 权威名执行 `content query`（无 Provider 时回退显式广播 `com.aha.zygisk.HEADLESS_WAKE`）仅唤醒宿主主进程并等待 `HostBridgeServer` 就绪；调用结束后可由 `stop-headless` 立即 `am force-stop` 并清理 `.bridge_endpoint`。在 Linux chroot 环境下 `aha_cli.py` 自动通过 `nsenter -t 1 -m -- /system/bin/sh` 桥接 Android 宿主命令。
 - **快照优先 → 无头按需升级执行链（`--mode auto`）**：
-  - 契约支持可选 `auth_spec`（`tier`: `auto`/`snapshot_only`/`bridge_required`、`refresh_tool`、`auth_error_statuses`、`auth_error_body_keywords`、`stop_after_headless`）；
-  - 默认 `--mode auto` 优先零进程直接读取 `auth_snapshot.json` 进程外请求；若返回鉴权失败则先尝试 `refresh_tool` 进程外刷新；仍失效或声明 `bridge_required` 时，再自动复用活跃 `HostBridgeServer` 或执行 `wake-headless` 实时签名调用并刷新 `auth_snapshot.json`，随后按配置自动 `stop-headless`（可加 `--keep-alive` 保持存活）。
+  - 契约支持可选 `auth_spec`（`tier`: `auto`/`snapshot_only`/`bridge_required`、`auth_query_params`、`refresh_tool`、`auth_error_statuses`、`auth_error_codes`、`auth_error_body_keywords`、`stop_after_headless`）；
+  - 默认 `--mode auto` 优先零进程直接读取 `auth_snapshot.json` 进程外请求（按需注入快照头、Cookie 与 `auth_query_params`）；若返回鉴权失败则先尝试 `refresh_tool` 进程外刷新；仍失效或声明 `bridge_required` 时，再自动复用活跃 `HostBridgeServer` 或执行 `wake-headless` 实时签名调用并刷新 `auth_snapshot.json`，随后按配置自动 `stop-headless`（可加 `--keep-alive` 保持存活）。
 - **高吞吐连接池、可选 `transport` 策略与实测分页探测（`_HttpConnectionPool` + `probe-pagination`）**：
   - 进程外 HTTP 执行采用纯标准库线程安全 Keep-Alive 连接池（按 `(scheme, host, port)` 复用 TLS/TCP 连接，自动对断连旧套接字重试一次，支持 `gzip`/`deflate` 解压）。
   - 契约支持可选 `transport`（`keep_alive`、`max_concurrency`、`request_delay_ms`、`timeout_s`、`retry_on_429`）与 `pagination` 块（默认单页调用零侵入，多页为按需显式开启）：
     - `page_parallel`：适用于页码或偏移分页（`page_param` / `offset_param` + `limit_param`），按波次并行拉取（`max_concurrency` 默认 6、上限 12），遇 HTTP `429` 时自动退避并将并发减半重试（`rate_limited_retries` 计入遥测），按页序归并、按 `dedup_key` 跨页去重，空页或 0 新增页立即早停；
     - `cursor_sequential`：适用于游标链式信息流（如 `first_cursor_param`/`next_cursor_param` 配合 `first_item.id`/`last_item.id` 或响应体 `data.next_cursor`），在单条 Keep-Alive 连接上顺序推进并在游标缺失、重复或 0 新增时立即停止；
     - `none`：显式标记非分页接口（即使传入 `--pages > 1` 也仅执行 1 页并返回 `stopped_reason: "pagination_disabled_for_tool"`）；`distill_ndjson.py` 对观测到分页参数的端点默认生成 `strategy: "auto", verified: false` 的保守提示。
-  - **自动实测探测（`protohub probe-pagination` / MCP `protohub_probe_pagination`）**：针对任意新 App 工具运行 2–5 页实测基准，自动对比 `page_parallel`、`cursor_sequential` 与 429 降速顺序模式，按「零重复页与零 429 优先、吞吐与耗时其次」给出 `recommended_pagination` 与 `recommended_transport`，加 `--apply`（或 `apply=true`）一键落盘 `verified: true`；支持 `--disable` 直接锁定为 `strategy: "none"`。
+  - **自动实测探测（`aha probe-pagination` / MCP `aha_probe_pagination`）**：针对任意新 App 工具运行 2–5 页实测基准，自动对比 `page_parallel`、`cursor_sequential` 与 429 降速顺序模式，按「零重复页与零 429 优先、吞吐与耗时其次」给出 `recommended_pagination` 与 `recommended_transport`，加 `--apply`（或 `apply=true`）一键落盘 `verified: true`；支持 `--disable` 直接锁定为 `strategy: "none"`。
   - 多页合并结果统一经 `response_formatter.format_response()` 渲染（未显式传 `--max-items` 时自动按总页数放大裁剪预算，不截断已拉取页），并在返回体中输出 `pagination` 耗时与分统计。
+- **响应样本环形存储与离线格式化回归（`tools/response_sample_store.py`）**：默认存储于 `/data/adb/aha/call_samples`（可通过 `AHA_SAMPLES_DIR`、`AHA_SAVE_SAMPLES`、`AHA_MAX_SAMPLES_PER_TOOL` 等环境变量配置，默认每工具保留 10 条脱敏调用样本），支持 `aha samples list|inspect|test-format|clear` 与 MCP `aha_response_samples` 诊断全空字段、截断 URL 与未映射候选字段并离线验证新 `response_format` 后一键写回契约。
 - **声明式响应格式化（`response_formatter.py`）**：同时支持契约中的 `response_projection`（自动将平行 `data[].*` 路径归并为对象列表）与 Agent 可热迭代的 `response_format`（`mode`、`items_path`、`filter`、`fields`、`strip_html_fields`、`max_items`、`max_field_chars`、`markdown_template`），单次调用支持 `auto`/`projected`/`markdown`/`raw` 及 `max_items` 覆盖（`0` 表示不截断）。
-- **统一 CLI（`tools/protohub` / `tools/protohub_cli.py`）**：
+- **统一 `aha` CLI（`tools/aha` / `tools/aha_cli.py`）**：
   ```bash
-  python3 tools/protohub_cli.py status --json
-  python3 tools/protohub_cli.py auth-status --json
-  python3 tools/protohub_cli.py scope add com.coolapk.market --json
-  python3 tools/protohub_cli.py distill com.coolapk.market --install --sync-settled --json
-  python3 tools/protohub_cli.py probe-pagination coolapk_get_page_data_list --params '{"url":"/feed/hotList"}' --sample-pages 3 --apply --json
-  python3 tools/protohub_cli.py wake-headless com.coolapk.market --wait 6 --json
-  python3 tools/protohub_cli.py call coolapk_get_page_data_list --params '{"url":"/feed/hotList"}' --pages 5 --concurrency 5 --format markdown
-  python3 tools/protohub_cli.py tools refine-format coolapk_get_home_feed --pagination-json '{"strategy":"cursor_sequential","page_param":"page","first_cursor_param":"firstItem","next_cursor_param":"lastItem","first_cursor_from":"first_item.id","next_cursor_from":"last_item.id"}' --transport-json '{"keep_alive":true,"max_concurrency":1,"request_delay_ms":0,"retry_on_429":true}'
-  python3 tools/protohub_cli.py stop-headless com.coolapk.market --json
+  tools/aha status --json
+  tools/aha auth-status --json
+  tools/aha scope add com.coolapk.market --json
+  tools/aha distill com.coolapk.market --install --sync-settled --json
+  tools/aha probe-pagination coolapk_get_page_data_list --params '{"url":"/feed/hotList"}' --sample-pages 3 --apply --json
+  tools/aha wake-headless com.coolapk.market --wait 6 --json
+  tools/aha call coolapk_get_page_data_list --params '{"url":"/feed/hotList"}' --pages 5 --concurrency 5 --format markdown
+  tools/aha samples inspect coolapk_get_page_data_list --json
+  tools/aha fetch-media https://cdn.example.com/pic.jpg --out /tmp/pic.jpg --app com.coolapk.market
+  tools/aha tools refine-format coolapk_get_home_feed --pagination-json '{"strategy":"cursor_sequential","page_param":"page","first_cursor_param":"firstItem","next_cursor_param":"lastItem","first_cursor_from":"first_item.id","next_cursor_from":"last_item.id"}' --transport-json '{"keep_alive":true,"max_concurrency":1,"request_delay_ms":0,"retry_on_429":true}'
+  tools/aha stop-headless com.coolapk.market --json
   ```
-- **标准 MCP Stdio 服务端（`tools/protohub_mcp.py`）**：零第三方依赖，支持换行与 `Content-Length` 双帧，动态暴露 `protohub_*` 控制元工具（`protohub_status`、`protohub_scope_manage`、`protohub_captures_inspect`、`protohub_distill_app`、`protohub_contract_upsert`、`protohub_sync_settled`、`protohub_capture_mode`、`protohub_auth_status`、`protohub_headless_control`、`protohub_probe_pagination`、`protohub_call_tool`）以及契约目录中所有已沉淀 App 工具（支持 `_pages`、`_concurrency`、`_pagination_strategy`、`_mode`、`_keep_alive`、`_format`、`_max_items` 参数覆盖），可直接注册至 Eta / Claude / Codex：
+- **AHA MCP — 标准 MCP Stdio 服务端（`tools/aha_mcp.py`）**：零第三方依赖，`SERVER_NAME = "aha-mcp"`，支持换行与 `Content-Length` 双帧，动态暴露 `aha_*` 控制元工具（`aha_status`、`aha_scope_manage`、`aha_captures_inspect`、`aha_distill_app`、`aha_contract_upsert`、`aha_sync_settled`、`aha_capture_mode`、`aha_capture_policy`、`aha_auth_status`、`aha_headless_control`、`aha_probe_pagination`、`aha_response_samples`、`aha_call_tool`）以及契约目录中所有已沉淀 App 工具（支持 `_pages`、`_concurrency`、`_pagination_strategy`、`_mode`、`_keep_alive`、`_format`、`_max_items` 参数覆盖），可直接注册至 Eta / Claude / Codex：
   ```json
   {
     "mcpServers": {
-      "protohub": {
+      "aha": {
         "command": "python3",
-        "args": ["/workspace/projects/protohub-zygisk/tools/protohub_mcp.py"]
+        "args": ["/workspace/projects/aha-zygisk/tools/aha_mcp.py"]
       }
     }
   }
@@ -214,4 +216,4 @@ python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/t
 3. **注册至容器**：
    - 探测器调用 `trafficProbePlugin.registerProbe(new HttpGroupNetworkProbe())`；
    - 执行器调用 `trafficProbePlugin.getProtocolExecutor().registerExecutor(new HttpGroupProtocolExecutor())`；
-   - 在 `app/src/test/java/com/protohub/zygisk/` 补充纯 Java 模拟栈的离线 JUnit 4 单测。
+   - 在 `app/src/test/java/com/aha/zygisk/` 补充纯 Java 模拟栈的离线 JUnit 4 单测。

@@ -52,7 +52,7 @@ function sync() {
 }
 function copyCommand() {
   copy((tools.data?.agent_command || toolCommand) +
-    '\n# CLI: python3 tools/protohub_cli.py tools list --json\n# MCP: python3 tools/protohub_mcp.py')
+    '\n# CLI: python3 tools/aha_cli.py tools list --json\n# MCP: python3 tools/aha_mcp.py')
 }
 function remove(file, group) {
   confirm('删除契约', '文件内的工具将一并删除，无法撤销。', '确认删除', () =>

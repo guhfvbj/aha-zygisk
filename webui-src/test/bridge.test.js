@@ -8,7 +8,7 @@ const raw = JSON.stringify(payload)
 const base64 = encode(raw)
 
 test('decodes final stdout line, raw JSON and both Base64 formats', () => {
-  for (const line of [raw, base64, 'PROTOHUB_B64:' + base64]) {
+  for (const line of [raw, base64, 'AHA_B64:' + base64]) {
     assert.deepEqual(decodePayload('other output\r\n' + line + '\n'), payload)
   }
   assert.throws(() => decodePayload({ stdout: '', stderr: 'empty' }), /empty/)
@@ -20,7 +20,7 @@ test('three-argument bridge quotes each argument and cleans up the callback', as
   globalThis.window = {}
   const bridge = {
     exec(cmd, opts, callback) {
-      assert.equal(cmd, "sh '/data/adb/modules/protohub_zygisk/webui.sh' 'tool-delete' 'adb' 'a'\"'\"'b.json'")
+      assert.equal(cmd, "sh '/data/adb/modules/aha_zygisk/webui.sh' 'tool-delete' 'adb' 'a'\"'\"'b.json'")
       assert.equal(opts, '{}')
       queueMicrotask(() => window[callback](0, base64, ''))
     },

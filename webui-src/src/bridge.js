@@ -1,8 +1,8 @@
 import { decode, parsed } from './model.js'
 
-const script = '/data/adb/modules/protohub_zygisk/webui.sh'
-export const toolDirs = ['/data/adb/modules/protohub_zygisk/tools', '/data/adb/protohub/tools']
-export const toolCommand = 'PROTOHUB_RAW_JSON=1 sh ' + script + ' tools'
+const script = '/data/adb/modules/aha_zygisk/webui.sh'
+export const toolDirs = ['/data/adb/modules/aha_zygisk/tools', '/data/adb/aha/tools']
+export const toolCommand = 'AHA_RAW_JSON=1 sh ' + script + ' tools'
 const quote = value => "'" + String(value).replace(/'/g, "'\"'\"'") + "'"
 const hosts = () => [window.ksu, window.kernelsu].filter(Boolean)
 export const detectBridge = () => hosts().find(host => typeof host.exec === 'function')
@@ -13,7 +13,7 @@ export function decodePayload(result) {
   if (!line) throw new Error(stderr || '命令返回为空 (' + (errno ?? '?') + ')')
   let payload
   try {
-    payload = JSON.parse(line.startsWith('{') ? line : decode(line.replace(/^PROTOHUB_B64:/, '')))
+    payload = JSON.parse(line.startsWith('{') ? line : decode(line.replace(/^AHA_B64:/, '')))
   } catch {
     throw new Error(stderr || '响应解码失败')
   }
@@ -24,7 +24,7 @@ export function decodePayload(result) {
 let serial = 0
 export async function runBridge(bridge, args) {
   const cmd = 'sh ' + [script, ...args].map(quote).join(' ')
-  const cbName = '__protohub_ksu_cb_' + (++serial)
+  const cbName = '__aha_ksu_cb_' + (++serial)
   let timer
   try {
     const result = await new Promise((resolve, reject) => {

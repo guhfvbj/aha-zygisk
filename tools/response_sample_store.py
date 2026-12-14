@@ -200,14 +200,14 @@ def should_save_sample(explicit_flag: Optional[bool] = None) -> bool:
     """Returns whether call sample recording is enabled for the current invocation."""
     if explicit_flag is not None:
         return bool(explicit_flag)
-    env_val = os.environ.get("PROTOHUB_SAVE_SAMPLES", "1").strip().lower()
+    env_val = os.environ.get("AHA_SAVE_SAMPLES", "1").strip().lower()
     return env_val not in ("0", "false", "no", "off")
 
 
 def _get_max_samples_per_tool(override: Optional[int] = None) -> int:
     if override is not None:
         return max(1, int(override))
-    raw = os.environ.get("PROTOHUB_MAX_SAMPLES_PER_TOOL", "").strip()
+    raw = os.environ.get("AHA_MAX_SAMPLES_PER_TOOL", "").strip()
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
     return DEFAULT_MAX_SAMPLES_PER_TOOL
@@ -216,7 +216,7 @@ def _get_max_samples_per_tool(override: Optional[int] = None) -> int:
 def _get_max_raw_body_bytes(override: Optional[int] = None) -> int:
     if override is not None:
         return max(1024, int(override))
-    raw = os.environ.get("PROTOHUB_MAX_SAMPLE_RAW_BYTES", "").strip()
+    raw = os.environ.get("AHA_MAX_SAMPLE_RAW_BYTES", "").strip()
     if raw.isdigit() and int(raw) >= 1024:
         return int(raw)
     return DEFAULT_MAX_RAW_BODY_BYTES
@@ -225,7 +225,7 @@ def _get_max_raw_body_bytes(override: Optional[int] = None) -> int:
 def _get_max_total_bytes(override: Optional[int] = None) -> int:
     if override is not None:
         return max(4096, int(override))
-    raw = os.environ.get("PROTOHUB_MAX_SAMPLES_TOTAL_BYTES", "").strip()
+    raw = os.environ.get("AHA_MAX_SAMPLES_TOTAL_BYTES", "").strip()
     if raw.isdigit() and int(raw) >= 4096:
         return int(raw)
     return DEFAULT_MAX_TOTAL_BYTES
@@ -235,7 +235,7 @@ def resolve_primary_samples_dir(cfg: Optional[Dict[str, str]] = None) -> Path:
     """Determines the configured samples directory (without creating it)."""
     if cfg and cfg.get("samples_dir"):
         return Path(cfg["samples_dir"])
-    env_dir = os.environ.get("PROTOHUB_SAMPLES_DIR", "").strip()
+    env_dir = os.environ.get("AHA_SAMPLES_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
     if cfg:
@@ -244,16 +244,16 @@ def resolve_primary_samples_dir(cfg: Optional[Dict[str, str]] = None) -> Path:
             return Path(adb_tools).parent / "call_samples"
         active_dir = cfg.get("active_dir") or ""
         if active_dir.startswith("/proc/1/root/"):
-            return Path("/proc/1/root/data/adb/protohub/call_samples")
+            return Path("/proc/1/root/data/adb/aha/call_samples")
     if os.path.isdir("/data/adb"):
-        return Path("/data/adb/protohub/call_samples")
+        return Path("/data/adb/aha/call_samples")
     if os.path.isdir("/proc/1/root/data/adb"):
-        return Path("/proc/1/root/data/adb/protohub/call_samples")
-    return Path("/data/adb/protohub/call_samples")
+        return Path("/proc/1/root/data/adb/aha/call_samples")
+    return Path("/data/adb/aha/call_samples")
 
 
 def _fallback_samples_dir() -> Path:
-    return Path(tempfile.gettempdir()) / "protohub_call_samples"
+    return Path(tempfile.gettempdir()) / "aha_call_samples"
 
 
 def _ensure_writable_dir(path: Path) -> bool:

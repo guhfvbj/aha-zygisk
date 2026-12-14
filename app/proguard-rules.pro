@@ -1,10 +1,10 @@
--keep class com.protohub.zygisk.ZygiskEntry { *; }
--keep class com.protohub.zygisk.RuntimeBootstrap { *; }
--keep class com.protohub.zygisk.runtime.** { *; }
--keep class com.protohub.zygisk.capture.** { *; }
--keep class com.protohub.zygisk.bridge.** { *; }
--keep class com.protohub.zygisk.probe.** { *; }
--keep class com.protohub.zygisk.sample.** { *; }
+-keep class com.aha.zygisk.ZygiskEntry { *; }
+-keep class com.aha.zygisk.RuntimeBootstrap { *; }
+-keep class com.aha.zygisk.runtime.** { *; }
+-keep class com.aha.zygisk.capture.** { *; }
+-keep class com.aha.zygisk.bridge.** { *; }
+-keep class com.aha.zygisk.probe.** { *; }
+-keep class com.aha.zygisk.sample.** { *; }
 
 -keep class org.json.** { *; }
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod

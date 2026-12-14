@@ -1,13 +1,13 @@
 # 03. 零 ART Hook 网络探测与精准冗余采集详尽规格
 
-本文档以仓库 `runtime/`、`probe/` 与 `capture/` 真实源码为依据，完整说明零 ART Hook 纯 Java 对象发现、责任链代理、多栈网络探测、热路径噪音过滤、精准冗余采样状态机、轻量页面上下文追踪、异步 NDJSON 轮转落盘以及后期脱敏扩展接口。
+本文档以 **AHA Runtime** 仓库 `runtime/`、`probe/` 与 `capture/` 真实源码为依据，完整说明零 ART Hook 纯 Java 对象发现、责任链代理、多栈网络探测、热路径噪音过滤、精准冗余采样状态机、轻量页面上下文追踪、异步 NDJSON 轮转落盘以及脱敏扩展接口。
 
 ---
 
 ## 1. 纯 Java 对象发现与责任链代理基础
 
 ### 1.1 有界对象图扫描器与 DEX 静态持有索引（`ObjectGraphScanner` + `DexStaticHolderIndexer`）
-源码：[ObjectGraphScanner.java](../app/src/main/java/com/protohub/zygisk/runtime/ObjectGraphScanner.java)、[DexStaticHolderIndexer.java](../app/src/main/java/com/protohub/zygisk/runtime/DexStaticHolderIndexer.java)
+源码：[ObjectGraphScanner.java](../app/src/main/java/com/aha/zygisk/runtime/ObjectGraphScanner.java)、[DexStaticHolderIndexer.java](../app/src/main/java/com/aha/zygisk/runtime/DexStaticHolderIndexer.java)
 
 为避免在宿主进程内发生深度反射递归或遍历大对象导致的 CPU 抖动，扫描器采用**广度优先遍历（BFS）**并强制执行硬预算上限（`ObjectGraphScanner.ScanBudget`），并跳过重型 Android 框架子图（`ContextImpl`/`Resources`/`View`/`Graphics`/`Looper` 等）且允许已访问非框架类与 Kotlin `Lazy` 包装器的静态/实例展开。
 
@@ -17,7 +17,7 @@
 - **Layer C（安全活根提取）**：每轮仅通过 `ClassLoader.findLoadedClass` 读取已加载候选类的非空静态字段，置于 BFS 根队列最前端。
 
 ### 1.2 纯 Java 动态代理与原子替换（`ChainProxySupport`）
-源码：[ChainProxySupport.java](../app/src/main/java/com/protohub/zygisk/runtime/ChainProxySupport.java)
+源码：[ChainProxySupport.java](../app/src/main/java/com/aha/zygisk/runtime/ChainProxySupport.java)
 
 - **全接口收集（`collectAllInterfaces`）**：沿类继承链及接口父链向上递归收集全部运行时接口（深度上限 `MAX_INTERFACE_TRAVERSAL_DEPTH = 16`），确保生成的 JDK `Proxy` 满足宿主 `instanceof` 检查与接口方法调用。
 - **标准 `Object` 方法语义**：透传 `equals`（支持拆包对比）、`hashCode`、`toString`；通过内部标记接口与 `isManagedProxy(Object)` 实现幂等防重复挂载。
@@ -27,7 +27,7 @@
   - `appendWithCopyOnWriteList(...)`：兼容宿主返回不可变列表（如 `Collections.unmodifiableList`）的场景，通过 `CopyOnWriteArrayList` 原子替换并追加观测拦截器。
 
 ### 1.3 弱引用身份登记（`WeakIdentitySet`）
-源码：[WeakIdentitySet.java](../app/src/main/java/com/protohub/zygisk/runtime/WeakIdentitySet.java)
+源码：[WeakIdentitySet.java](../app/src/main/java/com/aha/zygisk/runtime/WeakIdentitySet.java)
 
 所有探测器登记「已挂载的宿主网络客户端或过滤链管理器」时，统一使用线程安全的 `WeakIdentitySet<T>`（基于 `WeakReference` + `ReferenceQueue` + `System.identityHashCode` 与 `==` 对象身份比较），绝不以强引用滞留宿主重建或销毁的旧客户端实例。
 
@@ -36,9 +36,9 @@
 ## 2. 多栈零 ART Hook 网络探测器（`probe/`）
 
 ### 2.1 统一插件调度（`TrafficProbePlugin`）
-源码：[TrafficProbePlugin.java](../app/src/main/java/com/protohub/zygisk/probe/TrafficProbePlugin.java)
+源码：[TrafficProbePlugin.java](../app/src/main/java/com/aha/zygisk/probe/TrafficProbePlugin.java)
 
-`TrafficProbePlugin` 实现 `HostPlugin`（`PLUGIN_ID = "protohub.traffic.probe"`），默认内置注册于 `RuntimeBootstrap`，按统一多平面架构协调零 ART Hook 探测器：
+`TrafficProbePlugin` 实现 `HostPlugin`（`PLUGIN_ID = "aha.traffic.probe"`），默认内置注册于 `RuntimeBootstrap`，按统一多平面架构协调零 ART Hook 探测器：
 
 1. **`RetrofitNetworkProbe`**（优先执行，将抽取出的底层 `OkHttpClient` 先登记到 `HostClientRegistry`）；
 2. **`OkHttpNetworkProbe`**（消费已登记客户端并补扫共享运行时根节点，支持标准及 R8 混淆客户端）；
@@ -48,13 +48,13 @@
 6. 通过 `registerProbe(NetworkProbe)` 开放运行时追加新框架探测器（如 `HttpGroup` 或私有客户端栈）。
 
 **有限次低频延迟重扫与增量多 Activity 补扫**：
-- 首次 `onAttach` 立即执行一次有界扫描，随后启动后台守护线程 `protohub-probe-rescan`，按默认延迟序列 `DEFAULT_RESCAN_DELAYS_MS = {1500, 3000, 6000, 10000}`（单位 `ms`，总跨度 20.5 秒）共补扫 4 轮以捕获延迟初始化的懒加载客户端，结束后线程直接退出，稳态零轮询。
-- 在宿主运行过程中，每进入一个新的不同 Activity 类，都会触发一次带 3 秒防抖的增量补扫（上限 `MAX_ACTIVITY_TRIGGERED_SCANS = 6` 次），仅复用已索引的 Layer C 静态持有表与当前新 Activity / ViewModel / Fragment 根，不重复解析磁盘 APK，用于捕获业务二级页延迟创建的专用网络客户端。
-- 若 `RuntimeBootstrap` 观察到宿主多阶段包装器替换 `Application`，回调 `onApplicationReplaced` 重新绑定 `PageContextTracker` 并补扫一次。
+- 首次 `onAttach` 立即执行一次有界扫描，随后启动后台守护线程 `aha-probe-rescan`，按默认延迟序列 `DEFAULT_RESCAN_DELAYS_MS = {1500, 3000, 6000, 10000}`（单位 `ms`，总跨度 20.5 秒）共补扫 4 轮以捕获延迟初始化的懒加载客户端，结束后线程直接退出，稳态零轮询。
+- 在宿主运行过程中，每进入一个新的不同 Activity 类，都会触发一次带 3 秒防抖的增量补扫（后台线程 `aha-act-rescan`，上限 `MAX_ACTIVITY_TRIGGERED_SCANS = 6` 次），仅复用已索引的 Layer C 静态持有表与当前新 Activity / ViewModel / Fragment 根，不重复解析磁盘 APK，用于捕获业务二级页延迟创建的专用网络客户端。
+- 若 `RuntimeBootstrap` 观察到宿主多级包装器替换 `Application`，回调 `onApplicationReplaced` 重新绑定 `PageContextTracker` 并补扫一次。
 - `onDetach()` 中断重扫线程、卸载页面监听、解绑 `JsseTlsNetworkProbe`、以 `1000 ms` 超时刷盘关闭 `CapturePipeline` 并清空 `HostClientRegistry`。
 
 ### 2.2 OkHttp 责任链探测器（`OkHttpNetworkProbe`）
-源码：[OkHttpNetworkProbe.java](../app/src/main/java/com/protohub/zygisk/probe/OkHttpNetworkProbe.java)
+源码：[OkHttpNetworkProbe.java](../app/src/main/java/com/aha/zygisk/probe/OkHttpNetworkProbe.java)
 
 - **客户端识别（`isOkHttpClient`）**：匹配精确类名 `okhttp3.OkHttpClient`，或按结构特征匹配（存在 `List` 类型实例字段 `interceptors` 且含单参 `newCall` 方法），兼容阴影打包与测试替身。
 - **拦截器接口解析（`resolveInterceptorInterface`）**：依次探测同包/内部类 `Interceptor` -> 标准 `okhttp3.Interceptor` -> 现有 `interceptors` 列表中含单参 `intercept` 方法的接口。
@@ -66,7 +66,7 @@
   4. 下游网络请求抛出异常时，记录 `statusCode = 0`、`error` 摘要与耗时后**原样重抛异常**；观测逻辑自身异常全部内部吞掉，绝不影响宿主正常业务。
 
 ### 2.3 Retrofit 探测器（`RetrofitNetworkProbe`）
-源码：[RetrofitNetworkProbe.java](../app/src/main/java/com/protohub/zygisk/probe/RetrofitNetworkProbe.java)
+源码：[RetrofitNetworkProbe.java](../app/src/main/java/com/aha/zygisk/probe/RetrofitNetworkProbe.java)
 
 - **标准与 R8 混淆双识别（`isRetrofitLike`）**：匹配 `retrofit2.Retrofit`，或排除 `java.*`/`javax.*`/`android.*` 与 `OkHttpClient` 后，检查实例是否同时具备三类字段特征：
   1. 任意 `Map` 类型字段（`serviceMethodCache`）；
@@ -75,22 +75,22 @@
 - **联动 OkHttp**：将发现的 Retrofit 实例按 `baseUrl` 作为 `tag` 弱引用登记至 `HostClientRegistry.ClientType.RETROFIT`，同时向下最多解包 2 层 `callFactory` 包装器提取底层 `OkHttpClient` 并直接交由 `OkHttpNetworkProbe.attachClient(...)` 挂载。
 
 ### 2.4 MTOP 责任链探测器（`MtopNetworkProbe`）
-源码：[MtopNetworkProbe.java](../app/src/main/java/com/protohub/zygisk/probe/MtopNetworkProbe.java)
+源码：[MtopNetworkProbe.java](../app/src/main/java/com/aha/zygisk/probe/MtopNetworkProbe.java)
 
 - **实例发现（`discoverLiveMtopInstances`）**：反射读取 `mtopsdk.mtop.intf.Mtop` 静态字段 `instanceMap`（无该字段名时兜底遍历全部静态 `Map` 字段），结合 `HostClientRegistry` 已有 `MTOP` 条目汇总存活实例。
 - **责任链挂载**：沿 `Mtop -> MtopConfig (getMtopConfig / mtopConfig) -> FilterManager (filterManager / *FilterManager)` 定位 `beforeFilters` 与 `afterFilters`（字段名与 `doBefore`/`doAfter` 方法特征双路匹配），选中 `ExecuteCallBeforeFilter` 与 `ExecuteCallbackAfterFilter`，通过 `ChainProxySupport.replaceWithCopyOnWriteList` 包装为全接口只读代理（完整透传 `getName()` 与原返回值）。
 - **耗时关联与无泄漏**：以 `Collections.synchronizedMap(new WeakHashMap<>())` 记录 `MtopContext -> startNs`，`doAfter` 完成时取出计算耗时并移除；将 `apiName`/`version` 合成 `mtop://mtop.<instanceKey>/<apiName>/<version>`，读取 `requestBody`、`bytedata`/`getDataJsonObject`（上限 `MAX_BODY_CHARS = 128 KiB`）、状态码与头部后提交 `CapturePipeline`。
 
 ### 2.5 ByteDance TTNet / Retrofit2 探测器（`ByteDanceTtnetProbe`）
-源码：[ByteDanceTtnetProbe.java](../app/src/main/java/com/protohub/zygisk/probe/ByteDanceTtnetProbe.java)
+源码：[ByteDanceTtnetProbe.java](../app/src/main/java/com/aha/zygisk/probe/ByteDanceTtnetProbe.java)
 
 - **双路径发现**：从共享运行时根 + `ObjectGraphScanner` 识别 `com.bytedance.retrofit2.Retrofit` 实例（并登记到 `HostClientRegistry.ClientType.TTNET`），同时仅在已加载时检查静态注册表 `com.bytedance.ttnet.utils.RetrofitUtils#sInterceptors`（零 `<clinit>`）。
 - **只读拦截器挂载**：通过 `ChainProxySupport.wrapWithInterfaces` 构造 `com.bytedance.retrofit2.intercept.Interceptor` 动态代理，经 `ChainProxySupport.appendWithCopyOnWriteList` 追加到 `mInterceptors` / `sInterceptors`，非破坏读取 `TypedByteArray.getBytes()` 或 `SsResponse.body()` 字符串，以 `stack = "ttnet"` 输出。
 
 ### 2.6 通用 JSSE TLS 流观测平面（`JsseTlsNetworkProbe` + `probe/tls/`）
-源码：[JsseTlsNetworkProbe.java](../app/src/main/java/com/protohub/zygisk/probe/JsseTlsNetworkProbe.java)、[ProtoHubJsseProvider.java](../app/src/main/java/com/protohub/zygisk/probe/tls/ProtoHubJsseProvider.java)、[ObservingSSLSocket.java](../app/src/main/java/com/protohub/zygisk/probe/tls/ObservingSSLSocket.java)、[Http1StreamParser.java](../app/src/main/java/com/protohub/zygisk/probe/tls/Http1StreamParser.java)、[Http2StreamParser.java](../app/src/main/java/com/protohub/zygisk/probe/tls/Http2StreamParser.java)、[HpackDecoder.java](../app/src/main/java/com/protohub/zygisk/probe/tls/HpackDecoder.java)
+源码：[JsseTlsNetworkProbe.java](../app/src/main/java/com/aha/zygisk/probe/JsseTlsNetworkProbe.java)、[AhaJsseProvider.java](../app/src/main/java/com/aha/zygisk/probe/tls/AhaJsseProvider.java)、[ObservingSSLSocket.java](../app/src/main/java/com/aha/zygisk/probe/tls/ObservingSSLSocket.java)、[Http1StreamParser.java](../app/src/main/java/com/aha/zygisk/probe/tls/Http1StreamParser.java)、[Http2StreamParser.java](../app/src/main/java/com/aha/zygisk/probe/tls/Http2StreamParser.java)、[HpackDecoder.java](../app/src/main/java/com/aha/zygisk/probe/tls/HpackDecoder.java)
 
-- **最早时机安装与严格 Fail-Open**：在 `ZygiskEntry.onZygiskLoad()`（早于 `Application.onCreate()`）以 JCA 优先级 1 注册 `ProtoHubJSSE`（覆盖 `SSLContext.TLS` / `TLSv1.2` / `TLSv1.3` / `SSL` / `Default`）并包装 `HttpsURLConnection.getDefaultSSLSocketFactory()`；严格递归防护并透明委托至底层 `AndroidOpenSSL` / `SunJSSE`，完整转发标准 `SSLSocket`/`Socket` 方法及 Conscrypt 反射扩展（`setHostname`、`setUseSessionTickets`、`setAlpnProtocols`、`getAlpnSelectedProtocol`），绝不干预 SNI、ALPN、Session Ticket 或证书校验；任何内部异常即刻切入零拷贝直通模式。
+- **最早时机安装与严格 Fail-Open**：在 `ZygiskEntry.onZygiskLoad()`（早于 `Application.onCreate()`）以 JCA 优先级 1 注册 `AhaJSSE`（`AhaJsseProvider`，覆盖 `SSLContext.TLS` / `TLSv1.2` / `TLSv1.3` / `SSL` / `Default`）并包装 `HttpsURLConnection.getDefaultSSLSocketFactory()`；严格递归防护并透明委托至底层 `AndroidOpenSSL` / `SunJSSE`，完整转发标准 `SSLSocket`/`Socket` 方法及 Conscrypt 反射扩展（`setHostname`、`setUseSessionTickets`、`setAlpnProtocols`、`getAlpnSelectedProtocol`），绝不干预 SNI、ALPN、Session Ticket 或证书校验；任何内部异常即刻切入零拷贝直通模式。
 - **双协议明文流重组**：`TlsStreamObserver` 从客户端首包自动区分 HTTP/2 连接序言（`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`）与 HTTP/1.x 请求行；非 HTTP 二进制协议或 `101 Switching Protocols` 立即转入直通：
   - `Http1StreamParser`：支持 Keep-Alive 复用、`Content-Length`、`Transfer-Encoding: chunked`、`100 Continue` 跳过与 `gzip`/`deflate` 有界解压（请求体上限 `16 KiB`，响应体上限 `64 KiB`）；
   - `Http2StreamParser` + `HpackDecoder`：独立解析客户端/服务端 9 字节帧头、`HEADERS`/`CONTINUATION`/`PADDED`/`PRIORITY`/`DATA`/`RST_STREAM`/`GOAWAY`，内置完整 RFC 7541 静态表、有界动态表与 Appendix B Huffman 解码，单连接最多追踪 `32` 条并发流，流式丢弃超额 `DATA` 负载避免大包内存膨胀。
@@ -109,15 +109,15 @@
                  CapturePipeline.submit()
                       ├── 补齐 URL 解析与 PageContextTracker 前台页面上下文
                       ├── PreciseRedundancySampler (跨层去重 + 精准冗余采样 + 计数抑制)
-                      ├── CaptureRecordProcessor (初期 PASSTHROUGH；后期脱敏扩展口)
+                      ├── CaptureRecordProcessor (默认 PASSTHROUGH；支持脱敏扩展口)
                       └── RotatingNdjsonWriter.offer() (非阻塞有界入队)
                                 │
-                                ▼ (后台单线程 protohub-ndjson-writer 休眠唤醒批量落盘)
-                      宿主私有目录/protohub_captures/capture-<ts>-<seq>.jsonl
+                                ▼ (后台单线程 aha-ndjson-writer 休眠唤醒批量落盘)
+                      宿主私有目录/aha_captures/capture-<ts>-<seq>.jsonl
 ```
 
 ### 3.1 热路径噪音过滤器（`TrafficNoiseFilter`）
-源码：[TrafficNoiseFilter.java](../app/src/main/java/com/protohub/zygisk/capture/TrafficNoiseFilter.java)
+源码：[TrafficNoiseFilter.java](../app/src/main/java/com/aha/zygisk/capture/TrafficNoiseFilter.java)
 
 全程零正则匹配，按极低开销顺序判断并分类计数：
 - **默认体积上限**：`DEFAULT_MAX_REQUEST_BYTES = 256 KiB`，`DEFAULT_MAX_RESPONSE_BYTES = 512 KiB`。
@@ -129,7 +129,7 @@
 - **响应预过滤（`shouldSkipResponse`）**：跳过超限响应体或二进制/静态前端 `Content-Type`。
 
 ### 3.2 端点归一化与 JSON 结构指纹（`EndpointNormalizer`）
-源码：[EndpointNormalizer.java](../app/src/main/java/com/protohub/zygisk/capture/EndpointNormalizer.java)
+源码：[EndpointNormalizer.java](../app/src/main/java/com/aha/zygisk/capture/EndpointNormalizer.java)
 
 - **路径模板归一化（`normalizePath`）**：按 `/` 切分段并替换为稳定占位符：
   - 全数字段 -> `{id}`；
@@ -141,7 +141,7 @@
   - 忽略标量具体值，仅按字典序记录对象键集合与值类型标记（`S`/`#`/`B`/`N`/`{...}`/`[...]`），再用 **FNV-1a 64-bit** 哈希输出 `json:<16位小写十六进制>`；非 JSON 按内容类型返回 `empty` / `xml` / `text` / `raw`。
 
 ### 3.3 精准冗余采样器（`PreciseRedundancySampler`）
-源码：[PreciseRedundancySampler.java](../app/src/main/java/com/protohub/zygisk/capture/PreciseRedundancySampler.java)
+源码：[PreciseRedundancySampler.java](../app/src/main/java/com/aha/zygisk/capture/PreciseRedundancySampler.java)
 
 默认配置（`PreciseRedundancySampler.Config.defaults()`）：
 
@@ -170,7 +170,7 @@
    - 有输入差异且未超 `maxNormalSamplesPerGroup` 时，首条返回 **`ACCEPT_INITIAL`**，后续返回 **`ACCEPT_CONTRAST`**，并将累计抑制数附着在 `duplicate_suppressed_count` 字段写出后清零；超限则返回 `DROP_BUDGET_FULL`。
 
 ### 3.4 轻量页面上下文追踪（`PageContextTracker`）
-源码：[PageContextTracker.java](../app/src/main/java/com/protohub/zygisk/capture/PageContextTracker.java)
+源码：[PageContextTracker.java](../app/src/main/java/com/aha/zygisk/capture/PageContextTracker.java)
 
 通过 `Application.registerActivityLifecycleCallbacks` 仅监听 `onActivityResumed`（及冷启未就绪时的首个 `onActivityCreated`），写入两个 `volatile` 字段（`currentActivityName`、`lastTransitionMs`），主线程零 View 树遍历、零额外分配。采集记录通过 `snapshot(record.timestampMs)` 附上 `page_activity` 与相对切页偏移 `page_offset_ms`。
 
@@ -179,19 +179,19 @@
 ## 4. 原始 NDJSON 轮转落盘与字段 Schema
 
 ### 4.1 异步轮转写盘器（`RotatingNdjsonWriter`）
-源码：[RotatingNdjsonWriter.java](../app/src/main/java/com/protohub/zygisk/capture/RotatingNdjsonWriter.java)
+源码：[RotatingNdjsonWriter.java](../app/src/main/java/com/aha/zygisk/capture/RotatingNdjsonWriter.java)
 
-- **默认目录解析（`resolveDefaultCaptureDir`）**：优先 `<externalFilesDir>/protohub_captures`（通常为 `/sdcard/Android/data/<pkg>/files/protohub_captures`），不可用时回退 `<filesDir>/protohub_captures`（`/data/data/<pkg>/files/protohub_captures`），无需申请额外存储权限。
+- **默认目录解析（`resolveDefaultCaptureDir`）**：优先 `<externalFilesDir>/aha_captures`（通常为 `/sdcard/Android/data/<pkg>/files/aha_captures`），不可用时回退 `<filesDir>/aha_captures`（`/data/data/<pkg>/files/aha_captures`），无需申请额外存储权限。
 - **默认配额常量**：
   - `DEFAULT_QUEUE_CAPACITY = 256`（`ArrayBlockingQueue`，队列满时非阻塞丢弃并累加 `droppedQueueFull`）
   - `DEFAULT_MAX_FILE_BYTES = 512 KiB`（单分片软硬上限，写入前/后超限自动切分）
   - `DEFAULT_MAX_TOTAL_BYTES = 8 MiB`（目录总字节上限）
   - `DEFAULT_MAX_FILES = 32`（目录最大分片数）
-- **线程与休眠策略**：首次 `offer` 惰性拉起单个 `Thread.MIN_PRIORITY` 守护线程 `protohub-ndjson-writer`，空闲时阻塞在 `queue.take()` 零 CPU 唤醒；有数据时每批最多 `drainTo(batch, 31)` 合并写入并 `flush`。
+- **线程与休眠策略**：首次 `offer` 惰性拉起单个 `Thread.MIN_PRIORITY` 守护线程 `aha-ndjson-writer`，空闲时阻塞在 `queue.take()` 零 CPU 唤醒；有数据时每批最多 `drainTo(batch, 31)` 合并写入并 `flush`。
 - **分片命名与淘汰**：分片文件名为 `capture-%013d-%04d.jsonl`（毫秒时间戳 + 单调序号），按字典序即时间序排序，超过 `maxTotalBytes` 或 `maxFiles` 时自动删除最旧非活跃分片。
 
 ### 4.2 NDJSON 逐字段 Schema 表（`CaptureRecord.toJsonLine()`）
-源码：[CaptureRecord.java](../app/src/main/java/com/protohub/zygisk/capture/CaptureRecord.java)
+源码：[CaptureRecord.java](../app/src/main/java/com/aha/zygisk/capture/CaptureRecord.java)
 
 每一行为严格符合 RFC 8259 的单行 JSON 对象，包含 27 个固定字段：
 
@@ -222,7 +222,7 @@
 | `page_activity` | string | 请求发起时最近前台 Activity 全限定类名 |
 | `page_offset_ms` | integer | 请求相对最近切页的毫秒偏移；未知为 `-1` |
 | `schema_fingerprint` | string | 响应结构指纹（如 `json:a1b2c3d4e5f60708`） |
-| `sample_reason` | string | 采样放行原因（`ACCEPT_INITIAL` / `ACCEPT_CONTRAST` / `ACCEPT_ERROR_RESERVE` / `ACCEPT_VARIANT_RESERVE`） |
+| `sample_reason` | string | 采样放行原因（`ACCEPT_INITIAL` / `ACCEPT_CONTRAST` / `ACCEPT_ERROR_RESERVE` / `ACCEPT_VARIANT_RESERVE` / `ACCEPT_COMPLETENESS_UPGRADE`） |
 | `duplicate_suppressed_count` | integer | 本条写出前同分组累计抑制的重复请求次数 |
 
 **真实样例行（格式化展示，实际落盘为单行）**：
@@ -259,8 +259,8 @@
 }
 ```
 
-### 4.3 初期原始保留与后期脱敏扩展口（`CaptureRecordProcessor`）
-源码：[CaptureRecordProcessor.java](../app/src/main/java/com/protohub/zygisk/capture/CaptureRecordProcessor.java)
+### 4.3 原始保留与脱敏扩展口（`CaptureRecordProcessor`）
+源码：[CaptureRecordProcessor.java](../app/src/main/java/com/aha/zygisk/capture/CaptureRecordProcessor.java)
 
-- 初期 Demo 阶段，`TrafficProbePlugin` 默认传入 **`CaptureRecordProcessor.PASSTHROUGH`**，原样保留完整原始报文便于下游无损蒸馏协议。
-- 后期引入脱敏与敏感域过滤时，只需实现函数式接口 `CaptureRecord process(CaptureRecord record)`（返回改写后的脱敏记录，或返回 `null` 直接丢弃认证/支付/私信等敏感域记录，计数计入 `CapturePipeline.getDroppedByProcessor()`）并在构造 `TrafficProbePlugin` 时注入，无需改动采集器与写盘器代码。
+- 默认配置下，`TrafficProbePlugin` 传入 **`CaptureRecordProcessor.PASSTHROUGH`**，原样保留完整原始报文便于下游无损蒸馏协议。
+- 需要引入脱敏与敏感域过滤时，只需实现函数式接口 `CaptureRecord process(CaptureRecord record)`（返回改写后的脱敏记录，或返回 `null` 直接丢弃敏感域记录，计数计入 `CapturePipeline.getDroppedByProcessor()`）并在构造 `TrafficProbePlugin` 时注入，无需改动采集器与写盘器代码。

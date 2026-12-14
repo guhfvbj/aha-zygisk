@@ -3,7 +3,7 @@
 #include <assert.h>
 
 int main() {
-    using namespace protohub;
+    using namespace aha;
     const char *entries[kMaxScopeEntries];
     size_t count = 0;
     char normal[] = " # only a comment\r\n\tcom.example.demo  # app\ncom.example.demo:worker_2";

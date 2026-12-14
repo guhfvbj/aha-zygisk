@@ -1,10 +1,10 @@
 #!/system/bin/sh
 SKIPUNZIP=0
 
-MOD_ID="protohub_zygisk"
+MOD_ID="aha_zygisk"
 ACTIVE_DIR="/data/adb/modules/$MOD_ID"
 MOD_VER=$(sed -n 's/^version=//p' "$MODPATH/module.prop" | head -n 1)
-ui_print "ProtoHub Zygisk Runtime $MOD_VER"
+ui_print "AHA Runtime $MOD_VER"
 
 [ -n "$API" ] && [ "$API" -ge 28 ] || abort "! Requires Android API 28+"
 case "$ARCH" in
@@ -30,7 +30,7 @@ set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/webui.sh" 0 0 0755
 set_perm "$MODPATH/scope.conf" 0 0 0600
 
-protohub_hash() {
+aha_hash() {
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
   _hash=$(sha256sum "$1" 2>/dev/null) || return 1
   _hash=${_hash%% *}
@@ -39,19 +39,19 @@ protohub_hash() {
   printf '%s' "$_hash"
 }
 
-protohub_same_native() {
+aha_same_native() {
   [ "$MODPATH" != "$ACTIVE_DIR" ] && [ -d "$ACTIVE_DIR/dex" ] || return 1
   [ ! -L "$ACTIVE_DIR/dex" ] && [ ! -e "$ACTIVE_DIR/disable" ] && [ ! -e "$ACTIVE_DIR/remove" ] || return 1
   for _abi in arm64-v8a armeabi-v7a; do
-    _old=$(protohub_hash "$ACTIVE_DIR/zygisk/$_abi.so") || return 1
-    _new=$(protohub_hash "$MODPATH/zygisk/$_abi.so") || return 1
+    _old=$(aha_hash "$ACTIVE_DIR/zygisk/$_abi.so") || return 1
+    _new=$(aha_hash "$MODPATH/zygisk/$_abi.so") || return 1
     [ "$_old" = "$_new" ] || return 1
   done
   return 0
 }
 
 # Publish each file by same-directory rename. Never copy a staged scope over live edits.
-protohub_publish() {
+aha_publish() {
   _src="$MODPATH/$1"
   _dst="$ACTIVE_DIR/$1"
   _dst_dir=$(dirname "$_dst")
@@ -66,7 +66,7 @@ protohub_publish() {
 }
 
 # Atomically publish webroot/** files via same-directory rename and prune stale files.
-protohub_publish_webroot() {
+aha_publish_webroot() {
   _src_root="$MODPATH/webroot"
   _dst_root="$ACTIVE_DIR/webroot"
   [ -d "$_src_root" ] && [ ! -L "$_src_root" ] || return 1
@@ -88,7 +88,7 @@ protohub_publish_webroot() {
       [ ! -L "$_parent_dst" ] || { IFS="$_old_ifs"; return 1; }
       mkdir -p "$_parent_dst" && chmod 0755 "$_parent_dst" || { IFS="$_old_ifs"; return 1; }
     fi
-    if ! protohub_publish "webroot/$_rel" 0644; then
+    if ! aha_publish "webroot/$_rel" 0644; then
       IFS="$_old_ifs"
       return 1
     fi
@@ -110,15 +110,15 @@ protohub_publish_webroot() {
   return 0
 }
 
-if protohub_same_native; then
-  if protohub_publish dex/classes.dex 0644; then
+if aha_same_native; then
+  if aha_publish dex/classes.dex 0644; then
     ui_print "- DEX published for the next cold start. No device reboot required."
-    protohub_publish action.sh 0755 && protohub_publish module.prop 0644 \
+    aha_publish action.sh 0755 && aha_publish module.prop 0644 \
       || ui_print "! Diagnostics metadata pending until reboot"
-    if protohub_publish webui.sh 0755 && protohub_publish_webroot; then
-      ui_print "- WebUI (webui.sh + webroot/) hot-synced without reboot."
+    if aha_publish webui.sh 0755 && aha_publish_webroot; then
+      ui_print "- AHA Console (webui.sh + webroot/) hot-synced without reboot."
     else
-      ui_print "! WebUI hot-sync pending until reboot"
+      ui_print "! AHA Console hot-sync pending until reboot"
     fi
   else
     ui_print "! DEX publication failed. Staged files take effect after reboot."

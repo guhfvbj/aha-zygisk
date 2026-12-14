@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "protohub-zygisk"
+rootProject.name = "aha-zygisk"
 include(":app")

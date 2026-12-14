@@ -77,7 +77,7 @@ class DistillNdjsonTest(unittest.TestCase):
         ]
 
         draft = distill_ndjson.distill_records(records)
-        self.assertEqual("protohub.contract.draft.v1", draft["schema_version"])
+        self.assertEqual("aha.contract.draft.v1", draft["schema_version"])
         self.assertEqual(3, draft["total_records_processed"])
         self.assertEqual(1, draft["app_count"])
 

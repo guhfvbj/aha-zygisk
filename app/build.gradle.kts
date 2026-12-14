@@ -10,7 +10,7 @@ plugins {
     alias(libs.plugins.android.library)
 }
 
-val moduleId = "protohub_zygisk"
+val moduleId = "aha_zygisk"
 val moduleVersionName = "0.2.0"
 val moduleVersionCode = 2
 val supportedAbis = listOf("arm64-v8a", "armeabi-v7a")
@@ -32,9 +32,9 @@ check(
 }
 
 android {
-    namespace = "com.protohub.zygisk"
+    namespace = "com.aha.zygisk"
     compileSdk = androidApi
-    ndkVersion = providers.gradleProperty("protohub.ndkVersion").orElse("28.2.13676358").get()
+    ndkVersion = providers.gradleProperty("aha.ndkVersion").orElse("28.2.13676358").get()
 
     defaultConfig {
         minSdk = minAndroidApi
@@ -164,7 +164,7 @@ androidComponents {
             inputs.file(aar)
             from(aar.map { zipTree(it.asFile) }) {
                 include("classes.jar")
-                for (abi in supportedAbis) include("jni/$abi/libprotohub_zygisk.so")
+                for (abi in supportedAbis) include("jni/$abi/libaha_zygisk.so")
             }
             into(inputsDir)
             duplicatesStrategy = DuplicatesStrategy.FAIL
@@ -201,7 +201,7 @@ androidComponents {
             group = "build"
             description = "Packages the $variantName Zygisk module without an APK."
             dependsOn(dex, extract)
-            archiveFileName.set("protohub-zygisk-v$moduleVersionName-$variantName.zip")
+            archiveFileName.set("aha-zygisk-v$moduleVersionName-$variantName.zip")
             destinationDirectory.set(layout.buildDirectory.dir("outputs/zygisk"))
             duplicatesStrategy = DuplicatesStrategy.FAIL
             isPreserveFileTimestamps = false
@@ -217,7 +217,7 @@ androidComponents {
                     "A single classes.dex is required"
                 }
                 for (abi in supportedAbis) {
-                    val so = inputsDir.get().file("jni/$abi/libprotohub_zygisk.so").asFile
+                    val so = inputsDir.get().file("jni/$abi/libaha_zygisk.so").asFile
                     check(so.isFile && so.length() > 0) { "Missing native library: $so" }
                 }
                 val scope = zygiskTemplateDir.resolve("scope.conf")
@@ -248,7 +248,7 @@ androidComponents {
             }
             for (abi in supportedAbis) {
                 from(inputsDir) {
-                    include("jni/$abi/libprotohub_zygisk.so")
+                    include("jni/$abi/libaha_zygisk.so")
                     eachFile { relativePath = RelativePath(true, "zygisk", "$abi.so") }
                 }
             }

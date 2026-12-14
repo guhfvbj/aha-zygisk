@@ -21,22 +21,22 @@
 
 namespace {
 
-constexpr const char *kLogTag = "ProtoHubZygisk";
-using protohub::kMaxProcessNameLen;
-using protohub::kMaxScopeBytes;
-using protohub::kMaxScopeEntries;
+constexpr const char *kLogTag = "AhaRuntime";
+using aha::kMaxProcessNameLen;
+using aha::kMaxScopeBytes;
+using aha::kMaxScopeEntries;
 
-constexpr const char *kDisablePath = "/data/adb/modules/protohub_zygisk/disable";
-constexpr const char *kRemovePath = "/data/adb/modules/protohub_zygisk/remove";
-constexpr const char *kScopePath = "/data/adb/modules/protohub_zygisk/scope.conf";
-constexpr const char *kDexPath = "/data/adb/modules/protohub_zygisk/dex/classes.dex";
+constexpr const char *kDisablePath = "/data/adb/modules/aha_zygisk/disable";
+constexpr const char *kRemovePath = "/data/adb/modules/aha_zygisk/remove";
+constexpr const char *kScopePath = "/data/adb/modules/aha_zygisk/scope.conf";
+constexpr const char *kDexPath = "/data/adb/modules/aha_zygisk/dex/classes.dex";
 constexpr const char *kDexRelPath = "dex/classes.dex";
-constexpr const char *kEntryClassName = "com.protohub.zygisk.ZygiskEntry";
+constexpr const char *kEntryClassName = "com.aha.zygisk.ZygiskEntry";
 constexpr const char *kEntryMethodName = "onZygiskLoad";
 constexpr const char *kEntryMethodSig = "(Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/reflect/Method;)V";
 
-constexpr uint32_t kCompanionMagic = 0x50485A53u;       // "PHZS" (memfd preferred, inline fallback)
-constexpr uint32_t kCompanionMagicInline = 0x50485A49u; // "PHZI" (explicit inline Unix stream)
+constexpr uint32_t kCompanionMagic = 0x41485A53u;       // "AHZS" (memfd preferred, inline fallback)
+constexpr uint32_t kCompanionMagicInline = 0x41485A49u; // "AHZI" (explicit inline Unix stream)
 constexpr size_t kMaxDexBytes = 16u * 1024u * 1024u;
 constexpr int kCompanionSocketTimeoutMs = 1500;
 
@@ -459,7 +459,7 @@ bool isProcessScopedInCompanion(const char *procName) {
             char *raw = reinterpret_cast<char *>(readSnapshot(kScopePath, st));
             if (raw != nullptr) {
                 // A malformed file has an empty result until its metadata changes.
-                protohub::parseScope(raw, static_cast<size_t>(st.st_size), cache.entries, cache.count);
+                aha::parseScope(raw, static_cast<size_t>(st.st_size), cache.entries, cache.count);
                 cache.raw = raw;
                 cache.stamp = st;
             }
@@ -554,7 +554,7 @@ jobject reflectCurrentApplicationMethod(JNIEnv *env) {
     return reflected;
 }
 
-class ProtoHubZygiskModule : public zygisk::ModuleBase {
+class AhaZygiskModule : public zygisk::ModuleBase {
 public:
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
         api_ = api;
@@ -578,7 +578,7 @@ public:
             return;
         }
         size_t nameLen = strlen(niceName);
-        bool valid = protohub::validProcessName(niceName, nameLen);
+        bool valid = aha::validProcessName(niceName, nameLen);
         if (valid) memcpy(process_name_, niceName, nameLen + 1u);
         env_->ReleaseStringUTFChars(args->nice_name, niceName);
 
@@ -943,7 +943,7 @@ void companionHandler(int clientFd) {
 
     char procName[kMaxProcessNameLen + 1];
     if (!recvSocketExact(clientFd, procName, req.nameLen)
-            || !protohub::validProcessName(procName, req.nameLen)) {
+            || !aha::validProcessName(procName, req.nameLen)) {
         CompanionReply err {0u, kReplyModeError};
         sendReplyWithFd(clientFd, err, -1);
         return;
@@ -987,7 +987,7 @@ void companionHandler(int clientFd) {
             dupMemfd = fcntl(cache.mfd, F_DUPFD_CLOEXEC, 0);
         }
         if (dupMemfd < 0) {
-            // Either caller explicitly requested inline stream (PHZI), memfd creation failed,
+            // Either caller explicitly requested inline stream (AHZI), memfd creation failed,
             // or F_DUPFD_CLOEXEC failed; snapshot cached bytes before releasing mutex.
             inlineCopy = static_cast<uint8_t *>(malloc(dexSize));
             if (inlineCopy != nullptr) {
@@ -1018,5 +1018,5 @@ void companionHandler(int clientFd) {
 
 } // namespace
 
-REGISTER_ZYGISK_MODULE(ProtoHubZygiskModule)
+REGISTER_ZYGISK_MODULE(AhaZygiskModule)
 REGISTER_ZYGISK_COMPANION(companionHandler)

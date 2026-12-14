@@ -44,7 +44,7 @@ export function createDemo(metadata) {
   ]
   for (const [pkg, appLabel, versionName] of apps) metadata.set(pkg, { appLabel, versionName })
   const pids = new Map([[shop, 14208], [reader, 16754], [shop + ':worker', 14291]])
-  let raw = ['# ProtoHub', shop + '  # 主进程', reader, music, shop + ':worker', ''].join('\n')
+  let raw = ['# AHA Runtime', shop + '  # 主进程', reader, music, shop + ':worker', ''].join('\n')
   const records = new Map([
     [shop, [
       record(shop, '/v1/cart', 429, 68, { retry_after: 10 }, 'POST'),
@@ -77,7 +77,7 @@ export function createDemo(metadata) {
         package: name, capture_mode: modes.get(name) || 'full', shards: count,
         total_bytes: count * 94650, captured_unique_endpoints: count * 7,
         latest_mtime: count ? Math.floor(Date.now() / 1000) - 45 : 0,
-        path: '/sdcard/Android/data/' + name + '/files/protohub_captures',
+        path: '/sdcard/Android/data/' + name + '/files/aha_captures',
       }
     }
     switch (command) {
@@ -105,7 +105,7 @@ export function createDemo(metadata) {
         lines: (records.get(pkg) || []).slice(-Number(arg)),
         shard_path: stats(pkg).shards ? stats(pkg).path + '/capture-1735689601200-0001.jsonl' : '',
       }
-      case 'capture-export': return { exported_files: stats(pkg).shards, export_dir: '/sdcard/Download/ProtoHubCaptures/' + pkg }
+      case 'capture-export': return { exported_files: stats(pkg).shards, export_dir: '/sdcard/Download/AhaCaptures/' + pkg }
       case 'capture-clear': {
         const count = stats(pkg).shards
         records.delete(pkg)
@@ -117,13 +117,13 @@ export function createDemo(metadata) {
         return { deleted: true }
       case 'sync-settled': return { synced: parseToolFilesIntoAppGroups(files).map(g => ({ package: g.pkg, rules: g.tools.length })) }
       case 'logs': return {
-        diagnostics: ['ProtoHub Zygisk Runtime  v0.2.0', 'Active DEX  156420 bytes', ...processes.map(p => p.process + '  pid=' + p.pid)].join('\n'),
+        diagnostics: ['AHA Runtime  v0.2.0', 'Active DEX  156420 bytes', ...processes.map(p => p.process + '  pid=' + p.pid)].join('\n'),
         logcat: [
-          '12-14 10:03:02.118 I/ProtoHubZygisk(14208): Runtime ready for com.example.shop',
-          '12-14 10:03:02.230 D/ProtoHubZygisk(14208): Loaded classes.dex (156420 bytes)',
-          '12-14 10:04:12.804 W/ProtoHubZygisk(14208): Rotated capture-1735689601200-0001.jsonl',
-          '12-14 10:05:05.331 E/ProtoHubZygisk(16754): Request timed out',
-          '12-14 10:05:08.661 I/ProtoHubZygisk(16754): Retry completed in 53 ms',
+          '12-14 10:03:02.118 I/AhaRuntime(14208): Runtime ready for com.example.shop',
+          '12-14 10:03:02.230 D/AhaRuntime(14208): Loaded classes.dex (156420 bytes)',
+          '12-14 10:04:12.804 W/AhaRuntime(14208): Rotated capture-1735689601200-0001.jsonl',
+          '12-14 10:05:05.331 E/AhaRuntime(16754): Request timed out',
+          '12-14 10:05:08.661 I/AhaRuntime(16754): Retry completed in 53 ms',
         ].join('\n'),
       }
       default: throw new Error('未知命令')

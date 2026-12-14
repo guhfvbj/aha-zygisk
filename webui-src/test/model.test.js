@@ -50,7 +50,7 @@ test('tool groups join draft endpoints and standalone contracts across files', (
 })
 
 test('log levels support brief and threadtime output', () => {
-  assert.equal(logLevel('12-14 02:10:01.102 I/ProtoHubZygisk(1001): test'), 'I')
-  assert.equal(logLevel('12-14 02:10:01.102  1001  1002 W ProtoHubZygisk: test'), 'W')
+  assert.equal(logLevel('12-14 02:10:01.102 I/AhaRuntime(1001): test'), 'I')
+  assert.equal(logLevel('12-14 02:10:01.102  1001  1002 W AhaRuntime: test'), 'W')
   assert.equal(logLevel('--------- beginning of main'), '')
 })

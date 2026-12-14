@@ -1,14 +1,14 @@
 cmake_minimum_required(VERSION 3.18)
-project(protohub_zygisk LANGUAGES CXX)
+project(aha_zygisk LANGUAGES CXX)
 
-add_library(protohub_zygisk SHARED
+add_library(aha_zygisk SHARED
     zygisk_entry.cpp
     scope.hpp
 )
 
-target_compile_features(protohub_zygisk PRIVATE cxx_std_17)
+target_compile_features(aha_zygisk PRIVATE cxx_std_17)
 
-target_compile_options(protohub_zygisk PRIVATE
+target_compile_options(aha_zygisk PRIVATE
     -Wall
     -Wextra
     -Wno-unused-parameter
@@ -22,7 +22,7 @@ target_compile_options(protohub_zygisk PRIVATE
     -O2
 )
 
-target_link_options(protohub_zygisk PRIVATE
+target_link_options(aha_zygisk PRIVATE
     -Wl,--no-undefined
     -Wl,--gc-sections
     -Wl,--exclude-libs,ALL
@@ -30,4 +30,4 @@ target_link_options(protohub_zygisk PRIVATE
 )
 
 find_library(LOG_LIB log)
-target_link_libraries(protohub_zygisk PRIVATE ${LOG_LIB})
+target_link_libraries(aha_zygisk PRIVATE ${LOG_LIB})

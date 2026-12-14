@@ -1,20 +1,20 @@
 #!/system/bin/sh
-# ProtoHub Zygisk WebUI Root Backend (POSIX / BusyBox / Toybox sh compatible)
+# AHA Console Root Backend (POSIX / BusyBox / Toybox sh compatible)
 # Every response is emitted as a single-line UTF-8 Base64 encoded JSON object
 # so both 3-arg callback and 1-arg single-line KernelSU/SukiSU bridges work reliably.
 
-MOD_ID="protohub_zygisk"
-MODULES_ROOT="${PROTOHUB_MODULES_ROOT:-/data/adb/modules}"
-ACTIVE_DIR="${PROTOHUB_ACTIVE_DIR:-$MODULES_ROOT/$MOD_ID}"
-UPDATE_DIR="${PROTOHUB_UPDATE_DIR:-/data/adb/modules_update/$MOD_ID}"
-SDCARD_ROOT="${PROTOHUB_SDCARD_ROOT:-/sdcard}"
-DATA_MEDIA_ROOT="${PROTOHUB_DATA_MEDIA_ROOT:-/data/media/0}"
-DATA_ROOT="${PROTOHUB_DATA_ROOT:-/data/data}"
-PROC1_DATA_ROOT="${PROTOHUB_PROC1_DATA_ROOT:-/proc/1/root/data/user/0}"
-PROC_ROOT="${PROTOHUB_PROC_ROOT:-/proc}"
-ADB_TOOLS_DIR="${PROTOHUB_ADB_TOOLS_DIR:-/data/adb/protohub/tools}"
-TOOLS_DIR="${PROTOHUB_TOOLS_DIR:-$ACTIVE_DIR/tools}"
-SDCARD_TOOLS_DIR="${PROTOHUB_SDCARD_TOOLS_DIR:-$ADB_TOOLS_DIR}"
+MOD_ID="aha_zygisk"
+MODULES_ROOT="${AHA_MODULES_ROOT:-/data/adb/modules}"
+ACTIVE_DIR="${AHA_ACTIVE_DIR:-$MODULES_ROOT/$MOD_ID}"
+UPDATE_DIR="${AHA_UPDATE_DIR:-/data/adb/modules_update/$MOD_ID}"
+SDCARD_ROOT="${AHA_SDCARD_ROOT:-/sdcard}"
+DATA_MEDIA_ROOT="${AHA_DATA_MEDIA_ROOT:-/data/media/0}"
+DATA_ROOT="${AHA_DATA_ROOT:-/data/data}"
+PROC1_DATA_ROOT="${AHA_PROC1_DATA_ROOT:-/proc/1/root/data/user/0}"
+PROC_ROOT="${AHA_PROC_ROOT:-/proc}"
+ADB_TOOLS_DIR="${AHA_ADB_TOOLS_DIR:-/data/adb/aha/tools}"
+TOOLS_DIR="${AHA_TOOLS_DIR:-$ACTIVE_DIR/tools}"
+SDCARD_TOOLS_DIR="${AHA_SDCARD_TOOLS_DIR:-$ADB_TOOLS_DIR}"
 
 SCOPE_FILE="$ACTIVE_DIR/scope.conf"
 DEX_FILE="$ACTIVE_DIR/dex/classes.dex"
@@ -23,7 +23,7 @@ ACTION_FILE="$ACTIVE_DIR/action.sh"
 
 # Output a single-line Base64-encoded UTF-8 JSON payload.
 emit_b64() {
-  if [ "${PROTOHUB_RAW_JSON:-0}" = "1" ]; then
+  if [ "${AHA_RAW_JSON:-0}" = "1" ]; then
     printf '%s\n' "$1"
   else
     printf '%s' "$1" | base64 | tr -d '\r\n'
@@ -33,7 +33,7 @@ emit_b64() {
 
 # Stream a JSON payload from stdin without hitting shell ARG_MAX limits.
 emit_b64_stdin() {
-  if [ "${PROTOHUB_RAW_JSON:-0}" = "1" ]; then
+  if [ "${AHA_RAW_JSON:-0}" = "1" ]; then
     cat
     printf '\n'
   else
@@ -315,12 +315,12 @@ detect_zygisk() {
   printf '%s\t%s\t%s' "$_z_impl" "$_z_ver" "$_z_active"
 }
 
-# Count resident protohub_zygisk mappings in /proc/<pid>/maps.
+# Count resident aha_zygisk mappings in /proc/<pid>/maps.
 count_resident_maps() {
   _pid="$1"
   _mfile="$PROC_ROOT/$_pid/maps"
   if [ -r "$_mfile" ]; then
-    LC_ALL=C awk '/protohub_zygisk/ { c++ } END { print c + 0 }' "$_mfile" 2>/dev/null
+    LC_ALL=C awk '/aha_zygisk/ { c++ } END { print c + 0 }' "$_mfile" 2>/dev/null
   else
     printf '%s' "-1"
   fi
@@ -344,7 +344,7 @@ cmd_status() {
   _name=$(read_prop "$PROP_FILE" name)
   [ -n "$_ver" ] || _ver="unknown"
   [ -n "$_vcode" ] || _vcode="0"
-  [ -n "$_name" ] || _name="ProtoHub Zygisk Runtime"
+  [ -n "$_name" ] || _name="AHA Runtime"
 
   _enabled="true"
   _state="active"
@@ -435,7 +435,7 @@ cmd_packages() {
     *) emit_error "Invalid filter: must be user or all" ;;
   esac
 
-  _tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ph_pkg.XXXXXX" 2>/dev/null || mktemp -d "$ACTIVE_DIR/.ph_pkg.XXXXXX") || emit_error "Cannot create temp workspace"
+  _tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/aha_pkg.XXXXXX" 2>/dev/null || mktemp -d "$ACTIVE_DIR/.aha_pkg.XXXXXX") || emit_error "Cannot create temp workspace"
   _pkg_file="$_tmp_dir/pkgs.txt"
   _scope_list="$_tmp_dir/scope.txt"
   _run_file="$_tmp_dir/running.txt"
@@ -484,9 +484,9 @@ cmd_packages() {
   _combined="$_tmp_dir/combined.txt"
   {
     cat "$_scope_list"
-    printf '\n===PH_PHASE_SEP===\n'
+    printf '\n===AHA_PHASE_SEP===\n'
     cat "$_run_file"
-    printf '\n===PH_PHASE_SEP===\n'
+    printf '\n===AHA_PHASE_SEP===\n'
     cat "$_pkg_file"
   } > "$_combined"
 
@@ -497,7 +497,7 @@ cmd_packages() {
       printf "["
       first = 1
     }
-    $0 == "===PH_PHASE_SEP===" {
+    $0 == "===AHA_PHASE_SEP===" {
       phase++
       next
     }
@@ -649,7 +649,7 @@ cmd_scope_add() {
       printf '\n' >> "$_tmp"
     fi
   else
-    printf '%s\n' "# ProtoHub Zygisk Target Process Scope Whitelist" > "$_tmp"
+    printf '%s\n' "# AHA Runtime Target Process Scope Whitelist" > "$_tmp"
   fi
   printf '%s\n' "$_entry" >> "$_tmp"
 
@@ -744,12 +744,12 @@ is_valid_tool_filename() {
 # Resolve internal capture directory with /proc/1/root/data/user/0 mount-namespace fallback.
 resolve_internal_capture_dir() {
   _pkg="$1"
-  _direct="$DATA_ROOT/$_pkg/files/protohub_captures"
+  _direct="$DATA_ROOT/$_pkg/files/aha_captures"
   if [ -d "$_direct" ] && [ ! -L "$_direct" ]; then
     printf '%s' "$_direct"
     return 0
   fi
-  _ns_fallback="$PROC1_DATA_ROOT/$_pkg/files/protohub_captures"
+  _ns_fallback="$PROC1_DATA_ROOT/$_pkg/files/aha_captures"
   if [ -d "$_ns_fallback" ] && [ ! -L "$_ns_fallback" ]; then
     printf '%s' "$_ns_fallback"
     return 0
@@ -897,7 +897,7 @@ is_valid_endpoint_key() {
 # Resolve preferred capture directory for a package (existing ext -> existing int -> ext).
 resolve_pkg_capture_dir() {
   _pkg="$1"
-  _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures"
+  _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures"
   _int_dir=$(resolve_internal_capture_dir "$_pkg")
   if [ -d "$_ext_dir" ] && [ ! -L "$_ext_dir" ]; then
     printf '%s' "$_ext_dir"
@@ -925,7 +925,7 @@ cmd_captures() {
 '
     for _pkg in $_pkgs; do
       is_valid_package "$_pkg" || continue
-      _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures"
+      _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures"
       _int_dir=$(resolve_internal_capture_dir "$_pkg")
       _shards="0"
       _total_bytes="0"
@@ -996,7 +996,7 @@ find_latest_shard() {
   _best=""
   _best_mtime="-1"
   _int_dir=$(resolve_internal_capture_dir "$_pkg")
-  for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$_int_dir"; do
+  for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures" "$_int_dir"; do
     [ -d "$_dir" ] && [ ! -L "$_dir" ] || continue
     for _f in "$_dir"/capture-*.jsonl; do
       [ -f "$_f" ] && [ ! -L "$_f" ] || continue
@@ -1050,8 +1050,8 @@ cmd_capture_export() {
   _pkg="$1"
   is_valid_package "$_pkg" || emit_error "Invalid package name"
 
-  _export_dir="$SDCARD_ROOT/Download/ProtoHubCaptures/$_pkg"
-  _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures"
+  _export_dir="$SDCARD_ROOT/Download/AhaCaptures/$_pkg"
+  _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures"
   _int_dir=$(resolve_internal_capture_dir "$_pkg")
 
   _exported="0"
@@ -1089,7 +1089,7 @@ cmd_capture_clear() {
   _int_dir=$(resolve_internal_capture_dir "$_pkg")
   _deleted="0"
   _idx_cleared="false"
-  for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$_int_dir"; do
+  for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures" "$_int_dir"; do
     [ -d "$_dir" ] && [ ! -L "$_dir" ] || continue
     for _f in "$_dir"/capture-*.jsonl; do
       [ -f "$_f" ] && [ ! -L "$_f" ] || continue
@@ -1115,7 +1115,7 @@ cmd_capture_clear() {
 cmd_tools() {
   _max_files="64"
   _max_file_bytes="524288"
-  _agent_cmd="PROTOHUB_RAW_JSON=1 sh /data/adb/modules/$MOD_ID/webui.sh tools"
+  _agent_cmd="AHA_RAW_JSON=1 sh /data/adb/modules/$MOD_ID/webui.sh tools"
   _tdir_json=$(json_str "$TOOLS_DIR")
   _sdir_json=$(json_str "$SDCARD_TOOLS_DIR")
   _acmd_json=$(json_str "$_agent_cmd")
@@ -1254,10 +1254,10 @@ fix_app_file_perms() {
   _bn=$(basename "$_manifest")
 
   _media_pkg_dir="$DATA_MEDIA_ROOT/Android/data/$_pkg"
-  _media_cap_dir="$_media_pkg_dir/files/protohub_captures"
+  _media_cap_dir="$_media_pkg_dir/files/aha_captures"
   _media_file="$_media_cap_dir/$_bn"
 
-  if [ "$_dst_dir" = "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" ] && [ -f "$_media_file" ] && [ ! -L "$_media_file" ]; then
+  if [ "$_dst_dir" = "$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures" ] && [ -f "$_media_file" ] && [ ! -L "$_media_file" ]; then
     _ref_dir=""
     if [ -d "$_media_cap_dir" ]; then
       _ref_dir="$_media_cap_dir"
@@ -1301,7 +1301,7 @@ cmd_sync_settled() {
     is_valid_package "$_target_pkg" || emit_error "Invalid package name"
   fi
 
-  _tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ph_settled.XXXXXX" 2>/dev/null || mktemp -d "$ACTIVE_DIR/.ph_settled.XXXXXX") || emit_error "Cannot create temp workspace"
+  _tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/aha_settled.XXXXXX" 2>/dev/null || mktemp -d "$ACTIVE_DIR/.aha_settled.XXXXXX") || emit_error "Cannot create temp workspace"
   _pairs_file="$_tmp_dir/pairs.tsv"
   : > "$_pairs_file"
 
@@ -1337,7 +1337,7 @@ cmd_sync_settled() {
       _rcount=$(wc -l < "$_rules_file" | tr -dc '0-9')
       [ -n "$_rcount" ] || _rcount=0
 
-      _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures"
+      _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures"
       _int_dir=$(resolve_internal_capture_dir "$_pkg")
       _dst_dir="$_ext_dir"
       if [ -d "$_ext_dir" ] && [ ! -L "$_ext_dir" ]; then
@@ -1354,7 +1354,7 @@ cmd_sync_settled() {
       _keep_mode=$(read_settled_raw_mode "$_manifest")
       _stage=$(mktemp "$_dst_dir/.settled.tmp.XXXXXX" 2>/dev/null) || continue
       {
-        printf '%s\n' "# Auto-synced by ProtoHub from settled contracts"
+        printf '%s\n' "# Auto-synced by AHA from settled contracts"
         printf '# mode=%s\n' "$_keep_mode"
         cat "$_rules_file"
       } > "$_stage"
@@ -1413,7 +1413,7 @@ cmd_capture_mode() {
   mkdir -p "$_dst_dir" 2>/dev/null || emit_error "Cannot create capture directory"
   _stage=$(mktemp "$_dst_dir/.settled.mode.tmp.XXXXXX" 2>/dev/null) || emit_error "Cannot create staging file"
   {
-    printf '%s\n' "# Auto-synced by ProtoHub from settled contracts"
+    printf '%s\n' "# Auto-synced by AHA from settled contracts"
     printf '# mode=%s\n' "$_new_raw"
     if [ -f "$_manifest" ]; then
       LC_ALL=C awk '
@@ -1557,7 +1557,7 @@ cmd_capture_policy() {
   mkdir -p "$_dst_dir" 2>/dev/null || emit_error "Cannot create capture directory"
   _stage=$(mktemp "$_dst_dir/.capture_policy.tmp.XXXXXX" 2>/dev/null) || emit_error "Cannot create staging file"
   {
-    printf '%s\n' "# ProtoHub per-app capture policy"
+    printf '%s\n' "# AHA per-app capture policy"
     printf 'dedup_mode=%s\n' "$_new_dedup"
     printf 'upgrade_on_new_params=%s\n' "$_new_upgrade"
     if [ "$_clear_rules" = "0" ] && [ -f "$_policy" ]; then
@@ -1688,7 +1688,7 @@ cmd_capture_index() {
     reset)
       if [ -z "$_ep_key" ]; then
         _removed=0
-        for _d in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$_int_dir"; do
+        for _d in "$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures" "$_int_dir"; do
           [ -d "$_d" ] && [ ! -L "$_d" ] || continue
           if [ -f "$_d/captured_endpoints.idx" ] && [ ! -L "$_d/captured_endpoints.idx" ]; then
             _c=$(LC_ALL=C awk '!/^[ \t]*#/ && NF > 0 { n++ } END { print n + 0 }' "$_d/captured_endpoints.idx")
@@ -1737,7 +1737,7 @@ cmd_capture_index() {
       _now_ms="${_now_ms}000"
       _stage=$(mktemp "$_dst_dir/.captured_endpoints.idx.tmp.XXXXXX" 2>/dev/null) || emit_error "Cannot create staging file"
       {
-        printf '%s\n' "# protohub.captured_index.v2"
+        printf '%s\n' "# aha.captured_index.v2"
         printf '%s\n' "# app_version_code=0"
         if [ -f "$_idx_file" ]; then
           LC_ALL=C awk -F '\t' -v target="$_ep_key" '
@@ -1804,7 +1804,7 @@ cmd_bridge_info() {
 '
     for _pkg in $_pkgs; do
       is_valid_package "$_pkg" || continue
-      _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures/.bridge_endpoint"
+      _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures/.bridge_endpoint"
       _int_dir=$(resolve_internal_capture_dir "$_pkg")
       _int_ep="$_int_dir/.bridge_endpoint"
       _ep_file=""
@@ -1916,7 +1916,7 @@ discover_main_provider_authority() {
 # Prints: "<ready:0|1> <pid> <port> <path>"
 probe_live_bridge_endpoint() {
   _pkg="$1"
-  _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures/.bridge_endpoint"
+  _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures/.bridge_endpoint"
   _int_dir=$(resolve_internal_capture_dir "$_pkg")
   _int_ep="$_int_dir/.bridge_endpoint"
   _ep_file=""
@@ -1993,7 +1993,7 @@ cmd_wake_headless() {
   else
     _auth=""
     if command -v am >/dev/null 2>&1; then
-      am broadcast -p "$_pkg" -a "com.protohub.zygisk.HEADLESS_WAKE" --include-stopped-packages >/dev/null 2>&1 || true
+      am broadcast -p "$_pkg" -a "com.aha.zygisk.HEADLESS_WAKE" --include-stopped-packages >/dev/null 2>&1 || true
     fi
   fi
 
@@ -2050,7 +2050,7 @@ cmd_stop_headless() {
   command -v am >/dev/null 2>&1 || emit_error "am command unavailable"
   am force-stop "$_pkg" >/dev/null 2>&1 || emit_error "am force-stop failed"
 
-  _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures/.bridge_endpoint"
+  _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures/.bridge_endpoint"
   _int_dir=$(resolve_internal_capture_dir "$_pkg")
   _int_ep="$_int_dir/.bridge_endpoint"
   [ -f "$_ext_ep" ] && [ ! -L "$_ext_ep" ] && rm -f -- "$_ext_ep" 2>/dev/null || true
@@ -2065,12 +2065,12 @@ cmd_logs() {
   is_uint "$_lines" && [ "$_lines" -ge 1 ] || emit_error "Invalid lines count"
   [ "$_lines" -le 1000 ] || _lines=1000
 
-  _tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ph_logs.XXXXXX" 2>/dev/null || mktemp -d "$ACTIVE_DIR/.ph_logs.XXXXXX") || emit_error "Cannot create temp workspace"
+  _tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/aha_logs.XXXXXX" 2>/dev/null || mktemp -d "$ACTIVE_DIR/.aha_logs.XXXXXX") || emit_error "Cannot create temp workspace"
   _log_file="$_tmp_dir/logcat.txt"
   _diag_file="$_tmp_dir/diag.txt"
 
   if command -v logcat >/dev/null 2>&1; then
-    logcat -d -t "$_lines" -s ProtoHubZygisk > "$_log_file" 2>&1 || true
+    logcat -d -t "$_lines" -s AhaRuntime > "$_log_file" 2>&1 || true
   else
     printf '%s\n' "logcat command unavailable" > "$_log_file"
   fi

@@ -1,11 +1,11 @@
 #!/system/bin/sh
 # Read-only diagnostics. The manager owns installation and the application owns its lifecycle.
-MOD_ID="protohub_zygisk"
+MOD_ID="aha_zygisk"
 ACTIVE_DIR="/data/adb/modules/$MOD_ID"
 UPDATE_DIR="/data/adb/modules_update/$MOD_ID"
 SCOPE="$ACTIVE_DIR/scope.conf"
 
-echo "ProtoHub Zygisk Runtime"
+echo "AHA Runtime"
 if [ -e "$ACTIVE_DIR/disable" ] || [ -e "$ACTIVE_DIR/remove" ]; then
   echo "Module disabled or pending removal"
   exit 0
@@ -53,7 +53,7 @@ if [ "$COUNT" -gt 0 ]; then
     PID=$(pidof "$PROC" 2>/dev/null | awk '{print $1}')
     if [ -n "$PID" ]; then
       if [ -r "/proc/$PID/maps" ]; then
-        SO_RESIDENT=$(LC_ALL=C awk '/protohub_zygisk/ { c++ } END { print c + 0 }' "/proc/$PID/maps" 2>/dev/null)
+        SO_RESIDENT=$(LC_ALL=C awk '/aha_zygisk/ { c++ } END { print c + 0 }' "/proc/$PID/maps" 2>/dev/null)
         [ -n "$SO_RESIDENT" ] || SO_RESIDENT=0
       else
         SO_RESIDENT=0

@@ -14,7 +14,7 @@ TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import protohub_cli  # noqa: E402
+import aha_cli  # noqa: E402
 import response_formatter  # noqa: E402
 import response_sample_store  # noqa: E402
 
@@ -25,8 +25,8 @@ class ResponseSampleStoreTest(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.active_dir = self.root / "active"
         self.tools_dir = self.active_dir / "tools"
-        self.adb_tools_dir = self.root / "adb" / "protohub" / "tools"
-        self.samples_dir = self.root / "adb" / "protohub" / "call_samples"
+        self.adb_tools_dir = self.root / "adb" / "aha" / "tools"
+        self.samples_dir = self.root / "adb" / "aha" / "call_samples"
         self.sdcard_root = self.root / "sdcard"
         self.tools_dir.mkdir(parents=True)
         self.adb_tools_dir.mkdir(parents=True)
@@ -416,7 +416,7 @@ class ResponseSampleStoreTest(unittest.TestCase):
         new_projection = ["data.list[].value", "data.list[].bvid", "data.list[].play_url"]
 
         # Dry-run without apply
-        dry = protohub_cli.test_response_sample_format(
+        dry = aha_cli.test_response_sample_format(
             "bili_get_search_suggestions",
             response_format=fixed_format,
             response_projection=new_projection,
@@ -437,7 +437,7 @@ class ResponseSampleStoreTest(unittest.TestCase):
         self.assertEqual("wrong_key", untouched["tools"][0]["response_format"]["fields"]["keyword"])
 
         # Apply to contract
-        applied = protohub_cli.test_response_sample_format(
+        applied = aha_cli.test_response_sample_format(
             "bili_get_search_suggestions",
             response_format=fixed_format,
             response_projection=new_projection,
@@ -456,7 +456,7 @@ class ResponseSampleStoreTest(unittest.TestCase):
         self.assertEqual("获取搜索联想词（已修复 keyword 与 URL 截断）", updated_tool["description"])
 
         # Verify diff section detects contract change vs recorded snapshot
-        diff = protohub_cli.show_response_sample(
+        diff = aha_cli.show_response_sample(
             "bili_get_search_suggestions",
             section="diff",
             cfg=self.cfg,

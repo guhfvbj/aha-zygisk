@@ -201,8 +201,29 @@ public class ObjectGraphScannerTest {
                             .withStaticClassPrefixes(Collections.singletonList("com.protohub.zygisk."), 16)
             );
             assertEquals(2, withStatic.matches.size());
+
+            // All-non-framework static mode discovers static singletons without requiring a package prefix
+            ObjectGraphScanner.ScanResult withAllStatics = ObjectGraphScanner.scan(
+                    root,
+                    "root",
+                    obj -> obj instanceof TargetService,
+                    new ObjectGraphScanner.ScanBudget(4, 64, 8, 500L)
+                            .withAllNonFrameworkStatics(16)
+            );
+            assertEquals(2, withAllStatics.matches.size());
+            assertTrue(withAllStatics.staticClassesScanned >= 1);
         } finally {
             StaticHolderNode.STATIC_TARGET = null;
         }
+    }
+
+    @Test
+    public void prunesNoisyFrameworkTypesWhileKeepingConcurrentAndAppTypes() {
+        assertTrue(ObjectGraphScanner.shouldSkipNode(java.util.Locale.class));
+        assertTrue(ObjectGraphScanner.shouldSkipNode(java.io.File.class));
+        assertTrue(ObjectGraphScanner.shouldSkipNode(java.util.regex.Pattern.class));
+        assertFalse(ObjectGraphScanner.shouldSkipNode(java.util.concurrent.ConcurrentHashMap.class));
+        assertFalse(ObjectGraphScanner.shouldSkipNode(java.util.concurrent.atomic.AtomicReference.class));
+        assertFalse(ObjectGraphScanner.shouldSkipNode(TargetService.class));
     }
 }

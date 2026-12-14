@@ -21,18 +21,19 @@ import java.util.function.Predicate;
  * Lightweight, strictly budgeted breadth-first object graph scanner for pure-Java runtime
  * object discovery.
  *
- * <p>Enforces hard ceilings on traversal depth, visited node count, matched results, optional
- * host-package static class inspection, and wall-clock budget to prevent CPU spikes or memory
- * pressure inside host processes.
+ * <p>Prunes noisy Android UI/graphics/resource/system plumbing subgraphs so the traversal budget
+ * stays focused on application-domain objects, supports safe static-field inspection on already
+ * instantiated non-framework classes (including R8-repackaged classes), and enforces hard ceilings
+ * on depth, visited nodes, matches, static classes, and wall-clock time.
  */
 public final class ObjectGraphScanner {
 
     public static final class ScanBudget {
-        public static final int DEFAULT_MAX_DEPTH = 4;
-        public static final int DEFAULT_MAX_NODES = 256;
-        public static final int DEFAULT_MAX_MATCHES = 16;
-        public static final long DEFAULT_MAX_TIME_MS = 50L;
-        public static final int DEFAULT_MAX_STATIC_CLASSES = 64;
+        public static final int DEFAULT_MAX_DEPTH = 6;
+        public static final int DEFAULT_MAX_NODES = 1024;
+        public static final int DEFAULT_MAX_MATCHES = 32;
+        public static final long DEFAULT_MAX_TIME_MS = 120L;
+        public static final int DEFAULT_MAX_STATIC_CLASSES = 128;
 
         private final int maxDepth;
         private final int maxNodes;
@@ -40,9 +41,10 @@ public final class ObjectGraphScanner {
         private final long maxTimeMs;
         private final List<String> staticClassPrefixes;
         private final int maxStaticClasses;
+        private final boolean scanAllNonFrameworkStatics;
 
         public ScanBudget(int maxDepth, int maxNodes, int maxMatches, long maxTimeMs) {
-            this(maxDepth, maxNodes, maxMatches, maxTimeMs, Collections.emptyList(), 0);
+            this(maxDepth, maxNodes, maxMatches, maxTimeMs, Collections.emptyList(), 0, false);
         }
 
         public ScanBudget(
@@ -52,6 +54,18 @@ public final class ObjectGraphScanner {
                 long maxTimeMs,
                 List<String> staticClassPrefixes,
                 int maxStaticClasses
+        ) {
+            this(maxDepth, maxNodes, maxMatches, maxTimeMs, staticClassPrefixes, maxStaticClasses, false);
+        }
+
+        private ScanBudget(
+                int maxDepth,
+                int maxNodes,
+                int maxMatches,
+                long maxTimeMs,
+                List<String> staticClassPrefixes,
+                int maxStaticClasses,
+                boolean scanAllNonFrameworkStatics
         ) {
             if (maxDepth < 0) {
                 throw new IllegalArgumentException("maxDepth must be >= 0: " + maxDepth);
@@ -66,7 +80,11 @@ public final class ObjectGraphScanner {
             this.maxNodes = maxNodes;
             this.maxMatches = maxMatches;
             this.maxTimeMs = Math.max(0L, maxTimeMs);
-            if (staticClassPrefixes != null && !staticClassPrefixes.isEmpty() && maxStaticClasses > 0) {
+            this.scanAllNonFrameworkStatics = scanAllNonFrameworkStatics && maxStaticClasses > 0;
+            if (this.scanAllNonFrameworkStatics) {
+                this.staticClassPrefixes = Collections.emptyList();
+                this.maxStaticClasses = maxStaticClasses;
+            } else if (staticClassPrefixes != null && !staticClassPrefixes.isEmpty() && maxStaticClasses > 0) {
                 List<String> cleaned = new ArrayList<>();
                 for (String prefix : staticClassPrefixes) {
                     if (prefix != null && !prefix.isEmpty()) {
@@ -91,7 +109,17 @@ public final class ObjectGraphScanner {
         }
 
         public ScanBudget withStaticClassPrefixes(List<String> prefixes, int maxStaticClasses) {
-            return new ScanBudget(maxDepth, maxNodes, maxMatches, maxTimeMs, prefixes, maxStaticClasses);
+            return new ScanBudget(maxDepth, maxNodes, maxMatches, maxTimeMs, prefixes, maxStaticClasses, false);
+        }
+
+        /**
+         * Enables bounded static-field scanning on any non-framework class whose live instance is
+         * reached during BFS (safe against {@code <clinit>} side effects and compatible with
+         * R8-repackaged classes).
+         */
+        public ScanBudget withAllNonFrameworkStatics(int maxStaticClasses) {
+            return new ScanBudget(maxDepth, maxNodes, maxMatches, maxTimeMs,
+                    Collections.emptyList(), maxStaticClasses, true);
         }
 
         public int getMaxDepth() {
@@ -117,6 +145,10 @@ public final class ObjectGraphScanner {
         public int getMaxStaticClasses() {
             return maxStaticClasses;
         }
+
+        public boolean isScanAllNonFrameworkStatics() {
+            return scanAllNonFrameworkStatics;
+        }
     }
 
     public static final class NamedRoot {
@@ -130,8 +162,8 @@ public final class ObjectGraphScanner {
     }
 
     /**
-     * SPI hook allowing plugins to supply custom starting roots (such as singleton registries
-     * or host framework managers) for bounded graph scanning.
+     * SPI hook allowing plugins to supply custom starting roots (such as singleton registries,
+     * live Activities, ViewModels, or network threads) for bounded graph scanning.
      */
     @FunctionalInterface
     public interface RootProvider {
@@ -156,6 +188,7 @@ public final class ObjectGraphScanner {
         public final int maxDepthReached;
         public final boolean budgetExhausted;
         public final String stopReason;
+        public final int staticClassesScanned;
 
         public ScanResult(
                 List<Match> matches,
@@ -164,11 +197,23 @@ public final class ObjectGraphScanner {
                 boolean budgetExhausted,
                 String stopReason
         ) {
+            this(matches, visitedNodes, maxDepthReached, budgetExhausted, stopReason, 0);
+        }
+
+        public ScanResult(
+                List<Match> matches,
+                int visitedNodes,
+                int maxDepthReached,
+                boolean budgetExhausted,
+                String stopReason,
+                int staticClassesScanned
+        ) {
             this.matches = Collections.unmodifiableList(matches);
             this.visitedNodes = visitedNodes;
             this.maxDepthReached = maxDepthReached;
             this.budgetExhausted = budgetExhausted;
             this.stopReason = stopReason != null ? stopReason : "";
+            this.staticClassesScanned = staticClassesScanned;
         }
     }
 
@@ -233,7 +278,9 @@ public final class ObjectGraphScanner {
                 || prefix.startsWith("kotlin.")
                 || prefix.startsWith("kotlinx.")
                 || prefix.startsWith("dalvik.")
-                || prefix.startsWith("sun.");
+                || prefix.startsWith("sun.")
+                || prefix.startsWith("com.sun.")
+                || prefix.startsWith("com.google.android.material.");
     }
 
     private static boolean isGenericTwoSegmentPrefix(String twoSeg) {
@@ -250,7 +297,7 @@ public final class ObjectGraphScanner {
             ScanBudget budget
     ) {
         if (root == null) {
-            return new ScanResult(Collections.emptyList(), 0, 0, false, "null-root");
+            return new ScanResult(Collections.emptyList(), 0, 0, false, "null-root", 0);
         }
         return scanRoots(
                 Collections.singletonList(new NamedRoot(rootName, root)),
@@ -265,7 +312,7 @@ public final class ObjectGraphScanner {
             ScanBudget budget
     ) {
         if (roots == null || roots.isEmpty() || matcher == null) {
-            return new ScanResult(Collections.emptyList(), 0, 0, false, "empty-input");
+            return new ScanResult(Collections.emptyList(), 0, 0, false, "empty-input", 0);
         }
         ScanBudget effectiveBudget = budget != null ? budget : ScanBudget.defaults();
 
@@ -325,7 +372,14 @@ public final class ObjectGraphScanner {
             expandChildren(current, queue, visited, visitedStaticClasses, effectiveBudget);
         }
 
-        return new ScanResult(matches, visitedNodes, maxDepthReached, budgetExhausted, stopReason);
+        return new ScanResult(
+                matches,
+                visitedNodes,
+                maxDepthReached,
+                budgetExhausted,
+                stopReason,
+                visitedStaticClasses.size()
+        );
     }
 
     private static void expandChildren(
@@ -336,7 +390,7 @@ public final class ObjectGraphScanner {
             ScanBudget budget
     ) {
         Object node = frame.value;
-        if (node == null || isLeafType(node.getClass())) {
+        if (node == null || shouldSkipNode(node.getClass())) {
             return;
         }
         int nextDepth = frame.depth + 1;
@@ -395,29 +449,37 @@ public final class ObjectGraphScanner {
 
         int maxStatic = budget.getMaxStaticClasses();
         List<String> staticPrefixes = budget.getStaticClassPrefixes();
+        boolean allNonFrameworkStatics = budget.isScanAllNonFrameworkStatics();
 
         for (Class<?> c = node.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            if (shouldSkipDeclaringClass(c)) {
+                continue;
+            }
             Field[] fields;
             try {
                 fields = c.getDeclaredFields();
             } catch (Throwable ignored) {
                 continue;
             }
-            boolean scanStaticsOfClass = maxStatic > 0
+            boolean eligibleForStatic = maxStatic > 0
                     && visitedStaticClasses.size() < maxStatic
-                    && matchesAnyPrefix(c.getName(), staticPrefixes)
+                    && (allNonFrameworkStatics
+                        ? !isFrameworkPrefix(c.getName())
+                        : matchesAnyPrefix(c.getName(), staticPrefixes));
+            boolean scanStaticsOfClass = eligibleForStatic
                     && visitedStaticClasses.put(c, Boolean.TRUE) == null;
 
             for (Field f : fields) {
                 if (visited.size() >= maxNodes * 2) {
                     return;
                 }
-                if (f.getType().isPrimitive()) {
+                Class<?> ft = f.getType();
+                if (ft.isPrimitive()) {
                     continue;
                 }
                 boolean isStatic = Modifier.isStatic(f.getModifiers());
                 if (isStatic) {
-                    if (!scanStaticsOfClass || f.isSynthetic() || isLeafType(f.getType())) {
+                    if (!scanStaticsOfClass || f.isSynthetic() || shouldSkipNode(ft)) {
                         continue;
                     }
                     try {
@@ -460,9 +522,115 @@ public final class ObjectGraphScanner {
         if (child == null) {
             return;
         }
+        if (shouldSkipNode(child.getClass())) {
+            return;
+        }
         if (visited.put(child, Boolean.TRUE) == null) {
             queue.addLast(new Frame(child, path, depth));
         }
+    }
+
+    /**
+     * Skips Android UI/graphics/resource/system plumbing classes so BFS focuses its node budget
+     * on application-domain, DI, ViewModel, Fragment, and networking objects.
+     */
+    public static boolean shouldSkipNode(Class<?> cls) {
+        if (cls == null) {
+            return true;
+        }
+        if (cls.isArray() || Collection.class.isAssignableFrom(cls) || Map.class.isAssignableFrom(cls)
+                || Proxy.isProxyClass(cls)) {
+            return false;
+        }
+        if (isLeafType(cls)) {
+            return true;
+        }
+        String name = cls.getName();
+        if (isAllowlistedNode(name)) {
+            return false;
+        }
+        return name.startsWith("android.content.res.")
+                || name.startsWith("android.graphics.")
+                || name.startsWith("android.view.")
+                || name.startsWith("android.widget.")
+                || name.startsWith("android.text.")
+                || name.startsWith("android.animation.")
+                || name.startsWith("android.transition.")
+                || name.startsWith("android.hardware.")
+                || name.startsWith("android.media.")
+                || name.startsWith("android.telephony.")
+                || name.startsWith("android.location.")
+                || name.startsWith("android.bluetooth.")
+                || name.startsWith("android.webkit.")
+                || name.startsWith("android.content.pm.")
+                || name.startsWith("android.database.")
+                || name.startsWith("android.app.Notification")
+                || "android.os.Handler".equals(name)
+                || "android.os.Looper".equals(name)
+                || "android.os.MessageQueue".equals(name)
+                || "android.os.Message".equals(name)
+                || "android.os.Parcel".equals(name)
+                || "android.os.Binder".equals(name)
+                || "android.os.BinderProxy".equals(name)
+                || "android.net.ConnectivityManager".equals(name)
+                || "android.content.ContentResolver".equals(name)
+                || "android.app.ContextImpl".equals(name)
+                || "android.app.LoadedApk".equals(name)
+                || "android.app.ActivityThread".equals(name)
+                || "android.app.Instrumentation".equals(name)
+                || "android.app.ResourcesManager".equals(name)
+                || "android.app.SharedPreferencesImpl".equals(name)
+                || name.startsWith("androidx.core.view.")
+                || name.startsWith("androidx.recyclerview.")
+                || name.startsWith("androidx.constraintlayout.")
+                || name.startsWith("androidx.appcompat.widget.")
+                || name.startsWith("com.google.android.material.")
+                || "java.lang.ref.ReferenceQueue".equals(name)
+                || name.startsWith("java.nio.")
+                || name.startsWith("java.io.")
+                || name.startsWith("java.security.")
+                || "java.util.Locale".equals(name)
+                || "java.util.TimeZone".equals(name)
+                || "java.util.Calendar".equals(name)
+                || "java.util.GregorianCalendar".equals(name)
+                || "java.util.Date".equals(name)
+                || name.startsWith("java.util.regex.")
+                || name.startsWith("java.util.logging.");
+    }
+
+    private static boolean isAllowlistedNode(String name) {
+        return name.startsWith("okhttp3.")
+                || name.startsWith("retrofit2.")
+                || name.startsWith("okio.")
+                || name.startsWith("mtopsdk.")
+                || name.startsWith("anet.")
+                || name.startsWith("javax.net.")
+                || name.startsWith("javax.inject.")
+                || name.startsWith("dagger.")
+                || name.startsWith("androidx.lifecycle.")
+                || name.startsWith("androidx.fragment.app.")
+                || name.startsWith("androidx.activity.")
+                || name.startsWith("java.util.concurrent.")
+                || "kotlin.SynchronizedLazyImpl".equals(name)
+                || "kotlin.SafePublicationLazyImpl".equals(name)
+                || "kotlin.InitializedLazyImpl".equals(name)
+                || "kotlin.UnsafeLazyImpl".equals(name)
+                || (name.startsWith("kotlin.") && name.contains("Lazy"));
+    }
+
+    /**
+     * Avoids expanding internal framework base fields on {@code Activity}/{@code Application}/
+     * {@code Context} while still expanding every concrete app subclass and Jetpack container.
+     */
+    private static boolean shouldSkipDeclaringClass(Class<?> declaringClass) {
+        String name = declaringClass.getName();
+        return "android.app.Activity".equals(name)
+                || "android.app.Application".equals(name)
+                || "android.app.Service".equals(name)
+                || "android.content.ContextWrapper".equals(name)
+                || "android.view.ContextThemeWrapper".equals(name)
+                || "android.content.Context".equals(name)
+                || "androidx.appcompat.app.AppCompatActivity".equals(name);
     }
 
     private static boolean isLeafType(Class<?> cls) {
@@ -473,6 +641,7 @@ public final class ObjectGraphScanner {
                 || cls == Class.class
                 || cls == Boolean.class
                 || cls == Character.class
+                || Throwable.class.isAssignableFrom(cls)
                 || Number.class.isAssignableFrom(cls)
                 || Reference.class.isAssignableFrom(cls)) {
             return true;

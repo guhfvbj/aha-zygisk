@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -30,11 +31,19 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class RetrofitNetworkProbe implements NetworkProbe {
 
     private static final int MAX_UNWRAP_DEPTH = 3;
+    private static final int MAX_CLASS_CACHE_SIZE = 2048;
+
+    private static final ConcurrentHashMap<Class<?>, Boolean> CLASS_RETROFIT_CACHE = new ConcurrentHashMap<>();
 
     private final OkHttpNetworkProbe okHttpProbe;
     private final WeakIdentitySet<Object> discoveredRetrofits = new WeakIdentitySet<>();
     private final CopyOnWriteArrayList<ObjectGraphScanner.RootProvider> rootProviders =
             new CopyOnWriteArrayList<>();
+    private volatile String lastScanSummary = "none";
+
+    public String getLastScanSummary() {
+        return lastScanSummary;
+    }
 
     public RetrofitNetworkProbe(OkHttpNetworkProbe okHttpProbe) {
         this.okHttpProbe = okHttpProbe != null ? okHttpProbe : new OkHttpNetworkProbe();
@@ -75,6 +84,7 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
             }
         }
         if (roots.isEmpty()) {
+            lastScanSummary = "no-roots";
             return new AttachResult(0, 0, "no-roots");
         }
 
@@ -83,6 +93,9 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
                 RetrofitNetworkProbe::isRetrofitLike,
                 OkHttpNetworkProbe.buildProbeScanBudget(context)
         );
+        lastScanSummary = "visited=" + scan.visitedNodes
+                + "/static=" + scan.staticClassesScanned
+                + "/stop=" + scan.stopReason;
 
         int discovered = 0;
         int newlyAttachedOkHttp = 0;
@@ -111,19 +124,24 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
             String tag = !baseUrl.isEmpty() ? baseUrl : retrofit.getClass().getSimpleName();
             registry.register(HostClientRegistry.ClientType.RETROFIT, tag, retrofit);
         }
+        Object callFactory = extractCallFactory(retrofit);
         boolean isNew = discoveredRetrofits.add(retrofit);
         if (isNew) {
             RuntimeLogger.i("RetrofitNetworkProbe discovered " + retrofit.getClass().getName()
-                    + (baseUrl.isEmpty() ? "" : " (baseUrl=" + baseUrl + ")"));
+                    + " (callFactory=" + (callFactory != null ? callFactory.getClass().getName() : "null")
+                    + (baseUrl.isEmpty() ? "" : ", baseUrl=" + baseUrl) + ")");
         }
 
-        Object callFactory = extractCallFactory(retrofit);
         if (callFactory == null) {
             return false;
         }
         Object okHttpClient = unwrapOkHttpClient(callFactory, 0, new IdentityHashMap<>());
         if (okHttpClient != null) {
             return okHttpProbe.attachClient(okHttpClient, context, pipeline, registry);
+        }
+        if (isNew) {
+            RuntimeLogger.w("RetrofitNetworkProbe could not unwrap OkHttpClient from callFactory="
+                    + callFactory.getClass().getName());
         }
         return false;
     }
@@ -137,7 +155,12 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
             return false;
         }
         Class<?> cls = candidate.getClass();
+        Boolean cached = CLASS_RETROFIT_CACHE.get(cls);
+        if (cached != null) {
+            return cached;
+        }
         if ("retrofit2.Retrofit".equals(cls.getName())) {
+            cacheRetrofitClass(cls, true);
             return true;
         }
         // Reject common JDK/collection/Android framework types early
@@ -145,15 +168,20 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
         if (pkg.startsWith("java.") || pkg.startsWith("javax.")
                 || pkg.startsWith("android.") || pkg.startsWith("androidx.")
                 || pkg.startsWith("kotlin.") || pkg.startsWith("kotlinx.")) {
+            cacheRetrofitClass(cls, false);
             return false;
         }
         if (OkHttpNetworkProbe.isOkHttpClient(candidate)) {
+            cacheRetrofitClass(cls, false);
             return false;
         }
 
         boolean hasServiceMap = false;
         boolean hasBaseUrl = false;
         boolean hasCallFactory = false;
+        boolean hasFactoryList = false;
+        boolean couldHoldMapField = false;
+        int refFieldCount = 0;
 
         for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
             Field[] fields;
@@ -164,12 +192,21 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
             }
             for (Field f : fields) {
                 if (Modifier.isStatic(f.getModifiers())) continue;
+                Class<?> ft = f.getType();
+                if (!ft.isPrimitive()) {
+                    refFieldCount++;
+                    if (Map.class.isAssignableFrom(ft) || ft == Object.class) {
+                        couldHoldMapField = true;
+                    }
+                }
                 try {
                     f.setAccessible(true);
                     Object val = f.get(candidate);
                     if (val == null) continue;
                     if (val instanceof Map) {
                         hasServiceMap = true;
+                    } else if (val instanceof List) {
+                        hasFactoryList = true;
                     } else if (isUrlLike(val)) {
                         hasBaseUrl = true;
                     } else if (isCallFactoryLike(val)) {
@@ -179,7 +216,39 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
                 }
             }
         }
-        return hasServiceMap && hasBaseUrl && hasCallFactory;
+        if (!couldHoldMapField || refFieldCount < 3) {
+            cacheRetrofitClass(cls, false);
+            return false;
+        }
+        boolean matched = hasServiceMap && hasCallFactory && (hasBaseUrl || (hasFactoryList && hasCreateClassMethod(cls)));
+        if (matched) {
+            cacheRetrofitClass(cls, true);
+        }
+        return matched;
+    }
+
+    private static void cacheRetrofitClass(Class<?> cls, boolean value) {
+        if (CLASS_RETROFIT_CACHE.size() >= MAX_CLASS_CACHE_SIZE) {
+            CLASS_RETROFIT_CACHE.clear();
+        }
+        CLASS_RETROFIT_CACHE.put(cls, value);
+    }
+
+    private static boolean hasCreateClassMethod(Class<?> cls) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                for (Method m : c.getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic()) continue;
+                    Class<?>[] params = m.getParameterTypes();
+                    if (params.length == 1 && params[0] == Class.class
+                            && m.getReturnType() != void.class && !m.getReturnType().isPrimitive()) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     private static boolean isUrlLike(Object val) {

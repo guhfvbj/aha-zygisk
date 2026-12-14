@@ -804,4 +804,213 @@ public class NetworkProbesTest {
             HostStaticSingletonHolder.INSTANCE = null;
         }
     }
+
+    // ---- Obfuscated OkHttp with raw erased List fields (primary empty, network list populated) ----
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    public static final class RawListObfOkHttpClient implements ObfCallFactory {
+        private final List c; // primary interceptors: empty raw List (no generic signature)
+        private final List d; // networkInterceptors: raw List containing one ObfInterceptor
+        @SuppressWarnings("unused")
+        private final SocketFactory e = SocketFactory.getDefault();
+        @SuppressWarnings("unused")
+        private final ProxySelector f = ProxySelector.getDefault();
+        private final ObfResponse scriptedResponse;
+
+        public RawListObfOkHttpClient(ObfResponse scriptedResponse) {
+            this.c = Collections.unmodifiableList(new ArrayList());
+            List net = new ArrayList();
+            net.add((ObfInterceptor) chain -> chain.b(chain.a()));
+            this.d = Collections.unmodifiableList(net);
+            this.scriptedResponse = scriptedResponse;
+        }
+
+        @Override
+        public ObfCall a(ObfRequest req) {
+            return () -> runAll(req);
+        }
+
+        private ObfResponse runAll(ObfRequest req) throws IOException {
+            List combined = new ArrayList(c.size() + d.size());
+            combined.addAll(c);
+            combined.addAll(d);
+            return runChain(combined, 0, req);
+        }
+
+        private ObfResponse runChain(List list, int idx, ObfRequest req) throws IOException {
+            if (idx >= list.size()) {
+                return scriptedResponse;
+            }
+            ObfInterceptor it = (ObfInterceptor) list.get(idx);
+            return it.a(new ObfChain() {
+                @Override
+                public ObfRequest a() { return req; }
+
+                @Override
+                public ObfResponse b(ObfRequest nextReq) throws IOException {
+                    return runChain(list, idx + 1, nextReq);
+                }
+            });
+        }
+    }
+
+    // ---- Obfuscated Retrofit whose baseUrl has no http:// toString(), identified via Map + List + create(Class) ----
+
+    public static final class ObfRetrofitNoUrlToString {
+        @SuppressWarnings("unused")
+        private final Map<Object, Object> a = new HashMap<>();
+        @SuppressWarnings("unused")
+        private final List<Object> b = Collections.singletonList(new Object());
+        @SuppressWarnings("unused")
+        private final Object c = new Object(); // obfuscated baseUrl without http:// toString()
+        @SuppressWarnings("unused")
+        private final ObfCallFactory d;
+
+        public ObfRetrofitNoUrlToString(ObfCallFactory factory) {
+            this.d = factory;
+        }
+
+        @SuppressWarnings("unused")
+        public <T> T m(Class<T> service) {
+            return null;
+        }
+    }
+
+    public static final class FakeViewModelStore {
+        @SuppressWarnings("unused")
+        private final Map<String, Object> mMap = new HashMap<>();
+
+        public void put(String key, Object vm) {
+            mMap.put(key, vm);
+        }
+    }
+
+    public static final class FakeFeedViewModel {
+        @SuppressWarnings("unused")
+        private final Object clientRef;
+
+        public FakeFeedViewModel(Object clientRef) {
+            this.clientRef = clientRef;
+        }
+    }
+
+    public static final class FakeViewModelActivity extends Activity {
+        private final FakeViewModelStore store = new FakeViewModelStore();
+
+        public FakeViewModelStore getViewModelStore() {
+            return store;
+        }
+
+        @Override
+        public boolean isDestroyed() {
+            return false;
+        }
+    }
+
+    @Test
+    public void obfuscatedOkHttpRecoversInterceptorFromSecondRawListAndObfuscatedRetrofit() throws Exception {
+        List<CaptureRecord> captured = new ArrayList<>();
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(),
+                new PreciseRedundancySampler(),
+                null,
+                CaptureRecordProcessor.PASSTHROUGH,
+                captured::add
+        );
+        HostClientRegistry registry = new HostClientRegistry();
+
+        ObfResponseBody liveBody = new ObfResponseBody("application/json", "{\"ok\":true}");
+        ObfResponse scripted = new ObfResponse(200, new ObfHeaders("Content-Type", "application/json"), liveBody);
+        RawListObfOkHttpClient rawClient = new RawListObfOkHttpClient(scripted);
+        assertTrue(OkHttpNetworkProbe.isOkHttpClient(rawClient));
+
+        ObfRetrofitNoUrlToString obfRetrofit = new ObfRetrofitNoUrlToString(rawClient);
+        assertTrue(RetrofitNetworkProbe.isRetrofitLike(obfRetrofit));
+
+        OkHttpNetworkProbe okProbe = new OkHttpNetworkProbe();
+        RetrofitNetworkProbe retrofitProbe = new RetrofitNetworkProbe(okProbe);
+        retrofitProbe.addRootProvider(c -> Collections.singletonList(
+                new ObjectGraphScanner.NamedRoot("xhsObf", obfRetrofit)
+        ));
+
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.xingin.xhs", "com.xingin.xhs"
+        );
+        NetworkProbe.AttachResult attach = retrofitProbe.scanAndAttach(ctx, pipeline, registry);
+        assertEquals(1, attach.discoveredClients);
+        assertEquals(1, attach.newlyAttachedClients);
+
+        rawClient.a(new ObfRequest(
+                "GET",
+                "https://edith.xiaohongshu.com/api/sns/v1/feed",
+                new ObfHeaders("X-Trace", "t99"),
+                null
+        )).a();
+
+        assertEquals(1, captured.size());
+        assertEquals("GET edith.xiaohongshu.com/api/sns/v1/feed", captured.get(0).endpointKey);
+        assertFalse(liveBody.consumed.get());
+    }
+
+    @Test
+    public void trafficProbePluginExtractsViewModelFromActivityAndRecognizesWrapperStubs() throws Exception {
+        assertTrue(ZygiskEntry.isStubApplicationClassName("com.netease.nis.wrapper.MyApplication"));
+        assertTrue(ZygiskEntry.isStubApplicationClassName("com.secneo.apkwrapper.AW"));
+        assertTrue(ZygiskEntry.isStubApplicationClassName("com.qihoo.util.StubApplication"));
+        assertTrue(ZygiskEntry.isStubApplicationClassName("s.h.e.l.l.S"));
+        assertFalse(ZygiskEntry.isStubApplicationClassName("com.coolapk.market.CoolMarketApplication"));
+
+        List<CaptureRecord> captured = new ArrayList<>();
+        ObfResponseBody liveBody = new ObfResponseBody("application/json", "{\"items\":[]}");
+        ObfResponse scripted = new ObfResponse(200, new ObfHeaders("Content-Type", "application/json"), liveBody);
+        ObfOkHttpClient obfClient = new ObfOkHttpClient(scripted);
+
+        FakeViewModelActivity act = new FakeViewModelActivity();
+        act.getViewModelStore().put("feedVm", new FakeFeedViewModel(obfClient));
+
+        TrafficProbePlugin plugin = new TrafficProbePlugin(
+                Collections.singleton("com.coolapk.market"),
+                captured::add,
+                CaptureRecordProcessor.PASSTHROUGH,
+                new long[0]
+        );
+        plugin.getPageTracker().recordActivityInstance(act);
+
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.coolapk.market", "com.coolapk.market"
+        );
+        plugin.onAttach(ctx);
+
+        assertEquals(1, plugin.getClientRegistry().countAlive(HostClientRegistry.ClientType.OKHTTP));
+        obfClient.a(new ObfRequest(
+                "GET",
+                "https://api.coolapk.com/v6/main/indexV8",
+                new ObfHeaders("X-App-Id", "com.coolapk.market"),
+                null
+        )).a();
+        assertEquals(1, captured.size());
+        assertEquals("GET api.coolapk.com/v6/main/indexV8", captured.get(0).endpointKey);
+        plugin.onDetach();
+    }
+
+    @Test
+    public void perClassClassificationCachesRemainConsistentAcrossRepeatedCalls() {
+        ObfResponse scripted = new ObfResponse(
+                200,
+                new ObfHeaders("Content-Type", "application/json"),
+                new ObfResponseBody("application/json", "{}")
+        );
+        ObfOkHttpClient okClient = new ObfOkHttpClient(scripted);
+        ObfRetrofitNoUrlToString retrofit = new ObfRetrofitNoUrlToString(okClient);
+        Object unrelated = new FakeFeedViewModel("not-a-client");
+
+        for (int i = 0; i < 5; i++) {
+            assertTrue(OkHttpNetworkProbe.isOkHttpClient(okClient));
+            assertFalse(OkHttpNetworkProbe.isOkHttpClient(unrelated));
+            assertFalse(OkHttpNetworkProbe.isOkHttpClient(retrofit));
+            assertTrue(RetrofitNetworkProbe.isRetrofitLike(retrofit));
+            assertFalse(RetrofitNetworkProbe.isRetrofitLike(unrelated));
+            assertFalse(RetrofitNetworkProbe.isRetrofitLike(okClient));
+        }
+    }
 }

@@ -8,7 +8,12 @@ import com.protohub.zygisk.runtime.RuntimeLogger;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -77,10 +82,27 @@ public final class ZygiskEntry {
     }
 
     /**
-     * Resolves the active {@link Application} instance for the current process, preferring the
-     * JNI-reflected {@code ActivityThread.currentApplication()} handle passed during load.
+     * Resolves the active {@link Application} instance for the current process, preferring a
+     * non-wrapper {@link Application} from {@code ActivityThread.mAllApplications} if the initial
+     * application is a multi-stage wrapper/stub loader.
      */
     public static Application resolveCurrentApplication() {
+        Application primary = resolvePrimaryApplication();
+        if (primary == null || isStubApplication(primary)) {
+            List<Application> all = collectAllLiveApplications();
+            for (Application candidate : all) {
+                if (candidate != null && !isStubApplication(candidate)) {
+                    return candidate;
+                }
+            }
+            if (primary == null && !all.isEmpty()) {
+                return all.get(0);
+            }
+        }
+        return primary;
+    }
+
+    private static Application resolvePrimaryApplication() {
         Method m = jniCurrentAppMethod;
         if (m != null) {
             try {
@@ -124,20 +146,77 @@ public final class ZygiskEntry {
     }
 
     /**
-     * Identifies common multi-stage wrapper/stub {@link Application} classes that swap in the
-     * real {@link Application} shortly after initial creation.
+     * Collects all live {@link Application} instances known to {@code ActivityThread.mAllApplications}
+     * (plus {@code mInitialApplication}), deduplicated by identity.
+     */
+    public static List<Application> collectAllLiveApplications() {
+        List<Application> result = new ArrayList<>();
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object thread = at.getMethod("currentActivityThread").invoke(null);
+            if (thread != null) {
+                try {
+                    Field allField = at.getDeclaredField("mAllApplications");
+                    allField.setAccessible(true);
+                    Object rawList = allField.get(thread);
+                    if (rawList instanceof List) {
+                        List<?> copy;
+                        synchronized (rawList) {
+                            copy = new ArrayList<>((List<?>) rawList);
+                        }
+                        for (Object item : copy) {
+                            if (item instanceof Application && seen.add(item)) {
+                                result.add((Application) item);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                try {
+                    Field initField = at.getDeclaredField("mInitialApplication");
+                    initField.setAccessible(true);
+                    Object initApp = initField.get(thread);
+                    if (initApp instanceof Application && seen.add(initApp)) {
+                        result.add((Application) initApp);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return result;
+    }
+
+    /**
+     * Identifies common multi-stage wrapper/stub {@link Application} classes that delegate to or
+     * swap in the real {@link Application} shortly after initial creation.
      */
     public static boolean isStubApplication(Application app) {
         if (app == null) {
             return false;
         }
-        String clsName = app.getClass().getName();
+        return isStubApplicationClassName(app.getClass().getName());
+    }
+
+    public static boolean isStubApplicationClassName(String clsName) {
+        if (clsName == null || clsName.isEmpty()) {
+            return false;
+        }
         String lower = clsName.toLowerCase(Locale.US);
         return lower.contains("stubapplication")
                 || lower.contains("proxyapplication")
                 || lower.contains("wrapperapplication")
                 || lower.contains("stubshell")
-                || clsName.startsWith("com.ali.mobisecenhance.");
+                || lower.contains(".wrapper.myapplication")
+                || lower.startsWith("com.ali.mobisecenhance.")
+                || lower.startsWith("com.netease.nis.wrapper.")
+                || lower.startsWith("com.secneo.")
+                || lower.startsWith("com.tencent.stubshell.")
+                || lower.startsWith("com.qihoo.util.")
+                || lower.startsWith("com.stub.")
+                || lower.startsWith("s.h.e.l.l.")
+                || lower.startsWith("com.wrapper.proxyapplication.");
     }
 
     private static void startApplicationWaiter() {

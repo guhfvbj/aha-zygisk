@@ -54,11 +54,13 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
     private static final int MAX_REQUEST_BODY_BYTES = 64 * 1024;
     private static final int MAX_RESPONSE_BODY_BYTES = 128 * 1024;
     private static final int MAX_DESCRIPTOR_CACHE_SIZE = 512;
+    private static final int MAX_CLASS_CACHE_SIZE = 2048;
 
     private static final Set<String> HTTP_METHODS = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT")
     ));
 
+    private static final ConcurrentHashMap<Class<?>, Boolean> CLASS_OKHTTP_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, ChainDescriptor> CHAIN_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, RequestDescriptor> REQUEST_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, ResponseDescriptor> RESPONSE_CACHE = new ConcurrentHashMap<>();
@@ -66,6 +68,11 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
     private final WeakIdentitySet<Object> attachedClients = new WeakIdentitySet<>();
     private final CopyOnWriteArrayList<ObjectGraphScanner.RootProvider> rootProviders =
             new CopyOnWriteArrayList<>();
+    private volatile String lastScanSummary = "none";
+
+    public String getLastScanSummary() {
+        return lastScanSummary;
+    }
 
     public void addRootProvider(ObjectGraphScanner.RootProvider provider) {
         if (provider != null) {
@@ -120,11 +127,16 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                     OkHttpNetworkProbe::isOkHttpClient,
                     budget
             );
+            lastScanSummary = "visited=" + scan.visitedNodes
+                    + "/static=" + scan.staticClassesScanned
+                    + "/stop=" + scan.stopReason;
             for (ObjectGraphScanner.Match match : scan.matches) {
                 if (match.value != null && seen.add(match.value)) {
                     candidates.add(match.value);
                 }
             }
+        } else {
+            lastScanSummary = "no-roots";
         }
 
         int newlyAttached = 0;
@@ -137,19 +149,8 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
     }
 
     static ObjectGraphScanner.ScanBudget buildProbeScanBudget(AppRuntimeContext context) {
-        String appClsName = (context != null && context.getApplication() != null)
-                ? context.getApplication().getClass().getName()
-                : "";
-        String pkgName = context != null ? context.getPackageName() : "";
-        List<String> prefixes = ObjectGraphScanner.deriveHostPackagePrefixes(pkgName, appClsName);
-        return new ObjectGraphScanner.ScanBudget(
-                5,
-                384,
-                ObjectGraphScanner.ScanBudget.DEFAULT_MAX_MATCHES,
-                60L,
-                prefixes,
-                ObjectGraphScanner.ScanBudget.DEFAULT_MAX_STATIC_CLASSES
-        );
+        return ObjectGraphScanner.ScanBudget.defaults()
+                .withAllNonFrameworkStatics(ObjectGraphScanner.ScanBudget.DEFAULT_MAX_STATIC_CLASSES);
     }
 
     /**
@@ -178,6 +179,8 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         InterceptorSlot slot = resolveInterceptorSlot(client, fallbackCl);
         if (slot == null || slot.listField == null || slot.interceptorIface == null
                 || !slot.interceptorIface.isInterface()) {
+            RuntimeLogger.w("OkHttpNetworkProbe failed to attach to " + client.getClass().getName()
+                    + ": reason=no-interceptor-slot");
             return false;
         }
 
@@ -197,6 +200,8 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                 fallbackCl
         );
         if (proxyInterceptor == null) {
+            RuntimeLogger.w("OkHttpNetworkProbe failed to attach to " + client.getClass().getName()
+                    + ": reason=proxy-wrap-failed (iface=" + slot.interceptorIface.getName() + ")");
             return false;
         }
 
@@ -210,11 +215,14 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
             attachedClients.add(client);
             if (res.replacedCount > 0) {
                 RuntimeLogger.i("OkHttpNetworkProbe attached to " + client.getClass().getName()
-                        + " (field=" + slot.listField.getName()
+                        + " (slot=" + slot.listField.getName()
                         + ", iface=" + slot.interceptorIface.getName()
                         + ", totalInterceptors=" + res.totalElements + ")");
                 return true;
             }
+        } else {
+            RuntimeLogger.w("OkHttpNetworkProbe failed to attach to " + client.getClass().getName()
+                    + ": reason=" + res.detail + " (slot=" + slot.listField.getName() + ")");
         }
         return false;
     }
@@ -229,11 +237,17 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
             return false;
         }
         Class<?> cls = candidate.getClass();
+        Boolean cached = CLASS_OKHTTP_CACHE.get(cls);
+        if (cached != null) {
+            return cached;
+        }
         String name = cls.getName();
-        if ("okhttp3.OkHttpClient".equals(name)) {
+        if ("okhttp3.OkHttpClient".equals(name) || AppRuntimeContext.matchesHierarchy(cls, "okhttp3.OkHttpClient")) {
+            cacheOkHttpClass(cls, true);
             return true;
         }
         if (isFrameworkClass(name)) {
+            cacheOkHttpClass(cls, false);
             return false;
         }
 
@@ -243,6 +257,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                 && !Modifier.isStatic(namedInterceptors.getModifiers())
                 && List.class.isAssignableFrom(namedInterceptors.getType())
                 && hasSingleArgMethodNamed(cls, "newCall")) {
+            cacheOkHttpClass(cls, true);
             return true;
         }
 
@@ -282,12 +297,14 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         }
 
         if (listFields.size() < 2) {
+            cacheOkHttpClass(cls, false);
             return false;
         }
 
         boolean hasSingleMethodFactoryIface = implementsCallFactoryInterface(cls);
         boolean hasCallFactoryMethod = hasSingleMethodFactoryIface || hasStructuralCallFactoryMethod(cls);
-        if (!hasCallFactoryMethod) {
+        if (!hasCallFactoryMethod || (networkSignals < 2 && !hasSingleMethodFactoryIface)) {
+            cacheOkHttpClass(cls, false);
             return false;
         }
 
@@ -299,10 +316,26 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
             }
         }
         if (!hasInterceptorList) {
+            hasInterceptorList = findInterceptorInterfaceViaBuilder(cls) != null;
+        }
+        if (!hasInterceptorList) {
+            // Only cache false when lists are non-empty or generic-typed; avoid caching if a raw
+            // list simply happened to be empty on a partial instance.
+            if (networkSignals < 2) {
+                cacheOkHttpClass(cls, false);
+            }
             return false;
         }
 
-        return networkSignals >= 2 || hasSingleMethodFactoryIface;
+        cacheOkHttpClass(cls, true);
+        return true;
+    }
+
+    private static void cacheOkHttpClass(Class<?> cls, boolean value) {
+        if (CLASS_OKHTTP_CACHE.size() >= MAX_CLASS_CACHE_SIZE) {
+            CLASS_OKHTTP_CACHE.clear();
+        }
+        CLASS_OKHTTP_CACHE.put(cls, value);
     }
 
     private static boolean classHasExecutorServiceField(Class<?> cls) {
@@ -402,8 +435,9 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
             }
         }
 
-        // 2. Obfuscated path: scan non-static List fields in declared order (OkHttp declares
-        //    interceptors before networkInterceptors) and inspect generic ParameterizedType / runtime elements.
+        // 2. Obfuscated path: inspect all non-static List fields in declared order (covering both
+        //    interceptors and networkInterceptors, even when R8 strips generic signatures on an empty list).
+        List<Field> listFields = new ArrayList<>();
         for (Class<?> c = clientCls; c != null && c != Object.class; c = c.getSuperclass()) {
             Field[] fields;
             try {
@@ -412,14 +446,104 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                 continue;
             }
             for (Field f : fields) {
-                if (Modifier.isStatic(f.getModifiers()) || !List.class.isAssignableFrom(f.getType())) {
-                    continue;
-                }
-                Class<?> iface = resolveInterceptorInterfaceFromField(client, f);
-                if (iface != null) {
+                if (!Modifier.isStatic(f.getModifiers()) && List.class.isAssignableFrom(f.getType())) {
                     f.setAccessible(true);
-                    return new InterceptorSlot(f, iface);
+                    listFields.add(f);
                 }
+            }
+        }
+
+        InterceptorSlot genericSlot = null;
+        InterceptorSlot runtimeSlot = null;
+        Field firstEmptyListField = null;
+
+        for (Field f : listFields) {
+            Class<?> genericIface = extractGenericListInterface(f);
+            if (genericSlot == null && genericIface != null && isInterceptorInterface(genericIface)) {
+                genericSlot = new InterceptorSlot(f, genericIface);
+            }
+            List<Object> existing = ChainProxySupport.snapshotListField(client, f);
+            if (existing.isEmpty()) {
+                if (firstEmptyListField == null) {
+                    firstEmptyListField = f;
+                }
+            } else if (runtimeSlot == null) {
+                for (Object elem : existing) {
+                    if (elem == null) continue;
+                    for (Class<?> iface : ChainProxySupport.collectAllInterfaces(elem.getClass())) {
+                        if (isInterceptorInterface(iface)) {
+                            runtimeSlot = new InterceptorSlot(f, iface);
+                            break;
+                        }
+                    }
+                    if (runtimeSlot != null) break;
+                }
+            }
+        }
+
+        // If "interceptors" kept its name, attach to it using any discovered Interceptor interface
+        if (named != null && !Modifier.isStatic(named.getModifiers())
+                && List.class.isAssignableFrom(named.getType())) {
+            Class<?> recovered = genericSlot != null ? genericSlot.interceptorIface
+                    : (runtimeSlot != null ? runtimeSlot.interceptorIface : findInterceptorInterfaceViaBuilder(clientCls));
+            if (recovered != null) {
+                return new InterceptorSlot(named, recovered);
+            }
+        }
+
+        if (genericSlot != null) {
+            return genericSlot;
+        }
+        if (runtimeSlot != null) {
+            return runtimeSlot;
+        }
+        // Fallback when both interceptor lists are empty and generic signatures were erased:
+        // recover Interceptor interface from Builder.addInterceptor(I) and attach to the first empty List
+        // (protocols & connectionSpecs are always non-empty on live OkHttpClient instances).
+        if (firstEmptyListField != null) {
+            Class<?> builderIface = findInterceptorInterfaceViaBuilder(clientCls);
+            if (builderIface != null) {
+                return new InterceptorSlot(firstEmptyListField, builderIface);
+            }
+        }
+        return null;
+    }
+
+    private static Class<?> findInterceptorInterfaceViaBuilder(Class<?> clientCls) {
+        List<Class<?>> builderCandidates = new ArrayList<>();
+        try {
+            for (Class<?> nested : clientCls.getDeclaredClasses()) {
+                if (!nested.isInterface() && !nested.isEnum() && !isFrameworkClass(nested.getName())) {
+                    builderCandidates.add(nested);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // Also check 0-arg methods like newBuilder() returning a Builder type
+        try {
+            for (Method m : clientCls.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers()) && m.getParameterTypes().length == 0) {
+                    Class<?> ret = m.getReturnType();
+                    if (isNonFrameworkObjectType(ret) && !ret.isInterface() && !ret.isEnum()
+                            && ret != clientCls && !builderCandidates.contains(ret)) {
+                        builderCandidates.add(ret);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        for (Class<?> builderCls : builderCandidates) {
+            try {
+                for (Method m : builderCls.getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic()) continue;
+                    if (m.getParameterTypes().length != 1) continue;
+                    Class<?> param = m.getParameterTypes()[0];
+                    if (param.isInterface() && isInterceptorInterface(param)) {
+                        return param;
+                    }
+                }
+            } catch (Throwable ignored) {
             }
         }
         return null;

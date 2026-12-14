@@ -25,8 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class RuntimeBootstrap {
 
-    private static final int APP_SWAP_WATCH_SWEEPS = 6;
-    private static final long APP_SWAP_WATCH_INTERVAL_MS = 2000L;
+    private static final int APP_SWAP_WATCH_SWEEPS = 20;
+    private static final long APP_SWAP_WATCH_INTERVAL_MS = 500L;
 
     private static final AtomicBoolean STARTED = new AtomicBoolean(false);
     private static final PluginRegistry REGISTRY = new PluginRegistry();
@@ -87,7 +87,9 @@ public final class RuntimeBootstrap {
         activeContext = context;
 
         RuntimeLogger.i("RuntimeBootstrap starting v" + BuildConfig.MODULE_VERSION
-                + " (process=" + processName + ", package=" + packageName + ")");
+                + " (process=" + processName
+                + ", package=" + packageName
+                + ", appClass=" + app.getClass().getName() + ")");
 
         List<HostPlugin> matched = REGISTRY.matchForProcess(processName, packageName);
         if (matched.isEmpty()) {
@@ -171,7 +173,8 @@ public final class RuntimeBootstrap {
                     return;
                 }
                 Application live = ZygiskEntry.resolveCurrentApplication();
-                if (live != null && live != current) {
+                if (live != null && live != current
+                        && (!ZygiskEntry.isStubApplication(live) || ZygiskEntry.isStubApplication(current))) {
                     current = live;
                     handleApplicationReplaced(live);
                 }

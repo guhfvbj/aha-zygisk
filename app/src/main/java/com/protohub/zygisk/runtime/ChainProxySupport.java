@@ -422,6 +422,10 @@ public final class ChainProxySupport {
                 listField.set(owner, cowList);
                 return new ReplaceResult(true, 1, 0, updated.size(), true, "appended-cow-list");
             }
+            if (listField.getType().isAssignableFrom(ArrayList.class)) {
+                listField.set(owner, updated);
+                return new ReplaceResult(true, 1, 0, updated.size(), false, "appended-array-list");
+            }
             return new ReplaceResult(false, 0, 0, snapshot.size(), false, "field-type-not-cow-compatible");
         } catch (Throwable t) {
             return new ReplaceResult(

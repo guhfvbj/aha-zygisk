@@ -3,6 +3,7 @@ package com.protohub.zygisk.probe;
 import android.app.Activity;
 import android.app.Application;
 
+import com.protohub.zygisk.ZygiskEntry;
 import com.protohub.zygisk.bridge.CompositeProtocolExecutor;
 import com.protohub.zygisk.bridge.HostClientRegistry;
 import com.protohub.zygisk.capture.CapturePipeline;
@@ -13,6 +14,7 @@ import com.protohub.zygisk.capture.PreciseRedundancySampler;
 import com.protohub.zygisk.capture.RotatingNdjsonWriter;
 import com.protohub.zygisk.capture.TrafficNoiseFilter;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
+import com.protohub.zygisk.runtime.DexStaticHolderIndexer;
 import com.protohub.zygisk.runtime.HostPlugin;
 import com.protohub.zygisk.runtime.ObjectGraphScanner;
 import com.protohub.zygisk.runtime.PluginRegistry;
@@ -21,12 +23,18 @@ import com.protohub.zygisk.runtime.RuntimeLogger;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Unified {@link HostPlugin} coordinating multi-stack zero-ART-hook traffic probing,
@@ -34,20 +42,57 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * registration, and lightweight protocol execution.
  *
  * <p>Performs one immediate bounded scan upon attach plus a strictly finite low-frequency
- * deferred rescan schedule to catch lazily constructed host network clients (from Application,
- * live foreground Activities, and bounded host-package static singletons), then exits the
- * rescan thread completely so steady-state polling overhead is zero.
+ * deferred rescan schedule (and bounded debounced scans on newly observed Activities while no
+ * clients are attached yet) over 5 pure-Java root sources: live Applications & callbacks, live
+ * Activities + ViewModels + Fragments, live network Threads/ThreadPoolExecutors, passive
+ * well-known open-source SDK holders, and bounded non-framework static singletons.
  */
 public final class TrafficProbePlugin implements HostPlugin {
 
     public static final String PLUGIN_ID = "protohub.traffic.probe";
     private static final long[] DEFAULT_RESCAN_DELAYS_MS = {1500L, 3000L, 6000L, 10000L};
-    private static final int MAX_STATIC_ROOTS_PER_SCAN = 24;
+    private static final int MAX_STATIC_ROOTS_PER_SCAN = 48;
+    private static final int MAX_APP_CALLBACK_ROOTS = 32;
+    private static final int MAX_THREAD_ENUM = 256;
+    private static final int MAX_QUEUE_SNAPSHOT_TASKS = 16;
+    private static final int MAX_FRAGMENT_DEPTH = 2;
+    private static final int MAX_ACTIVITY_TRIGGERED_SCANS = 4;
+    private static final long ACTIVITY_RESCAN_DEBOUNCE_MS = 1500L;
+
+    private static final String[] WELL_KNOWN_SDK_HOLDERS = {
+            "com.facebook.react.modules.network.OkHttpClientProvider",
+            "com.bumptech.glide.Glide",
+            "com.facebook.imagepipeline.core.ImagePipelineFactory",
+            "coil.Coil",
+            "com.squareup.picasso.Picasso",
+    };
+
+    private static final String[] NETWORK_THREAD_KEYWORDS = {
+            "okhttp", "retrofit", "mtop", "network", "http", "api",
+            "dispatcher", "connectionpool", "taskrunner",
+    };
+
+    private static final class RootCollectionStats {
+        int totalRoots;
+        int liveActivities;
+        int viewModels;
+        int fragments;
+        int netThreads;
+        int sdkHolders;
+        int staticRoots;
+        String dexSource = "none";
+        int dexCandidateHolders;
+        int dexLoadedHolders;
+        int dexLiveRoots;
+        int mapsDexRegions;
+        boolean procMemReadOk;
+    }
 
     private final Set<String> targets;
     private final HostClientRegistry clientRegistry;
     private final CompositeProtocolExecutor protocolExecutor;
     private final PageContextTracker pageTracker;
+    private final DexStaticHolderIndexer dexIndexer;
     private final OkHttpNetworkProbe okHttpProbe;
     private final RetrofitNetworkProbe retrofitProbe;
     private final MtopNetworkProbe mtopProbe;
@@ -57,10 +102,16 @@ public final class TrafficProbePlugin implements HostPlugin {
     private final CaptureSink injectedSink;
     private final CaptureRecordProcessor recordProcessor;
     private final AtomicBoolean detached = new AtomicBoolean(false);
+    private final AtomicInteger activityTriggeredScans = new AtomicInteger(0);
+    private final AtomicLong lastActivityScanMs = new AtomicLong(0L);
+    private final AtomicBoolean activityScanRunning = new AtomicBoolean(false);
 
     private volatile CapturePipeline pipeline;
     private volatile AppRuntimeContext currentContext;
     private volatile Thread rescanThread;
+    private volatile String captureDirLabel = "none";
+    private volatile RootCollectionStats lastRootStats = new RootCollectionStats();
+    private volatile List<ObjectGraphScanner.NamedRoot> activePassRoots;
 
     public TrafficProbePlugin() {
         this(
@@ -83,6 +134,7 @@ public final class TrafficProbePlugin implements HostPlugin {
         this.clientRegistry = new HostClientRegistry();
         this.protocolExecutor = new CompositeProtocolExecutor();
         this.pageTracker = new PageContextTracker();
+        this.dexIndexer = new DexStaticHolderIndexer();
         this.okHttpProbe = new OkHttpNetworkProbe();
         this.retrofitProbe = new RetrofitNetworkProbe(okHttpProbe);
         this.mtopProbe = new MtopNetworkProbe();
@@ -90,9 +142,14 @@ public final class TrafficProbePlugin implements HostPlugin {
         this.recordProcessor = processor != null ? processor : CaptureRecordProcessor.PASSTHROUGH;
         this.rescanDelaysMs = rescanDelaysMs != null ? rescanDelaysMs.clone() : new long[0];
 
-        ObjectGraphScanner.RootProvider runtimeRootsProvider = this::collectRuntimeDiscoveryRoots;
+        ObjectGraphScanner.RootProvider runtimeRootsProvider = ctx -> {
+            List<ObjectGraphScanner.NamedRoot> cached = activePassRoots;
+            return cached != null ? cached : collectRuntimeDiscoveryRoots(ctx);
+        };
         this.retrofitProbe.addRootProvider(runtimeRootsProvider);
         this.okHttpProbe.addRootProvider(runtimeRootsProvider);
+
+        this.pageTracker.setOnNewActivityObserved(this::scheduleActivityTriggeredRescan);
 
         // Order matters: Retrofit first so extracted OkHttp clients register before OkHttp scan.
         this.probes.add(retrofitProbe);
@@ -101,57 +158,409 @@ public final class TrafficProbePlugin implements HostPlugin {
     }
 
     /**
-     * Supplies bounded additional BFS roots beyond {@code Application} instance fields:
-     * live tracked foreground Activities and host-package static fields on Application/Activity
-     * class hierarchies.
+     * Supplies bounded pure-Java discovery roots from 5 runtime sources:
+     * Applications & callbacks, live Activities + ViewModels + Fragments, live network threads,
+     * well-known open-source SDK singletons, and non-framework static fields on visited roots.
      */
     private List<ObjectGraphScanner.NamedRoot> collectRuntimeDiscoveryRoots(AppRuntimeContext context) {
+        RootCollectionStats stats = new RootCollectionStats();
         List<ObjectGraphScanner.NamedRoot> roots = new ArrayList<>();
         Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<ClassLoader> classLoaders = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<Class<?>> staticSeedClasses = new ArrayList<>();
 
-        List<Activity> activities = pageTracker.getLiveActivities();
-        for (int i = 0; i < activities.size(); i++) {
-            Activity act = activities.get(i);
-            if (act != null && seen.add(act)) {
-                roots.add(new ObjectGraphScanner.NamedRoot("activity:" + act.getClass().getSimpleName(), act));
+        if (context != null && context.getClassLoader() != null) {
+            classLoaders.add(context.getClassLoader());
+        }
+
+        // Source 1: Real Applications (context + ActivityThread.mAllApplications + callbacks)
+        List<Application> liveApps = new ArrayList<>();
+        if (context != null && context.getApplication() != null) {
+            liveApps.add(context.getApplication());
+        }
+        for (Application extraApp : ZygiskEntry.collectAllLiveApplications()) {
+            if (extraApp != null && !liveApps.contains(extraApp)) {
+                liveApps.add(extraApp);
             }
         }
-
-        if (context == null) {
-            return roots;
-        }
-        Application app = context.getApplication();
-        String appClsName = app != null ? app.getClass().getName() : "";
-        List<String> prefixes = ObjectGraphScanner.deriveHostPackagePrefixes(context.getPackageName(), appClsName);
-        if (prefixes.isEmpty()) {
-            return roots;
+        for (Application app : liveApps) {
+            addRootIfUnseen("app:" + app.getClass().getSimpleName(), app, roots, seen);
+            if (app.getClassLoader() != null) {
+                classLoaders.add(app.getClassLoader());
+            }
+            staticSeedClasses.add(app.getClass());
+            collectApplicationCallbacks(app, roots, seen);
         }
 
-        int staticAdded = 0;
-        if (app != null) {
-            staticAdded = collectHostStaticRoots(app.getClass(), prefixes, roots, seen, staticAdded);
+        // Source 2: Live Activities (PageContextTracker + ActivityThread.mActivities) + ViewModels + Fragments
+        List<Activity> activities = new ArrayList<>();
+        Set<Object> actSeen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Activity a : pageTracker.getLiveActivities()) {
+            if (a != null && actSeen.add(a)) activities.add(a);
         }
+        for (Activity a : PageContextTracker.collectLiveActivitiesFromActivityThread()) {
+            if (a != null && actSeen.add(a)) activities.add(a);
+        }
+        stats.liveActivities = activities.size();
+
         for (Activity act : activities) {
-            if (staticAdded >= MAX_STATIC_ROOTS_PER_SCAN) {
+            addRootIfUnseen("activity:" + act.getClass().getSimpleName(), act, roots, seen);
+            staticSeedClasses.add(act.getClass());
+            try {
+                if (act.getClassLoader() != null) {
+                    classLoaders.add(act.getClassLoader());
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                Application actApp = act.getApplication();
+                if (actApp != null && addRootIfUnseen("actApp:" + actApp.getClass().getSimpleName(), actApp, roots, seen)) {
+                    staticSeedClasses.add(actApp.getClass());
+                    if (actApp.getClassLoader() != null) {
+                        classLoaders.add(actApp.getClassLoader());
+                    }
+                    collectApplicationCallbacks(actApp, roots, seen);
+                }
+            } catch (Throwable ignored) {
+            }
+            extractViewModelsFromStoreOwner(act, "actVm", roots, seen, staticSeedClasses, stats);
+            extractFragmentsFromActivity(act, roots, seen, staticSeedClasses, stats);
+        }
+
+        // Source 3: Live network threads (ThreadGroup.enumerate, zero stack traces)
+        collectLiveNetworkThreadRoots(roots, seen, classLoaders, stats);
+
+        // Source 4: Passive well-known open-source SDK network singletons across active ClassLoaders
+        collectWellKnownSdkRoots(classLoaders, roots, seen, stats);
+
+        // Source 5: Bounded non-framework static fields on Application/Activity/ViewModel/Fragment classes
+        int staticCount = 0;
+        Set<Class<?>> staticVisited = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Class<?> seedCls : staticSeedClasses) {
+            if (staticCount >= MAX_STATIC_ROOTS_PER_SCAN) {
                 break;
             }
-            if (act != null) {
-                staticAdded = collectHostStaticRoots(act.getClass(), prefixes, roots, seen, staticAdded);
-            }
+            staticCount = collectNonFrameworkStaticRoots(seedCls, roots, seen, staticVisited, staticCount);
         }
+        stats.staticRoots = staticCount;
+
+        // Priority 0: DEX static/singleton holder discovery (placed at FRONT so BFS never exhausts
+        // its node budget before inspecting standalone static network client singletons).
+        DexStaticHolderIndexer.CollectionResult dexRes = dexIndexer.collectRoots(context, classLoaders, true);
+        stats.dexSource = dexRes.indexSource;
+        stats.dexCandidateHolders = dexRes.candidateHolders;
+        stats.dexLoadedHolders = dexRes.loadedHolders;
+        stats.dexLiveRoots = dexRes.liveRoots;
+        stats.mapsDexRegions = dexRes.mapsDexRegions;
+        stats.procMemReadOk = dexRes.procMemReadOk;
+
+        if (!dexRes.roots.isEmpty()) {
+            List<ObjectGraphScanner.NamedRoot> prioritized = new ArrayList<>(dexRes.roots.size() + roots.size());
+            Set<Object> dedup = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (ObjectGraphScanner.NamedRoot dr : dexRes.roots) {
+                if (dr != null && dr.instance != null && dedup.add(dr.instance)) {
+                    prioritized.add(dr);
+                }
+            }
+            for (ObjectGraphScanner.NamedRoot r : roots) {
+                if (r != null && r.instance != null && dedup.add(r.instance)) {
+                    prioritized.add(r);
+                }
+            }
+            roots = prioritized;
+        }
+
+        stats.totalRoots = roots.size();
+        this.lastRootStats = stats;
         return roots;
     }
 
-    private static int collectHostStaticRoots(
+    private static boolean addRootIfUnseen(
+            String name,
+            Object obj,
+            List<ObjectGraphScanner.NamedRoot> roots,
+            Set<Object> seen
+    ) {
+        if (obj == null || ObjectGraphScanner.shouldSkipNode(obj.getClass())) {
+            return false;
+        }
+        if (seen.add(obj)) {
+            roots.add(new ObjectGraphScanner.NamedRoot(name, obj));
+            return true;
+        }
+        return false;
+    }
+
+    private static void collectApplicationCallbacks(
+            Application app,
+            List<ObjectGraphScanner.NamedRoot> roots,
+            Set<Object> seen
+    ) {
+        String[] callbackFields = {"mActivityLifecycleCallbacks", "mComponentCallbacks"};
+        for (String fieldName : callbackFields) {
+            Object raw = AppRuntimeContext.getFieldValue(app, fieldName);
+            if (!(raw instanceof Collection)) {
+                continue;
+            }
+            List<Object> copy;
+            try {
+                synchronized (raw) {
+                    copy = new ArrayList<>((Collection<?>) raw);
+                }
+            } catch (Throwable ignored) {
+                continue;
+            }
+            int added = 0;
+            for (Object cb : copy) {
+                if (added >= MAX_APP_CALLBACK_ROOTS) break;
+                if (cb == null || cb instanceof PageContextTracker) continue;
+                if (addRootIfUnseen("cb:" + cb.getClass().getSimpleName(), cb, roots, seen)) {
+                    added++;
+                }
+            }
+        }
+    }
+
+    private static void extractViewModelsFromStoreOwner(
+            Object storeOwner,
+            String tagPrefix,
+            List<ObjectGraphScanner.NamedRoot> roots,
+            Set<Object> seen,
+            List<Class<?>> staticSeedClasses,
+            RootCollectionStats stats
+    ) {
+        if (storeOwner == null) return;
+        Object store = AppRuntimeContext.invokeNoArg(storeOwner, "getViewModelStore");
+        if (store == null) {
+            store = AppRuntimeContext.getFieldValue(storeOwner, "mViewModelStore");
+        }
+        if (store == null) return;
+
+        Object rawMap = AppRuntimeContext.getFieldValue(store, "mMap");
+        if (rawMap == null) {
+            rawMap = AppRuntimeContext.getFieldValue(store, "map");
+        }
+        if (rawMap == null) {
+            // Structural fallback: find any Map field on ViewModelStore
+            for (Class<?> c = store.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    for (Field f : c.getDeclaredFields()) {
+                        if (!Modifier.isStatic(f.getModifiers()) && Map.class.isAssignableFrom(f.getType())) {
+                            f.setAccessible(true);
+                            rawMap = f.get(store);
+                            if (rawMap instanceof Map) break;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (rawMap instanceof Map) break;
+            }
+        }
+        if (!(rawMap instanceof Map)) return;
+
+        try {
+            List<Object> values;
+            synchronized (rawMap) {
+                values = new ArrayList<>(((Map<?, ?>) rawMap).values());
+            }
+            for (Object vm : values) {
+                if (vm != null && addRootIfUnseen(tagPrefix + ":" + vm.getClass().getSimpleName(), vm, roots, seen)) {
+                    stats.viewModels++;
+                    staticSeedClasses.add(vm.getClass());
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void extractFragmentsFromActivity(
+            Activity act,
+            List<ObjectGraphScanner.NamedRoot> roots,
+            Set<Object> seen,
+            List<Class<?>> staticSeedClasses,
+            RootCollectionStats stats
+    ) {
+        Object fm = AppRuntimeContext.invokeNoArg(act, "getSupportFragmentManager");
+        if (fm != null) {
+            collectFragmentsRecursive(fm, 0, roots, seen, staticSeedClasses, stats);
+        }
+    }
+
+    private static void collectFragmentsRecursive(
+            Object fragmentManager,
+            int depth,
+            List<ObjectGraphScanner.NamedRoot> roots,
+            Set<Object> seen,
+            List<Class<?>> staticSeedClasses,
+            RootCollectionStats stats
+    ) {
+        if (fragmentManager == null || depth > MAX_FRAGMENT_DEPTH) {
+            return;
+        }
+        List<Object> fragments = new ArrayList<>();
+        Object rawList = AppRuntimeContext.invokeNoArg(fragmentManager, "getFragments");
+        if (rawList instanceof Collection) {
+            try {
+                fragments.addAll((Collection<?>) rawList);
+            } catch (Throwable ignored) {
+            }
+        }
+        // Fallback: inspect mFragmentStore.mActive / mAdded when getFragments() is empty or renamed
+        if (fragments.isEmpty()) {
+            Object store = AppRuntimeContext.getFieldValue(fragmentManager, "mFragmentStore");
+            if (store != null) {
+                Object added = AppRuntimeContext.getFieldValue(store, "mAdded");
+                if (added instanceof Collection) {
+                    try {
+                        synchronized (added) {
+                            fragments.addAll((Collection<?>) added);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        for (Object frag : fragments) {
+            if (frag == null) continue;
+            if (addRootIfUnseen("frag:" + frag.getClass().getSimpleName(), frag, roots, seen)) {
+                stats.fragments++;
+                staticSeedClasses.add(frag.getClass());
+                extractViewModelsFromStoreOwner(frag, "fragVm", roots, seen, staticSeedClasses, stats);
+                Object childFm = AppRuntimeContext.invokeNoArg(frag, "getChildFragmentManager");
+                if (childFm != null && childFm != fragmentManager) {
+                    collectFragmentsRecursive(childFm, depth + 1, roots, seen, staticSeedClasses, stats);
+                }
+            }
+        }
+    }
+
+    private static void collectLiveNetworkThreadRoots(
+            List<ObjectGraphScanner.NamedRoot> roots,
+            Set<Object> seen,
+            Set<ClassLoader> classLoaders,
+            RootCollectionStats stats
+    ) {
+        try {
+            ThreadGroup group = Thread.currentThread().getThreadGroup();
+            while (group != null && group.getParent() != null) {
+                group = group.getParent();
+            }
+            if (group == null) return;
+
+            Thread[] threads = new Thread[MAX_THREAD_ENUM];
+            int count = group.enumerate(threads, true);
+            Field targetField = AppRuntimeContext.findFieldOrNull(Thread.class, "target");
+
+            for (int i = 0; i < count && i < threads.length; i++) {
+                Thread t = threads[i];
+                if (t == null || t == Thread.currentThread()) continue;
+                String name = t.getName();
+                if (name == null || !matchesNetworkThreadName(name)) continue;
+
+                stats.netThreads++;
+                try {
+                    ClassLoader tcl = t.getContextClassLoader();
+                    if (tcl != null) classLoaders.add(tcl);
+                } catch (Throwable ignored) {
+                }
+
+                if (targetField == null) continue;
+                Object target;
+                try {
+                    target = targetField.get(t);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if (target == null) continue;
+                addRootIfUnseen("thread:" + name, target, roots, seen);
+
+                // If target is ThreadPoolExecutor$Worker, extract enclosing ThreadPoolExecutor + queued tasks
+                Object enclosing = AppRuntimeContext.getFieldValue(target, "this$0");
+                if (enclosing instanceof ThreadPoolExecutor) {
+                    ThreadPoolExecutor tpe = (ThreadPoolExecutor) enclosing;
+                    addRootIfUnseen("tpe:" + name, tpe, roots, seen);
+                    try {
+                        int taken = 0;
+                        for (Runnable task : tpe.getQueue()) {
+                            if (taken >= MAX_QUEUE_SNAPSHOT_TASKS) break;
+                            if (task != null) {
+                                addRootIfUnseen("task:" + name, task, roots, seen);
+                                taken++;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                Object firstTask = AppRuntimeContext.getFieldValue(target, "firstTask");
+                if (firstTask != null) {
+                    addRootIfUnseen("firstTask:" + name, firstTask, roots, seen);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean matchesNetworkThreadName(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        for (String kw : NETWORK_THREAD_KEYWORDS) {
+            if (lower.contains(kw)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void collectWellKnownSdkRoots(
+            Set<ClassLoader> classLoaders,
+            List<ObjectGraphScanner.NamedRoot> roots,
+            Set<Object> seen,
+            RootCollectionStats stats
+    ) {
+        Set<Class<?>> inspectedHolders = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (ClassLoader cl : classLoaders) {
+            if (cl == null) continue;
+            for (String holderName : WELL_KNOWN_SDK_HOLDERS) {
+                Class<?> cls = AppRuntimeContext.findClassOrNull(holderName, cl);
+                if (cls == null || !inspectedHolders.add(cls)) {
+                    continue;
+                }
+                Field[] fields;
+                try {
+                    fields = cls.getDeclaredFields();
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                for (Field f : fields) {
+                    if (!Modifier.isStatic(f.getModifiers()) || f.isSynthetic() || f.getType().isPrimitive()) {
+                        continue;
+                    }
+                    if (ObjectGraphScanner.shouldSkipNode(f.getType())) {
+                        continue;
+                    }
+                    try {
+                        f.setAccessible(true);
+                        Object val = f.get(null);
+                        if (val != null && addRootIfUnseen("sdk:" + cls.getSimpleName() + "." + f.getName(), val, roots, seen)) {
+                            stats.sdkHolders++;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private static int collectNonFrameworkStaticRoots(
             Class<?> startClass,
-            List<String> prefixes,
             List<ObjectGraphScanner.NamedRoot> out,
             Set<Object> seen,
+            Set<Class<?>> visitedClasses,
             int currentCount
     ) {
         int count = currentCount;
         for (Class<?> c = startClass; c != null && c != Object.class && count < MAX_STATIC_ROOTS_PER_SCAN; c = c.getSuperclass()) {
-            if (!matchesAnyPrefix(c.getName(), prefixes)) {
+            String name = c.getName();
+            if (isFrameworkClassName(name) || !visitedClasses.add(c)) {
                 continue;
             }
             Field[] fields;
@@ -167,16 +576,13 @@ public final class TrafficProbePlugin implements HostPlugin {
                 if (!Modifier.isStatic(f.getModifiers()) || f.isSynthetic() || f.getType().isPrimitive()) {
                     continue;
                 }
-                Class<?> ft = f.getType();
-                if (ft == String.class || ft == Class.class || ft.isEnum()) {
+                if (ObjectGraphScanner.shouldSkipNode(f.getType())) {
                     continue;
                 }
                 try {
                     f.setAccessible(true);
                     Object val = f.get(null);
-                    if (val != null && seen.add(val)) {
-                        out.add(new ObjectGraphScanner.NamedRoot(
-                                "static:" + c.getSimpleName() + "." + f.getName(), val));
+                    if (val != null && addRootIfUnseen("static:" + c.getSimpleName() + "." + f.getName(), val, out, seen)) {
                         count++;
                     }
                 } catch (Throwable ignored) {
@@ -186,14 +592,18 @@ public final class TrafficProbePlugin implements HostPlugin {
         return count;
     }
 
-    private static boolean matchesAnyPrefix(String className, List<String> prefixes) {
-        if (className == null || prefixes == null) return false;
-        for (int i = 0; i < prefixes.size(); i++) {
-            if (className.startsWith(prefixes.get(i))) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean isFrameworkClassName(String name) {
+        return name == null
+                || name.startsWith("java.")
+                || name.startsWith("javax.")
+                || name.startsWith("android.")
+                || name.startsWith("androidx.")
+                || name.startsWith("kotlin.")
+                || name.startsWith("kotlinx.")
+                || name.startsWith("dalvik.")
+                || name.startsWith("sun.")
+                || name.startsWith("com.sun.")
+                || name.startsWith("com.google.android.material.");
     }
 
     public void registerProbe(NetworkProbe probe) {
@@ -216,6 +626,10 @@ public final class TrafficProbePlugin implements HostPlugin {
 
     public PageContextTracker getPageTracker() {
         return pageTracker;
+    }
+
+    public DexStaticHolderIndexer getDexIndexer() {
+        return dexIndexer;
     }
 
     public OkHttpNetworkProbe getOkHttpProbe() {
@@ -250,6 +664,7 @@ public final class TrafficProbePlugin implements HostPlugin {
             return;
         }
         detached.set(false);
+        activityTriggeredScans.set(0);
         currentContext = context;
         pageTracker.attach(context.getApplication());
 
@@ -257,7 +672,7 @@ public final class TrafficProbePlugin implements HostPlugin {
         if (sink == null && context.getApplicationContext() != null) {
             sink = RotatingNdjsonWriter.createForContext(context.getApplicationContext());
         }
-        String captureDirLabel = (sink instanceof RotatingNdjsonWriter)
+        this.captureDirLabel = (sink instanceof RotatingNdjsonWriter)
                 ? ((RotatingNdjsonWriter) sink).getOutputDir().getAbsolutePath()
                 : (sink != null ? sink.getClass().getSimpleName() : "none");
         pipeline = new CapturePipeline(
@@ -269,13 +684,7 @@ public final class TrafficProbePlugin implements HostPlugin {
         );
 
         int attached = runProbesOnce(context);
-        RuntimeLogger.i("TrafficProbePlugin attached (process=" + context.getProcessName()
-                + ", initialProbesAttached=" + attached
-                + ", retrofit=" + clientRegistry.countAlive(HostClientRegistry.ClientType.RETROFIT)
-                + ", okhttp=" + clientRegistry.countAlive(HostClientRegistry.ClientType.OKHTTP)
-                + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP)
-                + ", liveClients=" + clientRegistry.totalAliveCount()
-                + ", captureDir=" + captureDirLabel + ")");
+        logScanSummary("initial", context, attached);
 
         startBoundedRescan();
     }
@@ -288,10 +697,7 @@ public final class TrafficProbePlugin implements HostPlugin {
         currentContext = context;
         pageTracker.attach(context.getApplication());
         int attached = runProbesOnce(context);
-        RuntimeLogger.i("TrafficProbePlugin rebound after Application swap (newlyAttached=" + attached
-                + ", retrofit=" + clientRegistry.countAlive(HostClientRegistry.ClientType.RETROFIT)
-                + ", okhttp=" + clientRegistry.countAlive(HostClientRegistry.ClientType.OKHTTP)
-                + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP) + ")");
+        logScanSummary("app-swap", context, attached);
     }
 
     @Override
@@ -311,6 +717,7 @@ public final class TrafficProbePlugin implements HostPlugin {
             activePipeline.close();
         }
         clientRegistry.clear();
+        dexIndexer.reset();
         RuntimeLogger.i("TrafficProbePlugin detached cleanly");
     }
 
@@ -323,17 +730,97 @@ public final class TrafficProbePlugin implements HostPlugin {
             return 0;
         }
         int totalNewlyAttached = 0;
-        for (NetworkProbe probe : probes) {
-            try {
-                NetworkProbe.AttachResult res = probe.scanAndAttach(context, activePipeline, clientRegistry);
-                if (res != null) {
-                    totalNewlyAttached += res.newlyAttachedClients;
+        activePassRoots = collectRuntimeDiscoveryRoots(context);
+        try {
+            for (NetworkProbe probe : probes) {
+                try {
+                    NetworkProbe.AttachResult res = probe.scanAndAttach(context, activePipeline, clientRegistry);
+                    if (res != null) {
+                        totalNewlyAttached += res.newlyAttachedClients;
+                    }
+                } catch (Throwable t) {
+                    RuntimeLogger.w("NetworkProbe failed: " + probe.name(), t);
                 }
-            } catch (Throwable t) {
-                RuntimeLogger.w("NetworkProbe failed: " + probe.name(), t);
             }
+        } finally {
+            activePassRoots = null;
         }
         return totalNewlyAttached;
+    }
+
+    private void logScanSummary(String trigger, AppRuntimeContext context, int newlyAttached) {
+        RootCollectionStats s = this.lastRootStats;
+        String appCls = (context != null && context.getApplication() != null)
+                ? context.getApplication().getClass().getName()
+                : "null";
+        String proc = context != null ? context.getProcessName() : "";
+        RuntimeLogger.i("TrafficProbePlugin scan [" + trigger + "] (process=" + proc
+                + ", appClass=" + appCls
+                + ", roots=" + s.totalRoots
+                + ", dexSource=" + s.dexSource
+                + ", dexHolders=" + s.dexLoadedHolders + "/" + s.dexCandidateHolders
+                + ", dexRoots=" + s.dexLiveRoots
+                + ", mapsDex=" + s.mapsDexRegions + "/" + (s.procMemReadOk ? "ok" : "na")
+                + ", liveActivities=" + s.liveActivities
+                + ", viewModels=" + s.viewModels
+                + ", fragments=" + s.fragments
+                + ", netThreads=" + s.netThreads
+                + ", sdkHolders=" + s.sdkHolders
+                + ", retrofitScan=" + retrofitProbe.getLastScanSummary()
+                + ", okhttpScan=" + okHttpProbe.getLastScanSummary()
+                + ", newlyAttached=" + newlyAttached
+                + ", retrofit=" + clientRegistry.countAlive(HostClientRegistry.ClientType.RETROFIT)
+                + ", okhttp=" + clientRegistry.countAlive(HostClientRegistry.ClientType.OKHTTP)
+                + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP)
+                + ", liveClients=" + clientRegistry.totalAliveCount()
+                + ", captureDir=" + captureDirLabel + ")");
+    }
+
+    private void scheduleActivityTriggeredRescan() {
+        if (detached.get() || pipeline == null || currentContext == null) {
+            return;
+        }
+        if (clientRegistry.totalAliveCount() > 0) {
+            return;
+        }
+        if (activityTriggeredScans.get() >= MAX_ACTIVITY_TRIGGERED_SCANS) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long prev = lastActivityScanMs.get();
+        if (now - prev < ACTIVITY_RESCAN_DEBOUNCE_MS) {
+            return;
+        }
+        if (!activityScanRunning.compareAndSet(false, true)) {
+            return;
+        }
+        lastActivityScanMs.set(now);
+        activityTriggeredScans.incrementAndGet();
+
+        Thread worker = new Thread(() -> {
+            try {
+                try {
+                    Thread.sleep(250L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (detached.get()) {
+                    return;
+                }
+                AppRuntimeContext ctx = currentContext;
+                if (ctx != null && clientRegistry.totalAliveCount() == 0) {
+                    int newlyAttached = runProbesOnce(ctx);
+                    if (newlyAttached > 0 || activityTriggeredScans.get() == 1) {
+                        logScanSummary("activity-resume", ctx, newlyAttached);
+                    }
+                }
+            } finally {
+                activityScanRunning.set(false);
+            }
+        }, "protohub-act-rescan");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private void startBoundedRescan() {
@@ -341,7 +828,8 @@ public final class TrafficProbePlugin implements HostPlugin {
             return;
         }
         Thread worker = new Thread(() -> {
-            for (long delayMs : rescanDelaysMs) {
+            for (int idx = 0; idx < rescanDelaysMs.length; idx++) {
+                long delayMs = rescanDelaysMs[idx];
                 if (detached.get()) {
                     return;
                 }
@@ -359,19 +847,12 @@ public final class TrafficProbePlugin implements HostPlugin {
                 AppRuntimeContext ctx = currentContext;
                 if (ctx != null) {
                     int newlyAttached = runProbesOnce(ctx);
-                    if (newlyAttached > 0) {
-                        RuntimeLogger.i("TrafficProbePlugin deferred rescan attached "
-                                + newlyAttached + " client(s) (retrofit="
-                                + clientRegistry.countAlive(HostClientRegistry.ClientType.RETROFIT)
-                                + ", okhttp=" + clientRegistry.countAlive(HostClientRegistry.ClientType.OKHTTP)
-                                + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP) + ")");
+                    boolean isFirst = (idx == 0);
+                    boolean isLast = (idx == rescanDelaysMs.length - 1);
+                    if (newlyAttached > 0 || isFirst || (isLast && clientRegistry.totalAliveCount() == 0)) {
+                        logScanSummary(isLast ? "rescan-final" : ("rescan-" + (idx + 1)), ctx, newlyAttached);
                     }
                 }
-            }
-            AppRuntimeContext finalCtx = currentContext;
-            if (!detached.get() && finalCtx != null && clientRegistry.totalAliveCount() == 0) {
-                RuntimeLogger.i("TrafficProbePlugin deferred rescans completed with 0 live clients (process="
-                        + finalCtx.getProcessName() + ")");
             }
         }, "protohub-probe-rescan");
         worker.setDaemon(true);

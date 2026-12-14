@@ -80,6 +80,7 @@ META_TOOLS: List[Dict[str, Any]] = [
                 "tool_name": {"type": "string", "description": "Patch a single existing tool instead of writing a full file"},
                 "response_format": {"type": "object", "description": "Updated response_format object when patching tool_name"},
                 "pagination": {"type": "object", "description": "Updated pagination spec when patching tool_name"},
+                "transport": {"type": "object", "description": "Updated transport spec (keep_alive, max_concurrency, request_delay_ms, retry_on_429)"},
                 "description": {"type": "string", "description": "Updated description when patching tool_name"},
                 "sync_settled": {"type": "boolean", "default": True},
             },
@@ -116,6 +117,23 @@ META_TOOLS: List[Dict[str, Any]] = [
                 "wait_sec": {"type": "integer", "description": "Max seconds to wait for HostBridgeServer on wake (1..15)", "default": 5},
             },
             "required": ["action", "package"],
+        },
+    },
+    {
+        "name": "protohub_probe_pagination",
+        "description": "Empirically benchmark pagination strategies (page_parallel vs cursor_sequential vs paced) against a live tool endpoint, detect duplicate pages or 429 limits, and optionally apply the verified pagination & transport config to the contract JSON.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool_name": {"type": "string", "description": "Settled tool name to probe"},
+                "params": {"type": "object", "default": {}, "description": "Baseline request parameters for page 1"},
+                "sample_pages": {"type": "integer", "minimum": 2, "maximum": 5, "default": 3},
+                "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 12, "default": 6},
+                "mode": {"type": "string", "enum": ["auto", "snapshot", "bridge"], "default": "auto"},
+                "apply": {"type": "boolean", "default": False, "description": "Persist verified pagination & transport into contract JSON"},
+                "disable": {"type": "boolean", "default": False, "description": "Explicitly mark tool as non-paginated (strategy='none')"},
+            },
+            "required": ["tool_name"],
         },
     },
     {
@@ -285,6 +303,7 @@ class ProtoHubMcpServer:
                     response_format=args.get("response_format"),
                     description=args.get("description"),
                     pagination=args.get("pagination"),
+                    transport=args.get("transport"),
                     do_sync_settled=do_sync,
                     cfg=cfg,
                 )
@@ -319,6 +338,19 @@ class ProtoHubMcpServer:
                 res = protohub_cli.stop_headless(pkg, cfg=cfg)
                 return bool(res.get("ok")), res
             return False, {"ok": False, "error": f"Unsupported headless action: {action}"}
+
+        if name == "protohub_probe_pagination":
+            res = protohub_cli.probe_tool_pagination(
+                str(args.get("tool_name") or ""),
+                params=args.get("params") if isinstance(args.get("params"), dict) else {},
+                sample_pages=int(args.get("sample_pages") or 3),
+                max_concurrency=int(args.get("max_concurrency") or 6),
+                mode=str(args.get("mode") or "auto"),
+                apply=bool(args.get("apply", False)),
+                disable=bool(args.get("disable", False)),
+                cfg=cfg,
+            )
+            return bool(res.get("ok")), res
 
         if name == "protohub_call_tool":
             res = protohub_cli.call_tool(

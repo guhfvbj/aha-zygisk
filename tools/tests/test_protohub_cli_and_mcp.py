@@ -926,6 +926,201 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
             bridge.shutdown()
             bridge.server_close()
 
+    def test_probe_pagination_parallel_cursor_429_downshift_none_and_mcp(self) -> None:
+        burst_lock = threading.Lock()
+        in_flight = {"count": 0}
+
+        class _ProbeHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+
+                if parsed.path == "/v1/probe-par":
+                    page = int(qs.get("page", "1"))
+                    items = [{"id": page * 100 + 1, "name": f"p{page}-a"}, {"id": page * 100 + 2, "name": f"p{page}-b"}]
+                    body = json.dumps({"data": items}).encode("utf-8")
+                    self._send_json(200, body)
+                    return
+
+                if parsed.path == "/v1/probe-dup-unless-cursor":
+                    last_item = qs.get("lastItem", "")
+                    if not last_item:
+                        items = [{"id": 10, "name": "a"}, {"id": 11, "name": "b"}]
+                    elif last_item == "11":
+                        items = [{"id": 12, "name": "c"}, {"id": 13, "name": "d"}]
+                    elif last_item == "13":
+                        items = [{"id": 14, "name": "e"}, {"id": 15, "name": "f"}]
+                    else:
+                        items = []
+                    body = json.dumps({"data": items}).encode("utf-8")
+                    self._send_json(200, body)
+                    return
+
+                if parsed.path == "/v1/probe-429-burst":
+                    with burst_lock:
+                        in_flight["count"] += 1
+                        cur_in = in_flight["count"]
+                    try:
+                        time.sleep(0.05)
+                        if cur_in > 1:
+                            self._send_json(429, json.dumps({"error": "too_many_requests"}).encode("utf-8"))
+                            return
+                        page = int(qs.get("page", "1"))
+                        items = [{"id": 500 + page * 10 + 1}, {"id": 500 + page * 10 + 2}]
+                        self._send_json(200, json.dumps({"data": items}).encode("utf-8"))
+                    finally:
+                        with burst_lock:
+                            in_flight["count"] -= 1
+                    return
+
+                if parsed.path == "/v1/probe-detail":
+                    body = json.dumps({"data": {"id": 1, "name": "single-detail"}}).encode("utf-8")
+                    self._send_json(200, body)
+                    return
+
+                self._send_json(404, b"{}")
+
+            def _send_json(self, code: int, body: bytes) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        try:
+            pkg = "com.example.probe"
+            cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            now_ms = int(time.time() * 1000)
+            (cap_dir / "auth_snapshot.json").write_text(
+                json.dumps({
+                    "schema_version": "protohub.auth_snapshot.v1",
+                    "package_name": pkg,
+                    "app_version_name": "1.0",
+                    "app_version_code": 100,
+                    "updated_at_ms": now_ms,
+                    "hosts": {
+                        "127.0.0.1": {"updated_at_ms": now_ms, "headers": {"X-Probe": "1"}, "cookies": {}}
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            contract = {
+                "package_name": pkg,
+                "tools": [
+                    {
+                        "name": "probe_par_list",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{port}/v1/probe-par",
+                        "endpoint_key": f"GET 127.0.0.1:{port}/v1/probe-par",
+                        "input_schema": {"type": "object", "properties": {"page": {"type": "integer", "in": "query", "default": 1}}},
+                    },
+                    {
+                        "name": "probe_cursor_feed",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{port}/v1/probe-dup-unless-cursor",
+                        "endpoint_key": f"GET 127.0.0.1:{port}/v1/probe-dup-unless-cursor",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "page": {"type": "integer", "in": "query", "default": 1},
+                                "firstItem": {"type": "string", "in": "query"},
+                                "lastItem": {"type": "string", "in": "query"},
+                            },
+                        },
+                    },
+                    {
+                        "name": "probe_burst_429",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{port}/v1/probe-429-burst",
+                        "endpoint_key": f"GET 127.0.0.1:{port}/v1/probe-429-burst",
+                        "input_schema": {"type": "object", "properties": {"page": {"type": "integer", "in": "query", "default": 1}}},
+                    },
+                    {
+                        "name": "probe_single_detail",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{port}/v1/probe-detail",
+                        "endpoint_key": f"GET 127.0.0.1:{port}/v1/probe-detail",
+                        "input_schema": {"type": "object", "properties": {}},
+                    },
+                ],
+            }
+            protohub_cli.put_contract(contract, do_sync_settled=False, cfg=self.cfg)
+
+            # 1. Parallel-safe endpoint -> recommends page_parallel and --apply persists verified=True
+            r_par = protohub_cli.probe_tool_pagination(
+                "probe_par_list", sample_pages=3, max_concurrency=4, apply=True, cfg=self.cfg
+            )
+            self.assertTrue(r_par["ok"])
+            self.assertTrue(r_par["applied"])
+            self.assertEqual("page_parallel", r_par["recommended_pagination"]["strategy"])
+            self.assertTrue(r_par["recommended_pagination"]["verified"])
+            reloaded = next(t for t in protohub_cli.load_all_tools(cfg=self.cfg) if t["name"] == "probe_par_list")
+            self.assertTrue(reloaded["contract"]["pagination"]["verified"])
+            self.assertEqual("page_parallel", reloaded["contract"]["pagination"]["strategy"])
+
+            # 2. Cursor-required endpoint -> detects duplicate_pages on page_parallel and selects cursor_sequential
+            r_cur = protohub_cli.probe_tool_pagination("probe_cursor_feed", sample_pages=3, cfg=self.cfg)
+            self.assertTrue(r_cur["ok"])
+            self.assertEqual("cursor_sequential", r_cur["recommended_pagination"]["strategy"])
+            self.assertEqual("lastItem", r_cur["recommended_pagination"]["next_cursor_param"])
+            self.assertEqual("last_item.id", r_cur["recommended_pagination"]["next_cursor_from"])
+            par_cand = next(c for c in r_cur["candidates"] if c["strategy"] == "page_parallel")
+            self.assertGreater(par_cand["duplicate_pages"], 0)
+
+            # 3. 429 burst-limited endpoint -> prober recommends max_concurrency=1 + request_delay_ms=150
+            r_429 = protohub_cli.probe_tool_pagination("probe_burst_429", sample_pages=3, max_concurrency=3, cfg=self.cfg)
+            self.assertTrue(r_429["ok"])
+            self.assertEqual(1, r_429["recommended_pagination"]["max_concurrency"])
+            self.assertGreater(r_429["recommended_transport"]["request_delay_ms"], 0)
+
+            # Adaptive retry_on_429 downshifts during multi-page call and recovers all pages!
+            call_429 = protohub_cli.call_tool(
+                "probe_burst_429", params={}, pages=3, concurrency=3, mode="snapshot", cfg=self.cfg
+            )
+            self.assertTrue(call_429["ok"])
+            self.assertGreater(call_429["pagination"]["rate_limited_retries"], 0)
+            self.assertEqual(6, call_429["pagination"]["unique_items"])
+
+            # 4. Non-list detail endpoint -> recommends strategy="none", and pages=3 fetches 1 page cleanly
+            r_det = protohub_cli.probe_tool_pagination("probe_single_detail", apply=True, cfg=self.cfg)
+            self.assertTrue(r_det["ok"])
+            self.assertEqual("none", r_det["recommended_pagination"]["strategy"])
+            self.assertEqual("no_list_items_detected", r_det["reason"])
+
+            call_none = protohub_cli.call_tool("probe_single_detail", params={}, pages=3, mode="snapshot", cfg=self.cfg)
+            self.assertTrue(call_none["ok"])
+            self.assertEqual("none", call_none["pagination"]["strategy"])
+            self.assertEqual(1, call_none["pagination"]["pages_fetched"])
+            self.assertEqual("pagination_disabled_for_tool", call_none["pagination"]["stopped_reason"])
+
+            # 5. MCP protohub_probe_pagination end-to-end
+            srv = protohub_mcp.ProtoHubMcpServer(cfg=self.cfg)
+            tool_names = {item["name"] for item in srv.build_tools_list()}
+            self.assertIn("protohub_probe_pagination", tool_names)
+            ok_m, payload_m = srv.call_tool(
+                "protohub_probe_pagination",
+                {"tool_name": "probe_cursor_feed", "sample_pages": 3, "apply": True},
+            )
+            self.assertTrue(ok_m)
+            self.assertTrue(payload_m["applied"])
+            self.assertEqual("cursor_sequential", payload_m["recommended_pagination"]["strategy"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -356,7 +356,7 @@ def load_all_tools(
         if not isinstance(doc, dict):
             continue
 
-        for pkg, app_name, app_auth_spec, raw_tools in _iter_doc_apps(doc, path):
+        for pkg, app_name, app_auth_spec, app_transport, raw_tools in _iter_doc_apps(doc, path):
             if app_filter and pkg != app_filter:
                 continue
             for t in raw_tools:
@@ -370,6 +370,7 @@ def load_all_tools(
                     "package_name": pkg,
                     "app_name": app_name,
                     "app_auth_spec": app_auth_spec,
+                    "app_transport": app_transport,
                     "source": source,
                     "source_path": str(path),
                     "contract": t,
@@ -383,9 +384,10 @@ def load_all_tools(
     return tools
 
 
-def _iter_doc_apps(doc: Dict[str, Any], path: Path) -> List[Tuple[str, str, Dict[str, Any], List[Dict[str, Any]]]]:
-    out: List[Tuple[str, str, Dict[str, Any], List[Dict[str, Any]]]] = []
+def _iter_doc_apps(doc: Dict[str, Any], path: Path) -> List[Tuple[str, str, Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]]:
+    out: List[Tuple[str, str, Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]] = []
     root_auth_spec = doc.get("auth_spec") if isinstance(doc.get("auth_spec"), dict) else {}
+    root_transport = doc.get("transport") if isinstance(doc.get("transport"), dict) else {}
     if isinstance(doc.get("apps"), list):
         for app in doc["apps"]:
             if not isinstance(app, dict):
@@ -395,16 +397,19 @@ def _iter_doc_apps(doc: Dict[str, Any], path: Path) -> List[Tuple[str, str, Dict
             app_spec = dict(root_auth_spec)
             if isinstance(app.get("auth_spec"), dict):
                 app_spec.update(app["auth_spec"])
+            app_trans = dict(root_transport)
+            if isinstance(app.get("transport"), dict):
+                app_trans.update(app["transport"])
             raw_tools = app.get("tools") if isinstance(app.get("tools"), list) else app.get("draft_tools", [])
             if isinstance(raw_tools, list):
-                out.append((pkg, app_name, app_spec, raw_tools))
+                out.append((pkg, app_name, app_spec, app_trans, raw_tools))
         return out
 
     pkg = str(doc.get("package_name") or doc.get("package") or path.stem)
     app_name = str(doc.get("app_name") or doc.get("appLabel") or "")
     raw_tools = doc.get("tools") if isinstance(doc.get("tools"), list) else doc.get("draft_tools", [])
     if isinstance(raw_tools, list):
-        out.append((pkg, app_name, root_auth_spec, raw_tools))
+        out.append((pkg, app_name, root_auth_spec, root_transport, raw_tools))
     return out
 
 
@@ -1222,6 +1227,7 @@ class _HttpConnectionPool:
         body: Optional[bytes] = None,
         timeout_s: float = 15.0,
         max_redirects: int = 3,
+        keep_alive: bool = True,
     ) -> Tuple[int, Dict[str, str], bytes, bool]:
         cur_method = (method or "GET").upper()
         cur_url = url
@@ -1244,9 +1250,10 @@ class _HttpConnectionPool:
                 kl = str(k).lower()
                 if kl == "host":
                     continue
+                if kl == "connection":
+                    continue
                 req_headers[str(k)] = str(v)
-            if not any(k.lower() == "connection" for k in req_headers):
-                req_headers["Connection"] = "keep-alive"
+            req_headers["Connection"] = "keep-alive" if keep_alive else "close"
             if not any(k.lower() == "accept-encoding" for k in req_headers):
                 req_headers["Accept-Encoding"] = "gzip, deflate"
             if cur_body is not None and not any(k.lower() == "content-length" for k in req_headers):
@@ -1261,7 +1268,12 @@ class _HttpConnectionPool:
             raw_bytes = b""
 
             for attempt in range(2):
-                conn, reused = self._acquire(key, timeout_s)
+                if keep_alive:
+                    conn, reused = self._acquire(key, timeout_s)
+                else:
+                    conn, reused = self._make_connection(scheme, host.lower(), int(port), timeout_s), False
+                    with self._lock:
+                        self._stats["fresh_connections"] += 1
                 if reused:
                     reused_any = True
                 try:
@@ -1271,7 +1283,7 @@ class _HttpConnectionPool:
                     raw_bytes = resp.read()
                     resp_headers = _extract_urllib_headers(resp.headers)
                     conn_hdr = str(resp.getheader("Connection") or "").lower()
-                    reusable = (not resp.will_close) and ("close" not in conn_hdr)
+                    reusable = keep_alive and (not resp.will_close) and ("close" not in conn_hdr)
                     if reusable:
                         self._release(key, conn)
                     else:
@@ -1327,6 +1339,34 @@ _DEFAULT_HTTP_POOL = _HttpConnectionPool(max_per_host=8, idle_ttl_s=30.0)
 atexit.register(_DEFAULT_HTTP_POOL.close_all)
 
 
+def _resolve_transport_spec(
+    tool_entry: Dict[str, Any],
+    override: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    merged: Dict[str, Any] = {}
+    if isinstance(tool_entry.get("app_transport"), dict):
+        merged.update(tool_entry["app_transport"])
+    contract = tool_entry.get("contract")
+    if isinstance(contract, dict) and isinstance(contract.get("transport"), dict):
+        merged.update(contract["transport"])
+    if isinstance(override, dict):
+        merged.update(override)
+
+    keep_alive = True if merged.get("keep_alive") is None else bool(merged.get("keep_alive"))
+    max_concurrency = max(1, min(12, int(merged.get("max_concurrency") or 6)))
+    request_delay_ms = max(0, min(5000, int(merged.get("request_delay_ms") or 0)))
+    raw_timeout = merged.get("timeout_s")
+    timeout_s = max(1.0, min(120.0, float(raw_timeout))) if raw_timeout is not None else 15.0
+    retry_on_429 = True if merged.get("retry_on_429") is None else bool(merged.get("retry_on_429"))
+    return {
+        "keep_alive": keep_alive,
+        "max_concurrency": max_concurrency,
+        "request_delay_ms": request_delay_ms,
+        "timeout_s": timeout_s,
+        "retry_on_429": retry_on_429,
+    }
+
+
 def _execute_http_out_of_process(
     pkg: str,
     proto_req: Dict[str, Any],
@@ -1335,6 +1375,7 @@ def _execute_http_out_of_process(
     timeout_s: float,
     cfg: Optional[Dict[str, str]] = None,
     pool: Optional[_HttpConnectionPool] = None,
+    keep_alive: bool = True,
 ) -> Dict[str, Any]:
     url = proto_req["url"]
     if proto_req.get("query_params"):
@@ -1346,7 +1387,6 @@ def _execute_http_out_of_process(
     merged_headers = dict(base_headers)
     merged_headers.update(proto_req.get("headers") or {})
     merged_headers.setdefault("Accept-Encoding", "gzip, deflate")
-    merged_headers.setdefault("Connection", "keep-alive")
 
     data_bytes = proto_req["body"].encode("utf-8") if proto_req.get("body") else None
     if data_bytes is not None and not any(k.lower() == "content-type" for k in merged_headers):
@@ -1359,6 +1399,7 @@ def _execute_http_out_of_process(
         headers=merged_headers,
         body=data_bytes,
         timeout_s=timeout_s,
+        keep_alive=keep_alive,
     )
     body_text = _decode_http_bytes(raw_bytes, resp_headers.get("Content-Encoding", ""))
     if 200 <= status < 300:
@@ -1485,14 +1526,22 @@ def _infer_items_path(contract: Dict[str, Any]) -> str:
 def _resolve_pagination_spec(
     tool_entry: Dict[str, Any],
     strategy_override: Optional[str] = None,
+    pagination_override: Optional[Dict[str, Any]] = None,
+    transport_spec: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     contract = tool_entry.get("contract") if isinstance(tool_entry.get("contract"), dict) else {}
-    raw = contract.get("pagination") if isinstance(contract.get("pagination"), dict) else {}
+    raw: Dict[str, Any] = {}
+    if isinstance(contract.get("pagination"), dict):
+        raw.update(contract["pagination"])
+    if isinstance(pagination_override, dict):
+        raw.update(pagination_override)
     rf = contract.get("response_format") if isinstance(contract.get("response_format"), dict) else {}
     schema = contract.get("input_schema") if isinstance(contract.get("input_schema"), dict) else {}
     props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
 
     strategy = str(raw.get("strategy") or "").strip().lower()
+    if strategy == "auto":
+        strategy = ""
     page_param = str(raw.get("page_param") or "").strip()
     offset_param = str(raw.get("offset_param") or "").strip()
     limit_param = str(raw.get("limit_param") or "").strip()
@@ -1502,7 +1551,7 @@ def _resolve_pagination_spec(
     next_cursor_from = str(raw.get("next_cursor_from") or "").strip()
 
     # Auto-infer pagination parameters from input_schema when omitted
-    if not (page_param or offset_param or next_cursor_param):
+    if strategy != "none" and not (page_param or offset_param or next_cursor_param):
         flagged_cursor = ""
         flagged_offset = ""
         flagged_page = ""
@@ -1543,7 +1592,7 @@ def _resolve_pagination_spec(
 
     if not strategy:
         strategy = "cursor_sequential" if next_cursor_param else "page_parallel"
-    if strategy_override and strategy_override.strip().lower() in ("page_parallel", "cursor_sequential"):
+    if strategy_override and strategy_override.strip().lower() in ("page_parallel", "cursor_sequential", "none"):
         strategy = strategy_override.strip().lower()
 
     start_page = int(raw.get("start_page") if raw.get("start_page") is not None else 1)
@@ -1572,7 +1621,8 @@ def _resolve_pagination_spec(
         else (rf.get("filter") if isinstance(rf.get("filter"), dict) else {})
     )
     dedup_key = str(raw.get("dedup_key") if raw.get("dedup_key") is not None else "id").strip()
-    max_conc = max(1, min(12, int(raw.get("max_concurrency") or 6)))
+    default_conc = int((transport_spec or {}).get("max_concurrency") or 6)
+    max_conc = max(1, min(12, int(raw.get("max_concurrency") or default_conc)))
 
     return {
         "strategy": strategy,
@@ -1664,12 +1714,48 @@ def _call_tool_multipage(
     keep_alive: bool,
     headless_wait_sec: int,
     conf: Dict[str, str],
+    pagination_override: Optional[Dict[str, Any]] = None,
+    transport_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     tool_name = match["name"]
     pkg = match["package_name"]
     auth_spec = _resolve_auth_spec(match)
-    pag_spec = _resolve_pagination_spec(match, strategy_override=None if pagination_strategy == "auto" else pagination_strategy)
+    transport_spec = _resolve_transport_spec(match, override=transport_override)
+    pag_spec = _resolve_pagination_spec(
+        match,
+        strategy_override=None if pagination_strategy == "auto" else pagination_strategy,
+        pagination_override=pagination_override,
+        transport_spec=transport_spec,
+    )
+    eff_timeout_s = timeout_s if timeout_s != 15.0 else transport_spec["timeout_s"]
+    http_keep_alive = transport_spec["keep_alive"]
+    request_delay_s = transport_spec["request_delay_ms"] / 1000.0
+    retry_on_429 = transport_spec["retry_on_429"]
+
+    if pag_spec["strategy"] == "none":
+        single = call_tool(
+            tool_name,
+            params=base_params,
+            mode=mode,
+            format_mode=format_mode,
+            max_items=max_items,
+            timeout_s=eff_timeout_s,
+            keep_alive=keep_alive,
+            headless_wait_sec=headless_wait_sec,
+            pages=1,
+            cfg=conf,
+        )
+        single["pagination"] = {
+            "strategy": "none",
+            "pages_requested": pages,
+            "pages_fetched": 1,
+            "concurrency": 1,
+            "stopped_reason": "pagination_disabled_for_tool",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "rate_limited_retries": 0,
+        }
+        return single
 
     # Validate base params with first page index injected so required page params validate cleanly
     def build_page_params(idx: int, first_cursor: Optional[str] = None, next_cursor: Optional[str] = None) -> Dict[str, Any]:
@@ -1762,7 +1848,13 @@ def _call_tool_multipage(
         exec_by = "auth-snapshot" if source_mode == "auth_snapshot" else "replay-fallback"
         try:
             resp = _execute_http_out_of_process(
-                pkg, preq, headers_override or {}, exec_by, timeout_s, conf
+                pkg,
+                preq,
+                headers_override or {},
+                exec_by,
+                eff_timeout_s,
+                conf,
+                keep_alive=http_keep_alive,
             )
         except Exception as exc:
             resp = {
@@ -1818,6 +1910,7 @@ def _call_tool_multipage(
     first_parsed: Any = None
     last_resp: Optional[Dict[str, Any]] = None
     stopped_reason = "reached_requested_pages"
+    rate_limited_retries = 0
 
     def record_page_result(
         page_label: int,
@@ -1875,6 +1968,8 @@ def _call_tool_multipage(
             seen_cursors = set()
 
             for idx in range(pages):
+                if idx > 0 and request_delay_s > 0:
+                    time.sleep(request_delay_s)
                 p_params = build_page_params(idx, first_cursor_val, next_cursor_val)
                 page_label = pag_spec["start_page"] + idx
 
@@ -1895,6 +1990,16 @@ def _call_tool_multipage(
                             use_bridge_only = True
                     else:
                         resp, em, p_ms = fetch_single_page(p_params, use_bridge=False, headers_override={}, source_mode="replay_fallback")
+
+                if retry_on_429 and int(resp.get("status_code") or 0) == 429:
+                    rate_limited_retries += 1
+                    time.sleep(max(0.25, request_delay_s))
+                    resp, em, p_ms = fetch_single_page(
+                        p_params,
+                        use_bridge=use_bridge_only,
+                        headers_override=cur_hdrs,
+                        source_mode=cur_src or "replay_fallback",
+                    )
 
                 if not use_bridge_only and _is_auth_error_response(resp, auth_spec) and not escalated_once and norm_mode == "auto":
                     esc_resp, esc_em, esc_ms, new_hdrs, new_src = escalate_auth_once(
@@ -1977,10 +2082,15 @@ def _call_tool_multipage(
                     stopped_reason = "duplicate_page"
                     remaining_indices = []
 
-            # Fetch remaining pages in parallel waves of size eff_concurrency
+            # Fetch remaining pages in parallel waves with adaptive 429 downshift
             pos = 0
+            active_conc = eff_concurrency
+            wave_num = 0
             while pos < len(remaining_indices):
-                wave = remaining_indices[pos : pos + eff_concurrency]
+                if wave_num > 0 and request_delay_s > 0:
+                    time.sleep(request_delay_s)
+                wave_num += 1
+                wave = remaining_indices[pos : pos + active_conc]
                 pos += len(wave)
 
                 def _run_one(idx: int) -> Tuple[int, Dict[str, Any], str, int]:
@@ -2003,6 +2113,28 @@ def _call_tool_multipage(
                         for fut in futs:
                             i_res, r, em, ms = fut.result()
                             wave_results[i_res] = (r, em, ms)
+
+                # Adaptive HTTP 429 backoff and concurrency downshift
+                if retry_on_429:
+                    rl_indices = [
+                        idx for idx in wave if int(wave_results[idx][0].get("status_code") or 0) == 429
+                    ]
+                    if rl_indices:
+                        active_conc = max(1, active_conc // 2)
+                        rate_limited_retries += len(rl_indices)
+                        time.sleep(max(0.25, request_delay_s))
+                        if active_conc == 1 or len(rl_indices) == 1:
+                            for ri in rl_indices:
+                                if request_delay_s > 0:
+                                    time.sleep(request_delay_s)
+                                _, rr, rem, rms = _run_one(ri)
+                                wave_results[ri] = (rr, rem, rms)
+                        else:
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=min(active_conc, len(rl_indices))) as rl_exec:
+                                rlfuts = [rl_exec.submit(_run_one, ri) for ri in rl_indices]
+                                for rlf in rlfuts:
+                                    ri_r, rr, rem, rms = rlf.result()
+                                    wave_results[ri_r] = (rr, rem, rms)
 
                 # If ANY page in this wave hit an auth error (e.g. warm snapshot just expired),
                 # escalate ONCE and retry failed pages concurrently!
@@ -2111,6 +2243,7 @@ def _call_tool_multipage(
             "unique_items": len(merged_items),
             "stopped_reason": stopped_reason,
             "elapsed_ms": elapsed_ms,
+            "rate_limited_retries": rate_limited_retries,
             "per_page": per_page_telemetry,
         },
         "format": formatted,
@@ -2407,6 +2540,474 @@ def call_tool(
     return out
 
 
+# ---------------- Empirical Pagination & Throughput Prober ----------------
+
+_PROBE_LIST_CANDIDATES = (
+    "",
+    "data",
+    "data.items",
+    "data.list",
+    "data.feeds",
+    "data.records",
+    "data.results",
+    "items",
+    "list",
+    "results",
+    "records",
+    "feeds",
+)
+_PROBE_DEDUP_CANDIDATES = (
+    "id", "note_id", "feed_id", "item_id", "mid", "uid", "uuid", "key", "entityId",
+)
+_PROBE_RESP_CURSOR_FIELDS = (
+    "next_cursor", "nextCursor", "cursor", "next_token", "nextToken",
+    "last_id", "max_id", "scroll_id", "offset",
+)
+_FIRST_CURSOR_PARAM_HINTS = ("firstitem", "first_item", "first_id", "since_id")
+
+
+def _discover_list_path_and_dedup_key(
+    parsed: Any,
+    contract: Dict[str, Any],
+) -> Tuple[Optional[str], List[Any], str]:
+    rf = contract.get("response_format") if isinstance(contract.get("response_format"), dict) else {}
+    pag = contract.get("pagination") if isinstance(contract.get("pagination"), dict) else {}
+    filt = (
+        pag.get("item_filter")
+        if isinstance(pag.get("item_filter"), dict)
+        else (rf.get("filter") if isinstance(rf.get("filter"), dict) else {})
+    )
+
+    preferred: List[str] = []
+    for p in (pag.get("items_path"), rf.get("items_path"), _infer_items_path(contract)):
+        if p is not None:
+            s = str(p).strip()
+            if s not in preferred:
+                preferred.append(s)
+    for p in _PROBE_LIST_CANDIDATES:
+        if p not in preferred:
+            preferred.append(p)
+
+    found_path: Optional[str] = None
+    found_items: List[Any] = []
+    for cand in preferred:
+        val = response_formatter.resolve_dot_path(parsed, cand) if cand else parsed
+        if isinstance(val, list) and len(val) > 0:
+            filtered = [x for x in val if response_formatter.matches_filter(x, filt)] if filt else list(val)
+            if filtered:
+                found_path = cand
+                found_items = filtered
+                break
+            if found_path is None:
+                found_path = cand
+                found_items = list(val)
+
+    # Shallow fallback scan if standard paths missed
+    if found_path is None and isinstance(parsed, dict):
+        best_len = 0
+        for k, v in parsed.items():
+            if isinstance(v, list) and len(v) > best_len and isinstance(v[0], dict):
+                found_path = str(k)
+                found_items = list(v)
+                best_len = len(v)
+            elif isinstance(v, dict):
+                for k2, v2 in v.items():
+                    if isinstance(v2, list) and len(v2) > best_len and isinstance(v2[0], dict):
+                        found_path = f"{k}.{k2}"
+                        found_items = list(v2)
+                        best_len = len(v2)
+
+    dedup_key = str(pag.get("dedup_key") or "").strip()
+    if not dedup_key:
+        first_dict = next((x for x in found_items if isinstance(x, dict)), None)
+        if first_dict:
+            for dk in _PROBE_DEDUP_CANDIDATES:
+                if dk in first_dict and first_dict[dk] not in (None, ""):
+                    dedup_key = dk
+                    break
+        if not dedup_key:
+            dedup_key = "id"
+
+    return found_path, found_items, dedup_key
+
+
+def _discover_response_cursor_path(parsed: Any) -> str:
+    if not isinstance(parsed, dict):
+        return ""
+    containers: List[Tuple[str, Dict[str, Any]]] = [("", parsed)]
+    for sub in ("data", "meta", "page_info", "pageInfo", "pagination"):
+        val = parsed.get(sub)
+        if isinstance(val, dict):
+            containers.append((f"{sub}.", val))
+    for prefix, obj in containers:
+        for cf in _PROBE_RESP_CURSOR_FIELDS:
+            v = obj.get(cf)
+            if v is not None and str(v).strip() != "" and not isinstance(v, (dict, list)):
+                return f"{prefix}{cf}"
+    return ""
+
+
+def probe_tool_pagination(
+    tool_name: str,
+    params: Optional[Dict[str, Any]] = None,
+    sample_pages: int = 3,
+    max_concurrency: int = 6,
+    mode: str = "auto",
+    apply: bool = False,
+    disable: bool = False,
+    timeout_s: float = 15.0,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Empirically benchmarks candidate pagination strategies against a live tool endpoint
+    and recommends (optionally applying) the optimal verified pagination & transport spec."""
+    conf = cfg or get_config()
+    all_tools = load_all_tools(cfg=conf)
+    match = next((t for t in all_tools if t["name"] == tool_name), None)
+    if match is None:
+        return {"ok": False, "error": f"Tool not found: {tool_name}"}
+
+    pkg = match["package_name"]
+    contract = match["contract"]
+    now_ms = int(time.time() * 1000)
+
+    if disable:
+        rec_pag: Dict[str, Any] = {
+            "strategy": "none",
+            "verified": True,
+            "probed_at_ms": now_ms,
+        }
+        applied_res: Optional[Dict[str, Any]] = None
+        if apply:
+            applied_res = refine_tool_format(
+                tool_name, pagination=rec_pag, do_sync_settled=False, cfg=conf
+            )
+        return {
+            "ok": True,
+            "tool": tool_name,
+            "package": pkg,
+            "candidates": [],
+            "recommended_pagination": rec_pag,
+            "reason": "explicitly_disabled",
+            "applied": bool(applied_res and applied_res.get("ok")),
+            "applied_path": (applied_res or {}).get("path", ""),
+        }
+
+    clamped_pages = max(2, min(5, int(sample_pages or 3)))
+    clamped_max_conc = max(1, min(12, int(max_concurrency or 6)))
+    base_params = dict(params or {})
+
+    # 1. Baseline page 1 fetch (also performs auth warmup once if needed)
+    bt0 = time.monotonic()
+    base_res = call_tool(
+        tool_name,
+        params=base_params,
+        mode=mode,
+        format_mode="raw",
+        timeout_s=timeout_s,
+        cfg=conf,
+    )
+    base_ms = int((time.monotonic() - bt0) * 1000)
+    if not base_res.get("ok"):
+        return {
+            "ok": False,
+            "tool": tool_name,
+            "package": pkg,
+            "error": base_res.get("error") or f"Baseline page 1 failed (status={base_res.get('status_code', 0)})",
+            "baseline_page1": {
+                "status_code": base_res.get("status_code", 0),
+                "ms": base_ms,
+            },
+        }
+
+    base_data = base_res.get("format", {}).get("data")
+    items_path, page1_items, dedup_key = _discover_list_path_and_dedup_key(base_data, contract)
+    baseline_info = {
+        "status_code": base_res.get("status_code", 200),
+        "items": len(page1_items),
+        "items_path": items_path if items_path is not None else "",
+        "dedup_key": dedup_key,
+        "ms": base_ms,
+    }
+
+    if items_path is None or len(page1_items) == 0:
+        rec_pag = {"strategy": "none", "verified": True, "probed_at_ms": now_ms}
+        applied_res = (
+            refine_tool_format(tool_name, pagination=rec_pag, do_sync_settled=False, cfg=conf)
+            if apply
+            else None
+        )
+        return {
+            "ok": True,
+            "tool": tool_name,
+            "package": pkg,
+            "baseline_page1": baseline_info,
+            "candidates": [],
+            "recommended_pagination": rec_pag,
+            "recommended_transport": {"keep_alive": True, "max_concurrency": 1, "request_delay_ms": 0, "retry_on_429": True},
+            "reason": "no_list_items_detected",
+            "applied": bool(applied_res and applied_res.get("ok")),
+            "applied_path": (applied_res or {}).get("path", ""),
+        }
+
+    # 2. Discover schema & response parameters for candidate strategies
+    schema = contract.get("input_schema") if isinstance(contract.get("input_schema"), dict) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    rf = contract.get("response_format") if isinstance(contract.get("response_format"), dict) else {}
+    existing_pag = contract.get("pagination") if isinstance(contract.get("pagination"), dict) else {}
+
+    page_param = str(existing_pag.get("page_param") or "").strip()
+    offset_param = str(existing_pag.get("offset_param") or "").strip()
+    limit_param = str(existing_pag.get("limit_param") or "").strip()
+    first_cursor_param = str(existing_pag.get("first_cursor_param") or "").strip()
+    next_cursor_param = str(existing_pag.get("next_cursor_param") or "").strip()
+
+    for pname, pspec in props.items():
+        low = pname.lower()
+        if not page_param and low in _PAGE_PARAM_HINTS:
+            page_param = pname
+        if not offset_param and low in _OFFSET_PARAM_HINTS:
+            offset_param = pname
+        if not limit_param and low in _LIMIT_PARAM_HINTS:
+            limit_param = pname
+        if not first_cursor_param and low in _FIRST_CURSOR_PARAM_HINTS:
+            first_cursor_param = pname
+        if not next_cursor_param and low in _CURSOR_PARAM_HINTS and low not in _FIRST_CURSOR_PARAM_HINTS:
+            next_cursor_param = pname
+
+    resp_cursor_path = _discover_response_cursor_path(base_data)
+    item_filter = (
+        existing_pag.get("item_filter")
+        if isinstance(existing_pag.get("item_filter"), dict)
+        else (rf.get("filter") if isinstance(rf.get("filter"), dict) else {})
+    )
+
+    def _run_candidate(
+        label: str,
+        pag_cfg: Dict[str, Any],
+        conc: int,
+        trans_override: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        res = _call_tool_multipage(
+            match=match,
+            base_params=base_params,
+            pages=clamped_pages,
+            concurrency=conc,
+            pagination_strategy=pag_cfg["strategy"],
+            mode=mode,
+            format_mode="raw",
+            max_items=0,
+            timeout_s=timeout_s,
+            keep_alive=False,
+            headless_wait_sec=6,
+            conf=conf,
+            pagination_override=pag_cfg,
+            transport_override=trans_override,
+        )
+        pinfo = res.get("pagination") or {}
+        per_page = pinfo.get("per_page") or []
+        pages_ok = sum(1 for p in per_page if 200 <= int(p.get("status") or 0) < 300)
+        rl_429 = sum(1 for p in per_page if int(p.get("status") or 0) == 429)
+        dup_pages = sum(
+            1 for p in per_page
+            if int(p.get("items") or 0) > 0 and int(p.get("new_items") or 0) == 0
+        )
+        uniq = int(pinfo.get("unique_items") or 0)
+        elapsed = max(1, int(pinfo.get("elapsed_ms") or 1))
+        ips = round((uniq * 1000.0) / elapsed, 2)
+
+        if rl_429 > 0:
+            verdict = "rate_limited"
+        elif pages_ok == 0:
+            verdict = "error"
+        elif dup_pages > 0:
+            verdict = "duplicate_pages"
+        elif uniq <= len(page1_items):
+            verdict = "no_additional_items"
+        else:
+            verdict = "valid"
+
+        return {
+            "label": label,
+            "strategy": pag_cfg["strategy"],
+            "concurrency": conc,
+            "pages_fetched": int(pinfo.get("pages_fetched") or 0),
+            "pages_ok": pages_ok,
+            "rate_limited": rl_429,
+            "total_items_raw": int(pinfo.get("total_items_raw") or 0),
+            "unique_items": uniq,
+            "duplicate_pages": dup_pages,
+            "stopped_reason": str(pinfo.get("stopped_reason") or ""),
+            "elapsed_ms": elapsed,
+            "items_per_sec": ips,
+            "verdict": verdict,
+            "_pag_cfg": pag_cfg,
+            "_trans_cfg": trans_override,
+        }
+
+    candidates: List[Dict[str, Any]] = []
+    any_parallel_dup = False
+    any_parallel_429 = False
+
+    # Candidate A: page_parallel (when page_param or offset_param is available)
+    if page_param or offset_param:
+        base_par_cfg: Dict[str, Any] = {
+            "strategy": "page_parallel",
+            "items_path": items_path,
+            "dedup_key": dedup_key,
+        }
+        if item_filter:
+            base_par_cfg["item_filter"] = item_filter
+        if offset_param:
+            base_par_cfg["offset_param"] = offset_param
+            if limit_param:
+                base_par_cfg["limit_param"] = limit_param
+            base_par_cfg["page_size"] = len(page1_items)
+        else:
+            base_par_cfg["page_param"] = page_param
+            base_par_cfg["start_page"] = int(base_params.get(page_param, existing_pag.get("start_page") or 1))
+
+        c_hi = min(clamped_pages, clamped_max_conc)
+        conc_levels = [c_hi]
+        if clamped_pages >= 5 and c_hi > 3:
+            conc_levels = [3, c_hi]
+
+        for c in conc_levels:
+            cfg_c = dict(base_par_cfg)
+            cfg_c["max_concurrency"] = c
+            cand = _run_candidate(
+                f"page_parallel(c={c})",
+                cfg_c,
+                conc=c,
+                trans_override={"keep_alive": True, "max_concurrency": c, "request_delay_ms": 0, "retry_on_429": False},
+            )
+            candidates.append(cand)
+            if cand["duplicate_pages"] > 0:
+                any_parallel_dup = True
+            if cand["rate_limited"] > 0:
+                any_parallel_429 = True
+                break
+
+    # Candidate B: cursor_sequential (when cursor param/response field exists OR parallel had duplicates)
+    should_try_cursor = bool(next_cursor_param or resp_cursor_path or any_parallel_dup)
+    if should_try_cursor and (next_cursor_param or resp_cursor_path):
+        cur_param = next_cursor_param or resp_cursor_path.split(".")[-1]
+        cur_from = str(existing_pag.get("next_cursor_from") or "").strip()
+        if not cur_from:
+            if cur_param.lower() in ("lastitem", "last_item", "last_id", "max_id") or not resp_cursor_path:
+                cur_from = f"last_item.{dedup_key}"
+            else:
+                cur_from = resp_cursor_path
+
+        cur_cfg: Dict[str, Any] = {
+            "strategy": "cursor_sequential",
+            "items_path": items_path,
+            "dedup_key": dedup_key,
+            "next_cursor_param": cur_param,
+            "next_cursor_from": cur_from,
+            "max_concurrency": 1,
+        }
+        if item_filter:
+            cur_cfg["item_filter"] = item_filter
+        if page_param:
+            cur_cfg["page_param"] = page_param
+            cur_cfg["start_page"] = int(base_params.get(page_param, existing_pag.get("start_page") or 1))
+        if first_cursor_param:
+            cur_cfg["first_cursor_param"] = first_cursor_param
+            cur_cfg["first_cursor_from"] = str(existing_pag.get("first_cursor_from") or f"first_item.{dedup_key}")
+
+        cand_cur = _run_candidate(
+            "cursor_sequential(c=1)",
+            cur_cfg,
+            conc=1,
+            trans_override={"keep_alive": True, "max_concurrency": 1, "request_delay_ms": 0, "retry_on_429": True},
+        )
+        candidates.append(cand_cur)
+
+    # Candidate C: polite sequential pacing if parallel hit HTTP 429
+    if any_parallel_429 and (page_param or offset_param):
+        seq_cfg: Dict[str, Any] = {
+            "strategy": "page_parallel",
+            "items_path": items_path,
+            "dedup_key": dedup_key,
+            "max_concurrency": 1,
+        }
+        if item_filter:
+            seq_cfg["item_filter"] = item_filter
+        if offset_param:
+            seq_cfg["offset_param"] = offset_param
+            if limit_param:
+                seq_cfg["limit_param"] = limit_param
+            seq_cfg["page_size"] = len(page1_items)
+        else:
+            seq_cfg["page_param"] = page_param
+            seq_cfg["start_page"] = int(base_params.get(page_param, existing_pag.get("start_page") or 1))
+
+        cand_seq = _run_candidate(
+            "page_sequential_paced(c=1,delay=150ms)",
+            seq_cfg,
+            conc=1,
+            trans_override={"keep_alive": True, "max_concurrency": 1, "request_delay_ms": 150, "retry_on_429": True},
+        )
+        candidates.append(cand_seq)
+
+    # 3. Deterministic correctness-first selection
+    valid = [c for c in candidates if c["verdict"] == "valid"]
+    recommended_transport: Dict[str, Any] = {
+        "keep_alive": True,
+        "max_concurrency": 1,
+        "request_delay_ms": 0,
+        "retry_on_429": True,
+    }
+    if valid:
+        best_unique = max(c["unique_items"] for c in valid)
+        top_tier = [c for c in valid if c["unique_items"] >= best_unique * 0.95]
+        winner = min(top_tier, key=lambda c: (c["elapsed_ms"], -c["items_per_sec"]))
+        rec_pag = dict(winner["_pag_cfg"])
+        rec_pag["verified"] = True
+        rec_pag["probed_at_ms"] = now_ms
+        w_trans = winner["_trans_cfg"]
+        recommended_transport = {
+            "keep_alive": True,
+            "max_concurrency": int(winner["concurrency"]),
+            "request_delay_ms": int(w_trans.get("request_delay_ms") or 0),
+            "retry_on_429": True,
+        }
+        reason = (
+            f"selected {winner['label']}: {winner['unique_items']} unique items "
+            f"in {winner['elapsed_ms']}ms ({winner['items_per_sec']} items/s, 0 dup pages, 0 429s)"
+        )
+    else:
+        rec_pag = {"strategy": "none", "verified": True, "probed_at_ms": now_ms}
+        reason = "no_candidate_yielded_additional_unique_items_without_errors"
+
+    applied_res = None
+    if apply:
+        applied_res = refine_tool_format(
+            tool_name,
+            pagination=rec_pag,
+            transport=recommended_transport,
+            do_sync_settled=False,
+            cfg=conf,
+        )
+
+    public_candidates = [
+        {k: v for k, v in c.items() if not k.startswith("_")}
+        for c in candidates
+    ]
+    return {
+        "ok": True,
+        "tool": tool_name,
+        "package": pkg,
+        "baseline_page1": baseline_info,
+        "candidates": public_candidates,
+        "recommended_pagination": rec_pag,
+        "recommended_transport": recommended_transport,
+        "reason": reason,
+        "applied": bool(applied_res and applied_res.get("ok")),
+        "applied_path": (applied_res or {}).get("path", ""),
+    }
+
+
 # ---------------- Contract Upsert & Format Refinement ----------------
 
 
@@ -2452,6 +3053,7 @@ def refine_tool_format(
     response_format: Optional[Dict[str, Any]] = None,
     description: Optional[str] = None,
     pagination: Optional[Dict[str, Any]] = None,
+    transport: Optional[Dict[str, Any]] = None,
     do_sync_settled: bool = True,
     cfg: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
@@ -2479,6 +3081,8 @@ def refine_tool_format(
                     item["description"] = description
                 if pagination is not None:
                     item["pagination"] = pagination
+                if transport is not None:
+                    item["transport"] = transport
                 updated = True
 
     if isinstance(doc.get("apps"), list):
@@ -2611,6 +3215,7 @@ def build_parser() -> argparse.ArgumentParser:
     tl_ref.add_argument("tool_name")
     tl_ref.add_argument("--format-json", default=None, help="JSON string for response_format")
     tl_ref.add_argument("--pagination-json", default=None, help="JSON string for pagination spec")
+    tl_ref.add_argument("--transport-json", default=None, help="JSON string for transport spec")
     tl_ref.add_argument("--description", help="Optional updated description")
     tl_ref.add_argument("--no-sync-settled", dest="sync_settled", action="store_false", default=True)
 
@@ -2644,6 +3249,16 @@ def build_parser() -> argparse.ArgumentParser:
     call_p.add_argument("--format", dest="fmt", choices=["auto", "projected", "markdown", "raw"], default="auto")
     call_p.add_argument("--max-items", type=int, default=None)
     call_p.add_argument("--timeout", type=float, default=15.0)
+
+    pr_p = sub.add_parser("probe-pagination", help="Empirically benchmark pagination strategies and optionally save verified config")
+    pr_p.add_argument("tool_name")
+    pr_p.add_argument("--params", default="{}", help="JSON object of baseline request parameters")
+    pr_p.add_argument("--sample-pages", type=int, default=3, help="Sample pages per candidate strategy (2..5)")
+    pr_p.add_argument("--max-concurrency", type=int, default=6, help="Max concurrency to probe (1..12)")
+    pr_p.add_argument("--mode", choices=["auto", "snapshot", "replay", "bridge", "headless"], default="auto")
+    pr_p.add_argument("--apply", action="store_true", help="Write verified recommended pagination & transport to contract JSON")
+    pr_p.add_argument("--disable", action="store_true", help="Mark tool pagination strategy as 'none' (non-paginated)")
+    pr_p.add_argument("--timeout", type=float, default=15.0)
 
     lg = sub.add_parser("logs", help="Fetch ProtoHubZygisk logcat and diagnostics")
     lg.add_argument("--lines", type=int, default=120)
@@ -2755,15 +3370,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 _print_result(res, args.json)
                 return 0 if res.get("ok") else 1
             if args.tools_cmd == "refine-format":
-                if args.format_json is None and args.pagination_json is None and args.description is None:
-                    raise ValueError("Provide at least one of --format-json, --pagination-json, or --description")
+                if (
+                    args.format_json is None
+                    and args.pagination_json is None
+                    and args.transport_json is None
+                    and args.description is None
+                ):
+                    raise ValueError("Provide at least one of --format-json, --pagination-json, --transport-json, or --description")
                 fmt_obj = json.loads(args.format_json) if args.format_json is not None else None
                 pag_obj = json.loads(args.pagination_json) if args.pagination_json is not None else None
+                trans_obj = json.loads(args.transport_json) if args.transport_json is not None else None
                 res = refine_tool_format(
                     args.tool_name,
                     response_format=fmt_obj,
                     description=args.description,
                     pagination=pag_obj,
+                    transport=trans_obj,
                     do_sync_settled=args.sync_settled,
                     cfg=cfg,
                 )
@@ -2806,6 +3428,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pages=args.pages,
                 concurrency=args.concurrency,
                 pagination_strategy=args.pagination_strategy,
+                cfg=cfg,
+            )
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "probe-pagination":
+            params = json.loads(args.params) if args.params else {}
+            if not isinstance(params, dict):
+                raise ValueError("--params must be a JSON object")
+            res = probe_tool_pagination(
+                args.tool_name,
+                params=params,
+                sample_pages=args.sample_pages,
+                max_concurrency=args.max_concurrency,
+                mode=args.mode,
+                apply=args.apply,
+                disable=args.disable,
+                timeout_s=args.timeout,
                 cfg=cfg,
             )
             _print_result(res, args.json)

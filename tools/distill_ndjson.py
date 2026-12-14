@@ -26,6 +26,16 @@ PAGINATION_HINTS = {
     "page", "pageno", "page_no", "pagenum", "page_num", "pagesize", "page_size",
     "cursor", "next_cursor", "nextcursor", "offset", "limit", "since_id", "max_id",
     "last_id", "scroll_id", "token", "next_token",
+    "firstitem", "lastitem", "first_item", "last_item",
+}
+
+_DISTILL_PAGE_PARAMS = {"page", "pageno", "page_no", "pagenum", "page_num"}
+_DISTILL_OFFSET_PARAMS = {"offset", "start"}
+_DISTILL_LIMIT_PARAMS = {"limit", "pagesize", "page_size", "count", "size"}
+_DISTILL_FIRST_CURSOR_PARAMS = {"firstitem", "first_item", "first_id", "since_id"}
+_DISTILL_NEXT_CURSOR_PARAMS = {
+    "cursor", "next_cursor", "nextcursor", "next_token", "lastitem", "last_item",
+    "last_id", "max_id", "scroll_id",
 }
 
 MAX_ENUM_CARDINALITY = 8
@@ -208,6 +218,79 @@ def _extract_query_params(record: Dict[str, Any]) -> Dict[str, List[str]]:
     return {}
 
 
+def _infer_schema_items_path(schema_dict: Dict[str, Any]) -> str:
+    if not isinstance(schema_dict, dict):
+        return ""
+    if schema_dict.get("type") == "array":
+        return ""
+    props = schema_dict.get("properties")
+    if not isinstance(props, dict):
+        return ""
+    for key in ("data", "items", "list", "results", "records", "feeds"):
+        node = props.get(key)
+        if not isinstance(node, dict):
+            continue
+        if node.get("type") == "array":
+            return key
+        sub_props = node.get("properties")
+        if isinstance(sub_props, dict):
+            for sk in ("items", "list", "feeds", "records", "results", "data"):
+                snode = sub_props.get(sk)
+                if isinstance(snode, dict) and snode.get("type") == "array":
+                    return f"{key}.{sk}"
+    return ""
+
+
+def _infer_draft_pagination_hint(
+    parameters: List[Dict[str, Any]],
+    response_schema_dict: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    page_param = ""
+    offset_param = ""
+    limit_param = ""
+    first_cursor_param = ""
+    next_cursor_param = ""
+
+    for p in parameters:
+        if "constant_value" in p:
+            continue
+        pname = str(p.get("name") or "")
+        low = pname.lower()
+        is_pag = bool(p.get("pagination_candidate"))
+        if low in _DISTILL_FIRST_CURSOR_PARAMS:
+            first_cursor_param = pname
+        elif low in _DISTILL_NEXT_CURSOR_PARAMS or (is_pag and ("cursor" in low or "token" in low or "last" in low)):
+            next_cursor_param = pname
+        elif low in _DISTILL_OFFSET_PARAMS:
+            offset_param = pname
+        elif low in _DISTILL_PAGE_PARAMS or (is_pag and "page" in low and "size" not in low):
+            page_param = pname
+        elif low in _DISTILL_LIMIT_PARAMS:
+            limit_param = pname
+
+    if not (page_param or offset_param or next_cursor_param):
+        return None
+
+    hint: Dict[str, Any] = {
+        "strategy": "auto",
+        "verified": False,
+    }
+    if page_param:
+        hint["page_param"] = page_param
+    if offset_param:
+        hint["offset_param"] = offset_param
+    if limit_param:
+        hint["limit_param"] = limit_param
+    if first_cursor_param:
+        hint["first_cursor_param"] = first_cursor_param
+    if next_cursor_param:
+        hint["next_cursor_param"] = next_cursor_param
+    items_path = _infer_schema_items_path(response_schema_dict)
+    if items_path:
+        hint["items_path"] = items_path
+    return hint
+
+
 def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     """Distills an iterable of raw capture dicts into a structured contract draft."""
     grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
@@ -357,7 +440,7 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
                 input_required.append(p["name"])
 
         primary_method = methods[0] if methods else "GET"
-        draft_tool = {
+        draft_tool: Dict[str, Any] = {
             "name": _slugify_tool_name(pkg, primary_method, norm_path),
             "endpoint_key": endpoint_key,
             "method": primary_method,
@@ -370,6 +453,9 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
             "output_schema": response_schema_dict,
             "observed_pages": pages,
         }
+        pag_hint = _infer_draft_pagination_hint(parameters, response_schema_dict)
+        if pag_hint is not None:
+            draft_tool["pagination"] = pag_hint
         app_entry["draft_tools"].append(draft_tool)
         app_entry["endpoint_count"] = len(app_entry["endpoints"])
 

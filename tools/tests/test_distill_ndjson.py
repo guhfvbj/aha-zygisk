@@ -118,6 +118,12 @@ class DistillNdjsonTest(unittest.TestCase):
         self.assertIn("tab", tool["input_schema"]["required"])
         self.assertIn("page", tool["input_schema"]["required"])
         self.assertNotIn("tag", tool["input_schema"]["required"])
+        # Paginated endpoint emits conservative unverified pagination hint
+        self.assertIn("pagination", tool)
+        self.assertEqual("auto", tool["pagination"]["strategy"])
+        self.assertFalse(tool["pagination"]["verified"])
+        self.assertEqual("page", tool["pagination"]["page_param"])
+        self.assertEqual("data.items", tool["pagination"]["items_path"])
 
     def test_cli_reads_directory_skips_malformed_lines_and_writes_json_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -154,6 +160,8 @@ class DistillNdjsonTest(unittest.TestCase):
                 p["name"]: p for p in loaded["apps"][0]["endpoints"][0]["parameters"]
             }
             self.assertEqual("body", body_params["itemId"]["in"])
+            # Non-paginated detail endpoint stays clean without pagination block
+            self.assertNotIn("pagination", loaded["apps"][0]["draft_tools"][0])
 
 
 if __name__ == "__main__":

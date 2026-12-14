@@ -152,11 +152,13 @@ python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/t
 - **快照优先 → 无头按需升级执行链（`--mode auto`）**：
   - 契约支持可选 `auth_spec`（`tier`: `auto`/`snapshot_only`/`bridge_required`、`refresh_tool`、`auth_error_statuses`、`auth_error_body_keywords`、`stop_after_headless`）；
   - 默认 `--mode auto` 优先零进程直接读取 `auth_snapshot.json` 进程外请求；若返回鉴权失败则先尝试 `refresh_tool` 进程外刷新；仍失效或声明 `bridge_required` 时，再自动复用活跃 `HostBridgeServer` 或执行 `wake-headless` 实时签名调用并刷新 `auth_snapshot.json`，随后按配置自动 `stop-headless`（可加 `--keep-alive` 保持存活）。
-- **高吞吐连接池与多页分页引擎（`_HttpConnectionPool` + 声明式 `pagination`）**：
+- **高吞吐连接池、可选 `transport` 策略与实测分页探测（`_HttpConnectionPool` + `probe-pagination`）**：
   - 进程外 HTTP 执行采用纯标准库线程安全 Keep-Alive 连接池（按 `(scheme, host, port)` 复用 TLS/TCP 连接，自动对断连旧套接字重试一次，支持 `gzip`/`deflate` 解压）。
-  - 契约工具可声明可选 `pagination` 块（缺省时根据 `input_schema` 自动推断），支持两类策略：
-    - `page_parallel`：适用于页码或偏移分页（`page_param` / `offset_param` + `limit_param`），按波次并行拉取（`max_concurrency` 默认 6、上限 12），按页序归并、按 `dedup_key` 跨页去重，并在空页或 0 新增页时立即提前停止；若热快照首次波次出现鉴权错误，则仅触发一次无头刷新后并发重试；
-    - `cursor_sequential`：适用于游标链式信息流（如 `first_cursor_param`/`next_cursor_param` 配合 `first_item.id`/`last_item.id` 或响应体 `data.next_cursor`），在单条 Keep-Alive 连接上顺序推进并在游标缺失、重复或 0 新增时立即停止。
+  - 契约支持可选 `transport`（`keep_alive`、`max_concurrency`、`request_delay_ms`、`timeout_s`、`retry_on_429`）与 `pagination` 块（默认单页调用零侵入，多页为按需显式开启）：
+    - `page_parallel`：适用于页码或偏移分页（`page_param` / `offset_param` + `limit_param`），按波次并行拉取（`max_concurrency` 默认 6、上限 12），遇 HTTP `429` 时自动退避并将并发减半重试（`rate_limited_retries` 计入遥测），按页序归并、按 `dedup_key` 跨页去重，空页或 0 新增页立即早停；
+    - `cursor_sequential`：适用于游标链式信息流（如 `first_cursor_param`/`next_cursor_param` 配合 `first_item.id`/`last_item.id` 或响应体 `data.next_cursor`），在单条 Keep-Alive 连接上顺序推进并在游标缺失、重复或 0 新增时立即停止；
+    - `none`：显式标记非分页接口（即使传入 `--pages > 1` 也仅执行 1 页并返回 `stopped_reason: "pagination_disabled_for_tool"`）；`distill_ndjson.py` 对观测到分页参数的端点默认生成 `strategy: "auto", verified: false` 的保守提示。
+  - **自动实测探测（`protohub probe-pagination` / MCP `protohub_probe_pagination`）**：针对任意新 App 工具运行 2–5 页实测基准，自动对比 `page_parallel`、`cursor_sequential` 与 429 降速顺序模式，按「零重复页与零 429 优先、吞吐与耗时其次」给出 `recommended_pagination` 与 `recommended_transport`，加 `--apply`（或 `apply=true`）一键落盘 `verified: true`；支持 `--disable` 直接锁定为 `strategy: "none"`。
   - 多页合并结果统一经 `response_formatter.format_response()` 渲染（未显式传 `--max-items` 时自动按总页数放大裁剪预算，不截断已拉取页），并在返回体中输出 `pagination` 耗时与分统计。
 - **声明式响应格式化（`response_formatter.py`）**：同时支持契约中的 `response_projection`（自动将平行 `data[].*` 路径归并为对象列表）与 Agent 可热迭代的 `response_format`（`mode`、`items_path`、`filter`、`fields`、`strip_html_fields`、`max_items`、`max_field_chars`、`markdown_template`），单次调用支持 `auto`/`projected`/`markdown`/`raw` 及 `max_items` 覆盖（`0` 表示不截断）。
 - **统一 CLI（`tools/protohub` / `tools/protohub_cli.py`）**：
@@ -165,12 +167,13 @@ python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/t
   python3 tools/protohub_cli.py auth-status --json
   python3 tools/protohub_cli.py scope add com.coolapk.market --json
   python3 tools/protohub_cli.py distill com.coolapk.market --install --sync-settled --json
+  python3 tools/protohub_cli.py probe-pagination coolapk_get_page_data_list --params '{"url":"/feed/hotList"}' --sample-pages 3 --apply --json
   python3 tools/protohub_cli.py wake-headless com.coolapk.market --wait 6 --json
   python3 tools/protohub_cli.py call coolapk_get_page_data_list --params '{"url":"/feed/hotList"}' --pages 5 --concurrency 5 --format markdown
-  python3 tools/protohub_cli.py tools refine-format coolapk_get_home_feed --pagination-json '{"strategy":"cursor_sequential","page_param":"page","first_cursor_param":"firstItem","next_cursor_param":"lastItem","first_cursor_from":"first_item.id","next_cursor_from":"last_item.id"}'
+  python3 tools/protohub_cli.py tools refine-format coolapk_get_home_feed --pagination-json '{"strategy":"cursor_sequential","page_param":"page","first_cursor_param":"firstItem","next_cursor_param":"lastItem","first_cursor_from":"first_item.id","next_cursor_from":"last_item.id"}' --transport-json '{"keep_alive":true,"max_concurrency":1,"request_delay_ms":0,"retry_on_429":true}'
   python3 tools/protohub_cli.py stop-headless com.coolapk.market --json
   ```
-- **标准 MCP Stdio 服务端（`tools/protohub_mcp.py`）**：零第三方依赖，支持换行与 `Content-Length` 双帧，动态暴露 `protohub_*` 控制元工具（`protohub_status`、`protohub_scope_manage`、`protohub_captures_inspect`、`protohub_distill_app`、`protohub_contract_upsert`、`protohub_sync_settled`、`protohub_auth_status`、`protohub_headless_control`、`protohub_call_tool`）以及契约目录中所有已沉淀 App 工具（支持 `_pages`、`_concurrency`、`_pagination_strategy`、`_mode`、`_keep_alive`、`_format`、`_max_items` 参数覆盖），可直接注册至 Eta / Claude / Codex：
+- **标准 MCP Stdio 服务端（`tools/protohub_mcp.py`）**：零第三方依赖，支持换行与 `Content-Length` 双帧，动态暴露 `protohub_*` 控制元工具（`protohub_status`、`protohub_scope_manage`、`protohub_captures_inspect`、`protohub_distill_app`、`protohub_contract_upsert`、`protohub_sync_settled`、`protohub_auth_status`、`protohub_headless_control`、`protohub_probe_pagination`、`protohub_call_tool`）以及契约目录中所有已沉淀 App 工具（支持 `_pages`、`_concurrency`、`_pagination_strategy`、`_mode`、`_keep_alive`、`_format`、`_max_items` 参数覆盖），可直接注册至 Eta / Claude / Codex：
   ```json
   {
     "mcpServers": {

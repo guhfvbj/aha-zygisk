@@ -1,10 +1,13 @@
 package com.protohub.zygisk;
 
+import com.protohub.zygisk.bridge.HostClientRegistry;
+import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CaptureObservationScope;
 import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.capture.CaptureRecord;
 import com.protohub.zygisk.capture.CaptureRecordProcessor;
 import com.protohub.zygisk.capture.PreciseRedundancySampler;
+import com.protohub.zygisk.capture.SettledEndpointRegistry;
 import com.protohub.zygisk.capture.TrafficNoiseFilter;
 import com.protohub.zygisk.probe.JsseTlsNetworkProbe;
 import com.protohub.zygisk.probe.tls.HpackDecoder;
@@ -15,16 +18,21 @@ import com.protohub.zygisk.probe.tls.ProtoHubJsseProvider;
 import com.protohub.zygisk.probe.tls.TlsStreamObserver;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
 
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPOutputStream;
 
@@ -36,9 +44,14 @@ import javax.net.ssl.SSLSocketFactory;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class JsseTlsProbeTest {
+
+    @Rule
+    public TemporaryFolder tempFolder = new TemporaryFolder();
 
     // ---- Mock Conscrypt-like SSLSocket for deterministic unit testing ----
 
@@ -344,6 +357,142 @@ public class JsseTlsProbeTest {
             assertArrayEquals(respOk, readBack);
             assertEquals(1, emitterCalls.get());
             assertTrue(throwingObs.isPassthrough());
+        } finally {
+            probe.uninstallForTest();
+        }
+    }
+
+    @Test
+    public void earlyDropsMediaAndSettledBodiesInHttp1AndHttp2AndSupportsAuthOnlyPassthroughAndHeadersOnly()
+            throws Exception {
+        // 1. HTTP/1.1 early-drop for image/jpeg & settled endpoint (calling onAuthHeadersObserved for settled!)
+        List<CaptureRecord> h1Records = new ArrayList<>();
+        AtomicInteger earlySkips = new AtomicInteger(0);
+        AtomicInteger authCallbacks = new AtomicInteger(0);
+        List<String> authCookies = new ArrayList<>();
+
+        TlsStreamObserver.StreamPolicy policy = new TlsStreamObserver.StreamPolicy() {
+            @Override
+            public boolean shouldSkipEndpoint(String method, String url) {
+                return url != null && url.contains("/v1/settled");
+            }
+
+            @Override
+            public void onAuthHeadersObserved(String url, Map<String, String> reqH, Map<String, String> respH) {
+                authCallbacks.incrementAndGet();
+                if (respH != null && respH.containsKey("Set-Cookie")) {
+                    authCookies.add(respH.get("Set-Cookie"));
+                }
+            }
+
+            @Override
+            public void onEarlyBodySkipped() {
+                earlySkips.incrementAndGet();
+            }
+        };
+
+        TlsStreamObserver h1Obs = new TlsStreamObserver("cdn.demo.test", 443, true, h1Records::add, null, policy);
+
+        // Exchange A: binary image/jpeg response -> skipped early without emitting CaptureRecord or auth callback
+        byte[] imgReq = "GET /pic/123 HTTP/1.1\r\nHost: cdn.demo.test\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+        byte[] fakeJpeg = new byte[4096];
+        byte[] imgRespHdr = ("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                + fakeJpeg.length + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+        h1Obs.onWrite(imgReq, 0, imgReq.length, false);
+        h1Obs.onRead(imgRespHdr, 0, imgRespHdr.length);
+        h1Obs.onRead(fakeJpeg, 0, fakeJpeg.length);
+        assertEquals(0, h1Records.size());
+        assertEquals(1, earlySkips.get());
+        assertEquals(0, authCallbacks.get());
+
+        // Exchange B: settled API endpoint -> skipped early, NO CaptureRecord, BUT invokes onAuthHeadersObserved!
+        byte[] settledReq = ("GET /v1/settled HTTP/1.1\r\nHost: api.demo.test\r\n"
+                + "X-App-Token: tok-123\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+        String settledBody = "{\"big\":\"ignored\"}";
+        byte[] settledResp = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + "Set-Cookie: SESSID=jsse-h1; Path=/\r\nContent-Length: "
+                + settledBody.length() + "\r\n\r\n" + settledBody).getBytes(StandardCharsets.UTF_8);
+        h1Obs.onWrite(settledReq, 0, settledReq.length, false);
+        h1Obs.onRead(settledResp, 0, settledResp.length);
+        assertEquals(0, h1Records.size());
+        assertEquals(2, earlySkips.get());
+        assertEquals(1, authCallbacks.get());
+        assertTrue(authCookies.get(0).contains("SESSID=jsse-h1"));
+
+        // 2. HTTP/2 early-drop for video/mp4 response without buffering or emitting
+        List<CaptureRecord> h2Records = new ArrayList<>();
+        TlsStreamObserver h2Obs = new TlsStreamObserver("video.demo.test", 443, true, h2Records::add, null, policy);
+        ByteArrayOutputStream cWire = new ByteArrayOutputStream();
+        cWire.write(Http2StreamParser.CLIENT_PREFACE);
+        ByteArrayOutputStream reqH = new ByteArrayOutputStream();
+        reqH.write(0x80 | 2); // :method GET
+        reqH.write(0x80 | 7); // :scheme https
+        reqH.write(0x40 | 1);
+        writeHpackString(reqH, "video.demo.test", false);
+        reqH.write(0x04);
+        writeHpackString(reqH, "/stream/chunk", false);
+        writeH2Frame(cWire, 0x1, 0x5, 1, reqH.toByteArray());
+        byte[] cb = cWire.toByteArray();
+        h2Obs.onWrite(cb, 0, cb.length, false);
+
+        ByteArrayOutputStream sWire = new ByteArrayOutputStream();
+        ByteArrayOutputStream respH = new ByteArrayOutputStream();
+        respH.write(0x80 | 8); // :status 200
+        respH.write(0x40 | 31); // content-type
+        writeHpackString(respH, "video/mp4", false);
+        writeH2Frame(sWire, 0x1, 0x4, 1, respH.toByteArray());
+        writeH2Frame(sWire, 0x0, 0x1, 1, new byte[2048]);
+        byte[] sb = sWire.toByteArray();
+        h2Obs.onRead(sb, 0, sb.length);
+        assertEquals(0, h2Records.size());
+        assertEquals(3, earlySkips.get());
+
+        // 3. JsseTlsNetworkProbe AUTH_ONLY mode: headers-only when liveClients==0, full passthrough when liveClients>0
+        File capDir = tempFolder.newFolder("jsse_auth_only");
+        File settledFile = new File(capDir, SettledEndpointRegistry.FILENAME);
+        try (FileOutputStream fos = new FileOutputStream(settledFile)) {
+            fos.write("# mode=auth_only\n".getBytes(StandardCharsets.UTF_8));
+        }
+        SettledEndpointRegistry settledReg = new SettledEndpointRegistry(settledFile, 0L);
+        AuthSnapshotVault vault = new AuthSnapshotVault(
+                new File(capDir, AuthSnapshotVault.FILENAME),
+                "com.example.jsse", "1.0", 1L, 1000L, 60_000L, 0L, System::currentTimeMillis
+        );
+        List<CaptureRecord> pipeRecords = new ArrayList<>();
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(), new PreciseRedundancySampler(), null, null, pipeRecords::add);
+        pipeline.setSettledRegistry(settledReg);
+        pipeline.setAuthVault(vault);
+
+        JsseTlsNetworkProbe probe = JsseTlsNetworkProbe.getInstance();
+        probe.uninstallForTest();
+        try {
+            HostClientRegistry emptyRegistry = new HostClientRegistry();
+            probe.setClientRegistry(emptyRegistry);
+            probe.bindPipeline(null, pipeline);
+
+            // JSSE-only app (0 live clients): headers-only mode -> creates observer, updates AuthSnapshotVault, emits 0 records
+            assertFalse(probe.shouldBypassNewSocket());
+            assertTrue(probe.isHeadersOnlyMode());
+            TlsStreamObserver hdrOnlyObs = probe.createStreamObserver("api.kimi.test", 443);
+            assertTrue(hdrOnlyObs != null && !hdrOnlyObs.isPassthrough());
+            byte[] kReq = ("GET /v1/chat HTTP/1.1\r\nHost: api.kimi.test\r\n"
+                    + "Authorization: Bearer kimi-jwt\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+            byte[] kResp = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + "Set-Cookie: sid=k99; Path=/\r\nContent-Length: 10\r\n\r\n{\"ok\":123}").getBytes(StandardCharsets.UTF_8);
+            hdrOnlyObs.onWrite(kReq, 0, kReq.length, false);
+            hdrOnlyObs.onRead(kResp, 0, kResp.length);
+            assertEquals(0, pipeRecords.size());
+            assertEquals(1, vault.getHostCount());
+            assertEquals("Bearer kimi-jwt", vault.toSnapshotJson().getJSONObject("hosts")
+                    .getJSONObject("api.kimi.test").getJSONObject("headers").getString("Authorization"));
+
+            // Once a client-level probe (OkHttp) is registered: JSSE switches immediately to zero-overhead passthrough!
+            emptyRegistry.register(HostClientRegistry.ClientType.OKHTTP, "main", new Object());
+            assertTrue(probe.shouldBypassNewSocket());
+            assertFalse(probe.isHeadersOnlyMode());
+            assertNull(probe.createStreamObserver("api.cool.test", 443));
+            assertTrue(hdrOnlyObs.isPassthrough());
         } finally {
             probe.uninstallForTest();
         }

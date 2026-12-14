@@ -88,6 +88,16 @@ public final class CapturePipeline {
         return settledRegistry;
     }
 
+    public boolean isAuthOnlyMode() {
+        SettledEndpointRegistry settled = this.settledRegistry;
+        return settled != null && settled.isAuthOnly();
+    }
+
+    public String getCaptureModeName() {
+        SettledEndpointRegistry settled = this.settledRegistry;
+        return settled != null ? settled.getExternalModeName() : "full";
+    }
+
     public void setAuthVault(AuthSnapshotVault authVault) {
         this.authVault = authVault;
     }
@@ -109,6 +119,10 @@ public final class CapturePipeline {
         if (vault != null) {
             vault.observe(url, requestHeaders, responseHeaders);
         }
+    }
+
+    public boolean shouldSkipRequest(String method, String url) {
+        return shouldSkipRequest(method, url, "", -1L);
     }
 
     public boolean shouldSkipRequest(String method, String url, String contentType, long contentLength) {

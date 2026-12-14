@@ -137,10 +137,14 @@ final class HttpBodyDecoder {
     }
 
     static boolean isObviouslyBinaryContentType(String contentType) {
+        return isBinaryOrMediaContentType(contentType);
+    }
+
+    static boolean isBinaryOrMediaContentType(String contentType) {
         if (contentType == null || contentType.isEmpty()) {
             return false;
         }
-        String lower = contentType.toLowerCase(Locale.US);
+        String lower = contentType.trim().toLowerCase(Locale.US);
         return lower.startsWith("image/")
                 || lower.startsWith("video/")
                 || lower.startsWith("audio/")
@@ -148,7 +152,48 @@ final class HttpBodyDecoder {
                 || lower.startsWith("application/octet-stream")
                 || lower.startsWith("application/zip")
                 || lower.startsWith("application/pdf")
-                || lower.startsWith("application/wasm");
+                || lower.startsWith("application/wasm")
+                || lower.startsWith("application/vnd.android.package-archive")
+                || lower.startsWith("text/event-stream");
+    }
+
+    private static final String[] STATIC_ASSET_EXTENSIONS = {
+            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".heic", ".ico", ".svg",
+            ".mp4", ".m4s", ".ts", ".webm", ".mp3", ".aac", ".ogg",
+            ".woff", ".woff2", ".ttf", ".otf",
+            ".apk", ".so", ".zip", ".css", ".js",
+    };
+
+    static boolean isStaticAssetUrl(String url) {
+        if (url == null || url.isEmpty()) {
+            return false;
+        }
+        int end = url.length();
+        int q = url.indexOf('?');
+        if (q >= 0 && q < end) end = q;
+        int hash = url.indexOf('#');
+        if (hash >= 0 && hash < end) end = hash;
+        int schemeIdx = url.indexOf("://");
+        int pathStart = schemeIdx >= 0 ? url.indexOf('/', schemeIdx + 3) : 0;
+        if (pathStart < 0 || pathStart >= end) {
+            return false;
+        }
+        int lastSlash = url.lastIndexOf('/', end - 1);
+        int dot = url.lastIndexOf('.', end - 1);
+        if (dot <= lastSlash || dot < pathStart) {
+            return false;
+        }
+        int extLen = end - dot;
+        if (extLen < 3 || extLen > 8) {
+            return false;
+        }
+        String ext = url.substring(dot, end).toLowerCase(Locale.US);
+        for (String s : STATIC_ASSET_EXTENSIONS) {
+            if (s.equals(ext)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static String findHeaderIgnoreCase(Map<String, String> headers, String keyLower) {

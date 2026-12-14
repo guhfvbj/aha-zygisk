@@ -167,25 +167,29 @@ public final class ObservingSSLSocket extends SSLSocket {
 
         @Override
         public void write(int b) throws IOException {
+            if (observer.isPassthrough()) {
+                out.write(b);
+                return;
+            }
             boolean suppressed = CaptureObservationScope.isClientProbeActive();
             out.write(b);
-            if (!observer.isPassthrough()) {
-                try {
-                    observer.onWrite(new byte[]{(byte) b}, 0, 1, suppressed);
-                } catch (Throwable ignored) {
-                }
+            try {
+                observer.onWrite(new byte[]{(byte) b}, 0, 1, suppressed);
+            } catch (Throwable ignored) {
             }
         }
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
+            if (len <= 0 || observer.isPassthrough()) {
+                out.write(b, off, len);
+                return;
+            }
             boolean suppressed = CaptureObservationScope.isClientProbeActive();
             out.write(b, off, len);
-            if (len > 0 && !observer.isPassthrough()) {
-                try {
-                    observer.onWrite(b, off, len, suppressed);
-                } catch (Throwable ignored) {
-                }
+            try {
+                observer.onWrite(b, off, len, suppressed);
+            } catch (Throwable ignored) {
             }
         }
 

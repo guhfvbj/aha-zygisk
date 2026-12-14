@@ -1177,6 +1177,69 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
         self.assertEqual(1, search_res["count"])
         self.assertEqual("shop_get_feed", search_res["tools"][0]["name"])
 
+    def test_capture_mode_cli_reloads_live_bridge_preserves_on_sync_and_mcp(self) -> None:
+        pkg = "com.example.shop"
+        cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+        cap_dir.mkdir(parents=True, exist_ok=True)
+
+        bridge = _MockBridgeServer(token="cap-mode-tok")
+        bt = threading.Thread(target=bridge.serve_forever, daemon=True)
+        bt.start()
+        try:
+            ep_path = cap_dir / ".bridge_endpoint"
+            ep_path.write_text(
+                json.dumps({"port": bridge.server_address[1], "token": bridge.token, "pid": 4321}),
+                encoding="utf-8",
+            )
+
+            # 1. Default mode before settled_endpoints.txt exists is "full"
+            r_init = protohub_cli.set_or_get_capture_mode(pkg, "get", cfg=self.cfg)
+            self.assertTrue(r_init["ok"])
+            self.assertEqual("full", r_init["mode"])
+            self.assertEqual("drop", r_init["raw_mode"])
+
+            # 2. Switch to auth_only -> writes # mode=auth_only & notifies live bridge via reload_settled
+            r_set = protohub_cli.set_or_get_capture_mode(pkg, "auth_only", cfg=self.cfg)
+            self.assertTrue(r_set["ok"])
+            self.assertEqual("auth_only", r_set["mode"])
+            self.assertEqual("auth_only", r_set["raw_mode"])
+            self.assertTrue(r_set["bridge_reloaded"])
+            self.assertEqual(1, bridge.reloaded_count)
+            settled_file = cap_dir / "settled_endpoints.txt"
+            self.assertTrue(settled_file.is_file())
+            self.assertIn("# mode=auth_only", settled_file.read_text(encoding="utf-8"))
+
+            # 3. sync_settled_endpoints preserves # mode=auth_only instead of resetting to drop
+            r_sync = protohub_cli.sync_settled_endpoints(target_pkg=pkg, cfg=self.cfg)
+            self.assertTrue(r_sync["ok"])
+            self.assertEqual(2, bridge.reloaded_count)
+            synced_text = settled_file.read_text(encoding="utf-8")
+            self.assertIn("# mode=auth_only", synced_text)
+            self.assertIn("GET api.shop.test/v1/feed", synced_text)
+
+            # 4. MCP protohub_capture_mode meta-tool is registered and toggles back to full
+            srv = protohub_mcp.ProtoHubMcpServer(cfg=self.cfg)
+            tool_names = {item["name"] for item in srv.build_tools_list()}
+            self.assertIn("protohub_capture_mode", tool_names)
+
+            ok_get, payload_get = srv.call_tool("protohub_capture_mode", {"package": pkg})
+            self.assertTrue(ok_get)
+            self.assertEqual("auth_only", payload_get["mode"])
+
+            ok_full, payload_full = srv.call_tool(
+                "protohub_capture_mode", {"package": pkg, "mode": "full"}
+            )
+            self.assertTrue(ok_full)
+            self.assertEqual("full", payload_full["mode"])
+            self.assertTrue(payload_full["bridge_reloaded"])
+            self.assertEqual(3, bridge.reloaded_count)
+            full_text = settled_file.read_text(encoding="utf-8")
+            self.assertIn("# mode=drop", full_text)
+            self.assertIn("GET api.shop.test/v1/feed", full_text)
+        finally:
+            bridge.shutdown()
+            bridge.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

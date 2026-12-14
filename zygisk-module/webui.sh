@@ -757,6 +757,53 @@ resolve_internal_capture_dir() {
   printf '%s' "$_direct"
 }
 
+# Read raw mode directive ("drop" | "auth_only" | "errors_only") from settled_endpoints.txt.
+read_settled_raw_mode() {
+  _mf="$1"
+  if [ ! -f "$_mf" ] || [ -L "$_mf" ]; then
+    printf 'drop'
+    return 0
+  fi
+  LC_ALL=C awk '
+    BEGIN { mode = "drop" }
+    {
+      s = tolower($0)
+      if (s ~ /^[ \t]*#/) {
+        if (index(s, "mode=auth_only") > 0 || index(s, "mode=auth-only") > 0 || index(s, "mode=silent") > 0) {
+          mode = "auth_only"
+        } else if (index(s, "mode=errors_only") > 0 || index(s, "mode=errors-only") > 0) {
+          mode = "errors_only"
+        } else if (index(s, "mode=drop") > 0 || index(s, "mode=full") > 0) {
+          mode = "drop"
+        }
+      }
+    }
+    END { printf "%s", mode }
+  ' "$_mf"
+}
+
+raw_mode_to_external() {
+  case "$1" in
+    auth_only) printf 'auth_only' ;;
+    errors_only) printf 'errors_only' ;;
+    *) printf 'full' ;;
+  esac
+}
+
+# Resolve preferred capture directory for a package (existing ext -> existing int -> ext).
+resolve_pkg_capture_dir() {
+  _pkg="$1"
+  _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures"
+  _int_dir=$(resolve_internal_capture_dir "$_pkg")
+  if [ -d "$_ext_dir" ] && [ ! -L "$_ext_dir" ]; then
+    printf '%s' "$_ext_dir"
+  elif [ -d "$_int_dir" ] && [ ! -L "$_int_dir" ]; then
+    printf '%s' "$_int_dir"
+  else
+    printf '%s' "$_ext_dir"
+  fi
+}
+
 # ---------------- Subcommand: captures ----------------
 cmd_captures() {
   _pkgs=""
@@ -810,9 +857,12 @@ cmd_captures() {
         _primary_path="$_int_dir"
       fi
 
+      _cap_raw_mode=$(read_settled_raw_mode "$_primary_path/settled_endpoints.txt")
+      _cap_ext_mode=$(raw_mode_to_external "$_cap_raw_mode")
+
       [ "$_first" = "1" ] || _arr="$_arr,"
       _first="0"
-      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"shards\":$_shards,\"external_shards\":$_ext_shards,\"internal_shards\":$_int_shards,\"total_bytes\":$_total_bytes,\"latest_mtime\":$_latest_mtime,\"path\":$(json_str "$_primary_path")}"
+      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"shards\":$_shards,\"external_shards\":$_ext_shards,\"internal_shards\":$_int_shards,\"total_bytes\":$_total_bytes,\"latest_mtime\":$_latest_mtime,\"capture_mode\":$(json_str "$_cap_ext_mode"),\"path\":$(json_str "$_primary_path")}"
     done
     IFS="$_old_ifs"
   fi
@@ -1172,18 +1222,20 @@ cmd_sync_settled() {
 
       _manifest="$_dst_dir/settled_endpoints.txt"
       [ ! -L "$_manifest" ] || continue
+      _keep_mode=$(read_settled_raw_mode "$_manifest")
       _stage=$(mktemp "$_dst_dir/.settled.tmp.XXXXXX" 2>/dev/null) || continue
       {
         printf '%s\n' "# Auto-synced by ProtoHub from settled contracts"
-        printf '%s\n' "# mode=drop"
+        printf '# mode=%s\n' "$_keep_mode"
         cat "$_rules_file"
       } > "$_stage"
       chmod 0644 "$_stage" 2>/dev/null || true
       if mv -f "$_stage" "$_manifest"; then
         fix_app_file_perms "$_dst_dir" "$_manifest" "$_pkg"
+        _ext_mode=$(raw_mode_to_external "$_keep_mode")
         [ "$_first" = "1" ] || _synced_json="$_synced_json,"
         _first="0"
-        _synced_json="$_synced_json{\"package\":$(json_str "$_pkg"),\"rules\":$_rcount,\"path\":$(json_str "$_manifest")}"
+        _synced_json="$_synced_json{\"package\":$(json_str "$_pkg"),\"rules\":$_rcount,\"mode\":$(json_str "$_ext_mode"),\"path\":$(json_str "$_manifest")}"
       else
         rm -f -- "$_stage"
       fi
@@ -1194,6 +1246,62 @@ cmd_sync_settled() {
 
   rm -rf -- "$_tmp_dir"
   emit_b64 "{\"ok\":true,\"synced\":$_synced_json}"
+}
+
+# ---------------- Subcommand: capture-mode <pkg> [get|full|auth_only|errors_only] ----------------
+cmd_capture_mode() {
+  _pkg="$1"
+  _action="${2:-get}"
+  is_valid_package "$_pkg" || emit_error "Invalid package name"
+
+  case "$_action" in
+    get|full|drop|auth_only|errors_only) ;;
+    *) emit_error "Invalid capture mode: must be get, full, auth_only, or errors_only" ;;
+  esac
+
+  _dst_dir=$(resolve_pkg_capture_dir "$_pkg")
+  _manifest="$_dst_dir/settled_endpoints.txt"
+  [ ! -L "$_manifest" ] || emit_error "Manifest path must not be a symlink"
+
+  if [ "$_action" = "get" ]; then
+    _raw_mode=$(read_settled_raw_mode "$_manifest")
+    _ext_mode=$(raw_mode_to_external "$_raw_mode")
+    _rcount=0
+    if [ -f "$_manifest" ]; then
+      _rcount=$(LC_ALL=C awk '!/^[ \t]*#/ && NF > 0 { c++ } END { print c + 0 }' "$_manifest")
+    fi
+    emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"mode\":$(json_str "$_ext_mode"),\"raw_mode\":$(json_str "$_raw_mode"),\"rules\":$_rcount,\"path\":$(json_str "$_manifest")}"
+    return 0
+  fi
+
+  case "$_action" in
+    full|drop) _new_raw="drop" ;;
+    auth_only) _new_raw="auth_only" ;;
+    errors_only) _new_raw="errors_only" ;;
+  esac
+  _new_ext=$(raw_mode_to_external "$_new_raw")
+
+  mkdir -p "$_dst_dir" 2>/dev/null || emit_error "Cannot create capture directory"
+  _stage=$(mktemp "$_dst_dir/.settled.mode.tmp.XXXXXX" 2>/dev/null) || emit_error "Cannot create staging file"
+  {
+    printf '%s\n' "# Auto-synced by ProtoHub from settled contracts"
+    printf '# mode=%s\n' "$_new_raw"
+    if [ -f "$_manifest" ]; then
+      LC_ALL=C awk '
+        /^[ \t]*#/ { next }
+        NF > 0 { print $0 }
+      ' "$_manifest"
+    fi
+  } > "$_stage"
+  chmod 0644 "$_stage" 2>/dev/null || true
+  if ! mv -f "$_stage" "$_manifest"; then
+    rm -f -- "$_stage"
+    emit_error "Failed to update settled_endpoints.txt"
+  fi
+  fix_app_file_perms "$_dst_dir" "$_manifest" "$_pkg"
+
+  _rcount=$(LC_ALL=C awk '!/^[ \t]*#/ && NF > 0 { c++ } END { print c + 0 }' "$_manifest")
+  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"mode\":$(json_str "$_new_ext"),\"raw_mode\":$(json_str "$_new_raw"),\"rules\":$_rcount,\"path\":$(json_str "$_manifest")}"
 }
 
 # ---------------- Subcommand: bridge-info [pkg] ----------------
@@ -1248,9 +1356,12 @@ cmd_bridge_info() {
         fi
       fi
 
+      _cap_dir_mode=$(read_settled_raw_mode "$(resolve_pkg_capture_dir "$_pkg")/settled_endpoints.txt")
+      _cap_ext=$(raw_mode_to_external "$_cap_dir_mode")
+
       [ "$_first" = "1" ] || _arr="$_arr,"
       _first="0"
-      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"has_endpoint\":$_has,\"port\":$_port,\"pid\":$_pid,\"alive\":$_alive,\"path\":$(json_str "$_ep_file")}"
+      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"has_endpoint\":$_has,\"port\":$_port,\"pid\":$_pid,\"alive\":$_alive,\"capture_mode\":$(json_str "$_cap_ext"),\"path\":$(json_str "$_ep_file")}"
     done
     IFS="$_old_ifs"
   fi
@@ -1555,6 +1666,10 @@ case "$CMD" in
   sync-settled)
     [ "$#" -le 2 ] || emit_error "Usage: webui.sh sync-settled [pkg]"
     cmd_sync_settled "${2:-}"
+    ;;
+  capture-mode)
+    [ "$#" -ge 2 ] && [ "$#" -le 3 ] || emit_error "Usage: webui.sh capture-mode <pkg> [get|full|auth_only|errors_only]"
+    cmd_capture_mode "$2" "${3:-get}"
     ;;
   bridge-info)
     [ "$#" -le 2 ] || emit_error "Usage: webui.sh bridge-info [pkg]"

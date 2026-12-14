@@ -989,6 +989,7 @@
 
     if (cmd === 'captures') {
       const uniquePkgs = Array.from(new Set(parsed.entries.map((e) => e.split(':')[0]))).sort();
+      store.captureModes = store.captureModes || { 'com.example.shop': 'auth_only' };
       return Promise.resolve({
         ok: true,
         apps: uniquePkgs.map((pkg) => {
@@ -1005,9 +1006,28 @@
             internal_shards: 0,
             total_bytes: item.total_bytes,
             latest_mtime: item.latest_mtime,
+            capture_mode: store.captureModes[pkg] || 'full',
             path: item.path,
           };
         }),
+      });
+    }
+
+    if (cmd === 'capture-mode') {
+      const pkg = args[1];
+      const next = args[2] || 'get';
+      store.captureModes = store.captureModes || { 'com.example.shop': 'auth_only' };
+      if (next !== 'get') {
+        store.captureModes[pkg] = next === 'drop' ? 'full' : next;
+      }
+      const mode = store.captureModes[pkg] || 'full';
+      return Promise.resolve({
+        ok: true,
+        package: pkg,
+        mode,
+        raw_mode: mode === 'full' ? 'drop' : mode,
+        rules: 2,
+        path: '/sdcard/Android/data/' + pkg + '/files/protohub_captures/settled_endpoints.txt',
       });
     }
 
@@ -1454,6 +1474,15 @@
         const displayName = getAppDisplayName(app.package);
         const hasLabel = displayName && displayName !== app.package;
         const hasShards = app.shards > 0;
+        const capMode = app.capture_mode || 'full';
+        const isAuthOnly = capMode === 'auth_only';
+        const modeChip = isAuthOnly
+          ? '<span class="chip chip-primary">仅保鲜认证·省电</span>'
+          : (capMode === 'errors_only'
+            ? '<span class="chip chip-warn">仅错误</span>'
+            : '<span class="chip chip-muted">全量抓包</span>');
+        const nextMode = isAuthOnly ? 'full' : 'auth_only';
+        const toggleLabel = isAuthOnly ? '恢复全量抓包' : '切换省电模式';
         const badge = hasShards
           ? '<span class="chip chip-ok">' + app.shards + ' 个分片 · ' + formatBytes(app.total_bytes) + '</span>'
           : '<span class="chip chip-muted">暂无分片</span>';
@@ -1465,6 +1494,7 @@
                 '<div class="row-title' + (hasLabel ? '' : ' mono') + '">' + escapeHtml(displayName) + '</div>' +
                 (hasLabel ? '<div class="row-sub mono">' + escapeHtml(app.package) + '</div>' : '') +
                 '<div class="row-meta">' +
+                  modeChip +
                   badge +
                   (app.latest_mtime ? '<span>更新: ' + escapeHtml(formatEpoch(app.latest_mtime)) + '</span>' : '') +
                 '</div>' +
@@ -1472,6 +1502,7 @@
               '</div>' +
             '</div>' +
             '<div class="capture-app-actions">' +
+              '<button type="button" class="btn ' + (isAuthOnly ? 'btn-outline' : 'btn-tonal') + ' btn-sm" data-toggle-mode-pkg="' + escapeHtml(app.package) + '" data-next-mode="' + escapeHtml(nextMode) + '">' + toggleLabel + '</button>' +
               '<button type="button" class="btn btn-tonal btn-sm" data-inspect-pkg="' + escapeHtml(app.package) + '"' + (hasShards ? '' : ' disabled') + '>查看最近记录</button>' +
               '<button type="button" class="btn btn-outline btn-sm" data-export-pkg="' + escapeHtml(app.package) + '"' + (hasShards ? '' : ' disabled') + '>导出到 Download</button>' +
               '<button type="button" class="btn btn-danger-tonal btn-sm" data-clear-pkg="' + escapeHtml(app.package) + '"' + (hasShards ? '' : ' disabled') + '>清空分片</button>' +
@@ -1625,6 +1656,17 @@
         '<pre class="detail-pre">' + escapeHtml(sec.content) + '</pre>' +
       '</div>'
     )).join('');
+  }
+
+  async function toggleAppCaptureMode(pkg, nextMode) {
+    try {
+      const resp = await execRoot(['capture-mode', pkg, nextMode]);
+      const label = resp.mode === 'auth_only' ? '仅保鲜认证·省电' : (resp.mode === 'errors_only' ? '仅错误' : '全量抓包');
+      showToast(getAppDisplayName(pkg) + ' 已切换为「' + label + '」');
+      await loadCaptures();
+    } catch (e) {
+      showToast('切换模式失败: ' + e.message);
+    }
   }
 
   async function exportCaptures(pkg) {
@@ -2108,6 +2150,11 @@
     // Captures tab
     document.getElementById('btnRefreshCaptures').addEventListener('click', () => loadCaptures());
     document.getElementById('capturesAppList').addEventListener('click', (ev) => {
+      const toggleModeBtn = ev.target.closest('[data-toggle-mode-pkg]');
+      if (toggleModeBtn) {
+        toggleAppCaptureMode(toggleModeBtn.dataset.toggleModePkg, toggleModeBtn.dataset.nextMode);
+        return;
+      }
       const exportBtn = ev.target.closest('[data-export-pkg]');
       if (exportBtn) {
         exportCaptures(exportBtn.dataset.exportPkg);

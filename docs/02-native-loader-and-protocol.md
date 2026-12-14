@@ -160,7 +160,7 @@ Offset  Size (bytes)  Field                 Value
 - 强引用保活：将 `dexBuffer` 存入 `static volatile ByteBuffer keepAliveDexBuffer`。
 - `Application` 就绪等待（线程 `protohub-app-wait`）：
   - 轮询 `resolveCurrentApplication()`（优先 `jniCurrentAppMethod.invoke(null)`，依次回退 `ActivityThread.currentApplication()`、`AppGlobals.getInitialApplication()`、`ActivityThread.mInitialApplication`），间隔 `150 ms`，上限 `200` 轮（`30 s`）；
-  - 通过 `isStubApplication(Application)` 识别常见多阶段壳/包装 `Application`（类名含 `stubapplication`、`proxyapplication`、`wrapperapplication`、`stubshell` 或前缀 `com.ali.mobisecenhance.`），给予 `30` 轮（约 `4.5 s`）替换宽限后再移交 `RuntimeBootstrap.start(app, loadedProcessName, app.getClassLoader())`。
+  - 通过 `isStubApplication(Application)` 识别常见多级壳/包装 `Application`（类名含 `stubapplication`、`proxyapplication`、`wrapperapplication`、`stubshell` 或前缀 `com.ali.mobisecenhance.`），给予 `30` 轮（约 `4.5 s`）替换宽限后再移交 `RuntimeBootstrap.start(app, loadedProcessName, app.getClassLoader())`。
 
 ---
 
@@ -199,7 +199,9 @@ Offset  Size (bytes)  Field                 Value
 | `scope-get` | 无参 | 读取活跃 `scope.conf` 原文 `raw`、同构校验态 `valid`/`error` 及解析条目 `entries` |
 | `scope-set <base64>` | 仅 `[A-Za-z0-9+/=]`，解码后 ≤ 64 KiB | 解码到同目录临时文件后执行与 `scope.hpp` 完全同构的校验（≤ 64 KiB、无 `\0`、单行 ≤ 255 B、≤ 256 条、精确进程名正则），全部通过后 `chmod 0600 + mv -f` 原子替换；校验失败直接删除临时文件不改写现网配置 |
 | `restart <pkg>` | 严格纯包名 | 执行 `am force-stop <pkg>` 使新作用域或热更 DEX 在下次冷启动生效 |
-| `captures` | 无参 | 扫描作用域内全部包名在外部（`/sdcard/Android/data/<pkg>/files/protohub_captures`）与内部（`/data/data/<pkg>/files/protohub_captures`，挂载命名空间隔离时自动回退 `/proc/1/root/data/user/0/<pkg>/files/protohub_captures`）私有目录的 `capture-*.jsonl` 分片数、总字节数、最新修改时间与路径 |
+| `captures` | 无参 | 扫描作用域内全部包名在外部与内部私有目录的 `capture-*.jsonl` 分片统计及当前 `capture_mode`（`full`/`auth_only`/`errors_only`） |
+| `capture-mode <pkg> [get\|full\|auth_only\|errors_only]` | 纯包名与模式白名单 | 查询或原子切换单应用采集模式（写入 `settled_endpoints.txt` 的 `# mode=...` 保留现有已沉淀规则并自动对齐 FUSE/SELinux 权限） |
+| `sync-settled [pkg]` | 可选纯包名 | 从契约目录同步全部或单应用的 `settled_endpoints.txt`（保留已有的 `# mode=auth_only`/`errors_only` 指令） |
 | `capture-tail <pkg> [limit]` | 纯包名；`limit` 默认 `20`、上限 `50` | 读取最新分片的最近 `limit` 条原始 NDJSON 行字符串返回给前端逐条解析展示 |
 | `capture-export <pkg>` | 严格纯包名 | 复制 `capture-*.jsonl` 分片至 `/sdcard/Download/ProtoHubCaptures/<pkg>/`（内外同名分片自动加 `internal-` 前缀防覆盖） |
 | `capture-clear <pkg>` | 严格纯包名 | 仅清理该包内外捕获目录下的 `capture-*.jsonl` 常规分片文件 |

@@ -33,7 +33,8 @@ public final class SettledEndpointRegistry {
 
     public enum Mode {
         DROP,
-        ERRORS_ONLY
+        ERRORS_ONLY,
+        AUTH_ONLY
     }
 
     private static final class PrefixRule {
@@ -117,6 +118,21 @@ public final class SettledEndpointRegistry {
         return snapshot.mode;
     }
 
+    public boolean isAuthOnly() {
+        return snapshot.mode == Mode.AUTH_ONLY;
+    }
+
+    public String getExternalModeName() {
+        Mode m = snapshot.mode;
+        if (m == Mode.AUTH_ONLY) {
+            return "auth_only";
+        }
+        if (m == Mode.ERRORS_ONLY) {
+            return "errors_only";
+        }
+        return "full";
+    }
+
     public long getSuppressedCount() {
         return suppressedCount.get();
     }
@@ -165,11 +181,16 @@ public final class SettledEndpointRegistry {
 
     /**
      * Fast hot-path check executed before reading request/response bodies.
-     * Returns {@code true} only in {@link Mode#DROP} when the endpoint is settled.
+     * Returns {@code true} immediately in {@link Mode#AUTH_ONLY} (for all endpoints) or in
+     * {@link Mode#DROP} when the endpoint is settled.
      */
     public boolean shouldSkipOnRequestPath(String method, String url) {
         maybeReload();
         Snapshot s = this.snapshot;
+        if (s.mode == Mode.AUTH_ONLY) {
+            suppressedCount.incrementAndGet();
+            return true;
+        }
         if (s.ruleCount == 0 || s.mode != Mode.DROP) {
             return false;
         }
@@ -180,14 +201,27 @@ public final class SettledEndpointRegistry {
         return false;
     }
 
+    /** Convenience alias for {@link #shouldSkipOnRequestPath(String, String)}. */
+    public boolean shouldSkip(String method, String url) {
+        return shouldSkipOnRequestPath(method, url);
+    }
+
     /**
      * Checks whether a {@link CaptureRecord} should be dropped during {@link CapturePipeline#submit}.
-     * In {@link Mode#ERRORS_ONLY}, non-2xx or error records are allowed through for drift detection.
+     * In {@link Mode#AUTH_ONLY}, all records are dropped; in {@link Mode#ERRORS_ONLY}, non-2xx or
+     * error records are allowed through for drift detection.
      */
     public boolean shouldDropOnSubmit(CaptureRecord record, String endpointKey) {
         maybeReload();
         Snapshot s = this.snapshot;
-        if (s.ruleCount == 0 || record == null) {
+        if (record == null) {
+            return false;
+        }
+        if (s.mode == Mode.AUTH_ONLY) {
+            suppressedCount.incrementAndGet();
+            return true;
+        }
+        if (s.ruleCount == 0) {
             return false;
         }
         if (!matchesEndpointKey(s, endpointKey)) {
@@ -199,6 +233,21 @@ public final class SettledEndpointRegistry {
         }
         suppressedCount.incrementAndGet();
         return true;
+    }
+
+    /** Convenience alias deriving the normalized endpoint key from {@code record}. */
+    public boolean shouldDrop(CaptureRecord record) {
+        if (record == null) {
+            return false;
+        }
+        String epKey = record.endpointKey;
+        if (epKey == null || epKey.isEmpty()) {
+            EndpointNormalizer.ParsedUrl parsed = EndpointNormalizer.parseUrl(record.url);
+            String host = !record.host.isEmpty() ? record.host : parsed.host;
+            String path = !record.path.isEmpty() ? record.path : parsed.path;
+            epKey = EndpointNormalizer.buildEndpointKey(record.method, host, EndpointNormalizer.normalizePath(path));
+        }
+        return shouldDropOnSubmit(record, epKey);
     }
 
     /**
@@ -287,9 +336,13 @@ public final class SettledEndpointRegistry {
                 }
                 if (trimmed.startsWith("#")) {
                     String lower = trimmed.toLowerCase(Locale.US);
-                    if (lower.contains("mode=errors_only") || lower.contains("mode=errors-only")) {
+                    if (lower.contains("mode=auth_only")
+                            || lower.contains("mode=auth-only")
+                            || lower.contains("mode=silent")) {
+                        mode = Mode.AUTH_ONLY;
+                    } else if (lower.contains("mode=errors_only") || lower.contains("mode=errors-only")) {
                         mode = Mode.ERRORS_ONLY;
-                    } else if (lower.contains("mode=drop")) {
+                    } else if (lower.contains("mode=drop") || lower.contains("mode=full")) {
                         mode = Mode.DROP;
                     }
                     continue;

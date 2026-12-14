@@ -725,6 +725,46 @@ exit 0
         manifest = Path(synced["synced"][0]["path"])
         self.assertEqual(0o644, stat.S_IMODE(manifest.stat().st_mode))
 
+        # 6. capture-mode toggles full / auth_only / errors_only, sync-settled preserves auth_only,
+        #    and captures reports capture_mode per app.
+        rc, gm0 = self._run_webui("capture-mode", "com.demo.idle", "get")
+        self.assertEqual(0, rc)
+        self.assertEqual("full", gm0["mode"])
+        self.assertEqual(1, gm0["rules"])
+
+        rc, sm1 = self._run_webui("capture-mode", "com.demo.idle", "auth_only")
+        self.assertEqual(0, rc)
+        self.assertEqual("auth_only", sm1["mode"])
+        self.assertEqual("auth_only", sm1["raw_mode"])
+        self.assertEqual(1, sm1["rules"])
+        self.assertIn("# mode=auth_only", manifest.read_text(encoding="utf-8"))
+        self.assertIn("GET api.idle.test/v1/feed", manifest.read_text(encoding="utf-8"))
+
+        # Re-running sync-settled MUST preserve # mode=auth_only!
+        rc, synced_again = self._run_webui("sync-settled", "com.demo.idle")
+        self.assertEqual(0, rc)
+        self.assertEqual("auth_only", synced_again["synced"][0]["mode"])
+        self.assertIn("# mode=auth_only", manifest.read_text(encoding="utf-8"))
+
+        # captures command reports capture_mode="auth_only" for com.demo.idle
+        rc, caps_res = self._run_webui("captures")
+        self.assertEqual(0, rc)
+        by_app = {a["package"]: a for a in caps_res["apps"]}
+        self.assertEqual("auth_only", by_app["com.demo.idle"]["capture_mode"])
+
+        rc, sm2 = self._run_webui("capture-mode", "com.demo.idle", "errors_only")
+        self.assertEqual(0, rc)
+        self.assertEqual("errors_only", sm2["mode"])
+
+        rc, sm3 = self._run_webui("capture-mode", "com.demo.idle", "full")
+        self.assertEqual(0, rc)
+        self.assertEqual("full", sm3["mode"])
+        self.assertEqual("drop", sm3["raw_mode"])
+
+        rc, bad_m = self._run_webui("capture-mode", "com.demo.idle", "invalid_mode")
+        self.assertNotEqual(0, rc)
+        self.assertFalse(bad_m["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

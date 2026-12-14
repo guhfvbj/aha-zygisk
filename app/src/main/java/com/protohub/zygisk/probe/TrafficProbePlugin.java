@@ -856,8 +856,10 @@ public final class TrafficProbePlugin implements HostPlugin {
                 + ", ttnet=" + clientRegistry.countAlive(HostClientRegistry.ClientType.TTNET)
                 + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP)
                 + ", jsse=" + jsseProbe.formatStatusSummary()
+                + ", captureMode=" + (pipeline != null ? pipeline.getCaptureModeName() : "full")
                 + ", settledRules=" + (settledRegistry != null ? settledRegistry.getRuleCount() : 0)
                 + "(skipped=" + (settledRegistry != null ? settledRegistry.getSuppressedCount() : 0L) + ")"
+                + ", jsseBodySkips=" + jsseProbe.getTotalEarlyBodySkips()
                 + ", authHosts=" + (authVault != null ? authVault.getHostCount() : 0)
                 + ", bridgePort=" + (bridgeServer != null && bridgeServer.isRunning() ? bridgeServer.getPort() : 0)
                 + ", liveClients=" + clientRegistry.totalAliveCount()
@@ -866,6 +868,9 @@ public final class TrafficProbePlugin implements HostPlugin {
 
     private void scheduleActivityTriggeredRescan() {
         if (detached.get() || pipeline == null || currentContext == null) {
+            return;
+        }
+        if (pipeline.isAuthOnlyMode() && clientRegistry.totalAliveCount() > 0) {
             return;
         }
         if (activityTriggeredScans.get() >= MAX_ACTIVITY_TRIGGERED_SCANS) {

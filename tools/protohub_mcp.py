@@ -97,6 +97,18 @@ META_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "protohub_capture_mode",
+        "description": "Get or toggle an app's capture mode (full | auth_only | errors_only) and immediately hot-reload its running HostBridgeServer without restarting the app. Use auth_only for settled daily-use apps to achieve near-zero background/foreground CPU and disk overhead while keeping auth_snapshot.json fresh.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "package": {"type": "string", "description": "Target Android package name"},
+                "mode": {"type": "string", "enum": ["get", "full", "auth_only", "errors_only"], "default": "get"},
+            },
+            "required": ["package"],
+        },
+    },
+    {
         "name": "protohub_auth_status",
         "description": "Inspect passive auth_snapshot.json freshness, captured hosts, app version metadata, and alignment with the installed APK.",
         "inputSchema": {
@@ -321,6 +333,14 @@ class ProtoHubMcpServer:
 
         if name == "protohub_sync_settled":
             res = protohub_cli.sync_settled_endpoints(target_pkg=args.get("package"), cfg=cfg)
+            return bool(res.get("ok")), res
+
+        if name == "protohub_capture_mode":
+            res = protohub_cli.set_or_get_capture_mode(
+                str(args.get("package") or ""),
+                mode=str(args.get("mode") or "get"),
+                cfg=cfg,
+            )
             return bool(res.get("ok")), res
 
         if name == "protohub_auth_status":

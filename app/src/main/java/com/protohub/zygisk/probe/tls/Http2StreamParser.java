@@ -53,13 +53,18 @@ public final class Http2StreamParser {
         String scheme = "https";
         String authority = "";
         String path = "/";
+        String fullUrl = "";
+        boolean staticAssetUrl = false;
+        boolean skipRequestBody = false;
+        boolean skipResponseBody = false;
+        boolean authNotifiedOnSkip = false;
         final Map<String, String> requestHeaders = new LinkedHashMap<>();
-        final ByteArrayOutputStream requestBody = new ByteArrayOutputStream(128);
+        ByteArrayOutputStream requestBody;
         boolean requestBodyTruncated = false;
 
         int statusCode = 0;
         final Map<String, String> responseHeaders = new LinkedHashMap<>();
-        final ByteArrayOutputStream responseBody = new ByteArrayOutputStream(256);
+        ByteArrayOutputStream responseBody;
         boolean responseBodyTruncated = false;
 
         StreamState(int streamId, boolean suppressedByClientProbe) {
@@ -185,6 +190,12 @@ public final class Http2StreamParser {
                 offsetInFrame++;
             }
             if (idx >= end || activeDataStream == null || activeDataStream.suppressedByClientProbe) {
+                return;
+            }
+            if (isClient && activeDataStream.skipRequestBody) {
+                return;
+            }
+            if (!isClient && activeDataStream.skipResponseBody) {
                 return;
             }
             int dataEndInFrame = frameLen - dataPadLen;
@@ -324,6 +335,20 @@ public final class Http2StreamParser {
                         st.requestHeaders.put(n, prev == null ? v : (prev + ", " + v));
                     }
                 }
+                String auth = !st.authority.isEmpty()
+                        ? st.authority
+                        : HttpBodyDecoder.findHeaderIgnoreCase(st.requestHeaders, "host");
+                st.fullUrl = HttpBodyDecoder.buildFullUrl(st.scheme, auth, peerHost, peerPort, st.path);
+                st.staticAssetUrl = HttpBodyDecoder.isStaticAssetUrl(st.fullUrl);
+                String reqCt = HttpBodyDecoder.findHeaderIgnoreCase(st.requestHeaders, "content-type");
+                if (st.suppressedByClientProbe
+                        || st.staticAssetUrl
+                        || HttpBodyDecoder.isBinaryOrMediaContentType(reqCt)
+                        || policy.isHeadersOnlyMode()
+                        || policy.shouldSkipEndpoint(st.method, st.fullUrl)) {
+                    st.skipRequestBody = true;
+                    st.skipResponseBody = true;
+                }
             } else {
                 StreamState st = activeStreams.get(sid);
                 if (st == null) return;
@@ -342,8 +367,27 @@ public final class Http2StreamParser {
                         } catch (NumberFormatException ignored) {
                         }
                     } else if (!n.isEmpty() && !n.startsWith(":") && !isInterim) {
-                        String prev = st.responseHeaders.get(n);
-                        st.responseHeaders.put(n, prev == null ? v : (prev + ", " + v));
+                        if ("set-cookie".equalsIgnoreCase(n)) {
+                            String prev = st.responseHeaders.get(n);
+                            st.responseHeaders.put(n, prev == null ? v : (prev + "\n" + v));
+                        } else {
+                            String prev = st.responseHeaders.get(n);
+                            st.responseHeaders.put(n, prev == null ? v : (prev + ", " + v));
+                        }
+                    }
+                }
+                if (!isInterim) {
+                    String respCt = HttpBodyDecoder.findHeaderIgnoreCase(st.responseHeaders, "content-type");
+                    boolean mediaResp = HttpBodyDecoder.isBinaryOrMediaContentType(respCt);
+                    if (mediaResp) {
+                        st.skipResponseBody = true;
+                    }
+                    if (st.skipResponseBody && !st.suppressedByClientProbe) {
+                        policy.onEarlyBodySkipped();
+                        if (!st.staticAssetUrl && !mediaResp && !st.authNotifiedOnSkip) {
+                            st.authNotifiedOnSkip = true;
+                            policy.onAuthHeadersObserved(st.fullUrl, st.requestHeaders, st.responseHeaders);
+                        }
                     }
                 }
                 if (endStream && !isInterim) {
@@ -357,6 +401,7 @@ public final class Http2StreamParser {
     private final int peerPort;
     private final Http1StreamParser.RecordEmitter emitter;
     private final Runnable onSuppressedCallback;
+    private final TlsStreamObserver.StreamPolicy policy;
 
     private final Map<Integer, StreamState> activeStreams = new HashMap<>();
     private final DirectionReader clientReader = new DirectionReader(true);
@@ -370,10 +415,21 @@ public final class Http2StreamParser {
             Http1StreamParser.RecordEmitter emitter,
             Runnable onSuppressedCallback
     ) {
+        this(peerHost, peerPort, emitter, onSuppressedCallback, TlsStreamObserver.StreamPolicy.DEFAULT);
+    }
+
+    public Http2StreamParser(
+            String peerHost,
+            int peerPort,
+            Http1StreamParser.RecordEmitter emitter,
+            Runnable onSuppressedCallback,
+            TlsStreamObserver.StreamPolicy policy
+    ) {
         this.peerHost = peerHost != null ? peerHost : "";
         this.peerPort = peerPort;
         this.emitter = emitter;
         this.onSuppressedCallback = onSuppressedCallback;
+        this.policy = policy != null ? policy : TlsStreamObserver.StreamPolicy.DEFAULT;
     }
 
     public boolean isPassthrough() {
@@ -431,7 +487,18 @@ public final class Http2StreamParser {
             int len,
             boolean isReq
     ) {
-        ByteArrayOutputStream target = isReq ? st.requestBody : st.responseBody;
+        ByteArrayOutputStream target;
+        if (isReq) {
+            if (st.requestBody == null) {
+                st.requestBody = new ByteArrayOutputStream(128);
+            }
+            target = st.requestBody;
+        } else {
+            if (st.responseBody == null) {
+                st.responseBody = new ByteArrayOutputStream(256);
+            }
+            target = st.responseBody;
+        }
         int maxBytes = isReq ? MAX_REQUEST_BODY_BYTES : MAX_RESPONSE_BODY_BYTES;
         int room = maxBytes - target.size();
         if (room > 0) {
@@ -458,25 +525,33 @@ public final class Http2StreamParser {
             }
             return;
         }
+        if (st.skipResponseBody) {
+            return;
+        }
 
-        String authority = !st.authority.isEmpty()
-                ? st.authority
-                : HttpBodyDecoder.findHeaderIgnoreCase(st.requestHeaders, "host");
-        String url = HttpBodyDecoder.buildFullUrl(st.scheme, authority, peerHost, peerPort, st.path);
+        String url = !st.fullUrl.isEmpty()
+                ? st.fullUrl
+                : HttpBodyDecoder.buildFullUrl(
+                        st.scheme,
+                        !st.authority.isEmpty() ? st.authority : HttpBodyDecoder.findHeaderIgnoreCase(st.requestHeaders, "host"),
+                        peerHost,
+                        peerPort,
+                        st.path
+                );
         String reqContentType = HttpBodyDecoder.findHeaderIgnoreCase(st.requestHeaders, "content-type");
         String reqContentEncoding = HttpBodyDecoder.findHeaderIgnoreCase(st.requestHeaders, "content-encoding");
         String respContentType = HttpBodyDecoder.findHeaderIgnoreCase(st.responseHeaders, "content-type");
         String respContentEncoding = HttpBodyDecoder.findHeaderIgnoreCase(st.responseHeaders, "content-encoding");
 
         HttpBodyDecoder.DecodedBody reqDecoded = HttpBodyDecoder.decode(
-                st.requestBody.toByteArray(),
+                st.requestBody != null ? st.requestBody.toByteArray() : new byte[0],
                 st.requestBodyTruncated,
                 reqContentEncoding,
                 reqContentType,
                 MAX_REQUEST_BODY_BYTES
         );
         HttpBodyDecoder.DecodedBody respDecoded = HttpBodyDecoder.decode(
-                st.responseBody.toByteArray(),
+                st.responseBody != null ? st.responseBody.toByteArray() : new byte[0],
                 st.responseBodyTruncated,
                 respContentEncoding,
                 respContentType,

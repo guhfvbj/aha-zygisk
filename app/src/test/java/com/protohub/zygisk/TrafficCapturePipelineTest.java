@@ -1,5 +1,6 @@
 package com.protohub.zygisk;
 
+import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.capture.CaptureRecord;
 import com.protohub.zygisk.capture.CaptureSink;
@@ -7,6 +8,7 @@ import com.protohub.zygisk.capture.EndpointNormalizer;
 import com.protohub.zygisk.capture.PageContextTracker;
 import com.protohub.zygisk.capture.PreciseRedundancySampler;
 import com.protohub.zygisk.capture.RotatingNdjsonWriter;
+import com.protohub.zygisk.capture.SettledEndpointRegistry;
 import com.protohub.zygisk.capture.TrafficNoiseFilter;
 
 import org.json.JSONObject;
@@ -17,6 +19,7 @@ import org.junit.rules.TemporaryFolder;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -297,6 +300,46 @@ public class TrafficCapturePipelineTest {
         assertEquals(2, collected.size());
         assertEquals("okhttp", collected.get(0).stack);
         assertEquals("jsse-tls", collected.get(1).stack);
+    }
+
+    @Test
+    public void authOnlyModeDropsAllNdjsonWritesWhileKeepingAuthSnapshotVaultFresh() throws Exception {
+        File capDir = tempFolder.newFolder("pipe_auth_only");
+        File settledFile = new File(capDir, SettledEndpointRegistry.FILENAME);
+        try (FileOutputStream fos = new FileOutputStream(settledFile)) {
+            fos.write("# mode=auth_only\n".getBytes(StandardCharsets.UTF_8));
+        }
+        SettledEndpointRegistry settled = new SettledEndpointRegistry(settledFile, 0L);
+        AuthSnapshotVault vault = new AuthSnapshotVault(
+                new File(capDir, AuthSnapshotVault.FILENAME),
+                "com.example.daily", "2.0.0", 200L, 1000L, 60_000L, 0L, System::currentTimeMillis
+        );
+
+        List<CaptureRecord> written = new ArrayList<>();
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(), new PreciseRedundancySampler(), null, null, written::add);
+        pipeline.setSettledRegistry(settled);
+        pipeline.setAuthVault(vault);
+
+        assertTrue(pipeline.isAuthOnlyMode());
+        assertEquals("auth_only", pipeline.getCaptureModeName());
+        assertTrue(pipeline.shouldSkipRequest("GET", "https://api.daily.test/v1/feed"));
+
+        CaptureRecord rec = CaptureRecord.builder()
+                .timestampMs(60_000L)
+                .stack("okhttp")
+                .method("GET")
+                .url("https://api.daily.test/v1/feed")
+                .requestHeaders(Collections.singletonMap("Authorization", "Bearer daily-fresh"))
+                .statusCode(200)
+                .responseBody("{\"items\":[]}")
+                .build();
+        PreciseRedundancySampler.Decision d = pipeline.submit(rec);
+        assertFalse(d.accepted);
+        assertEquals(PreciseRedundancySampler.Reason.DROP_SETTLED_ENDPOINT, d.reason);
+        assertEquals(0, written.size());
+        assertEquals("Bearer daily-fresh", vault.toSnapshotJson().getJSONObject("hosts")
+                .getJSONObject("api.daily.test").getJSONObject("headers").getString("Authorization"));
     }
 
     private static CaptureRecord sampleFeedRecord(long ts, String page, int status, String respBody) {

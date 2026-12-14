@@ -3,6 +3,7 @@ package com.protohub.zygisk.probe.tls;
 import com.protohub.zygisk.capture.CaptureRecord;
 
 import java.io.ByteArrayOutputStream;
+import java.util.Map;
 
 /**
  * Per-socket fail-open protocol detector and coordinator for plaintext TLS socket streams.
@@ -21,11 +22,42 @@ public final class TlsStreamObserver {
 
     private static final int MAX_EARLY_SERVER_BUFFER = 4096;
 
+    /**
+     * Live stream observation policy controlling zero-overhead bypass, headers-only mode,
+     * early body skipping for settled endpoints, and header-only auth refresh callbacks.
+     */
+    public interface StreamPolicy {
+        StreamPolicy DEFAULT = new StreamPolicy() {};
+
+        default boolean shouldBypassStream() {
+            return false;
+        }
+
+        default boolean isHeadersOnlyMode() {
+            return false;
+        }
+
+        default boolean shouldSkipEndpoint(String method, String url) {
+            return false;
+        }
+
+        default void onAuthHeadersObserved(
+                String url,
+                Map<String, String> requestHeaders,
+                Map<String, String> responseHeaders
+        ) {
+        }
+
+        default void onEarlyBodySkipped() {
+        }
+    }
+
     private volatile String peerHost;
     private volatile int peerPort;
     private final boolean isTls;
     private final Http1StreamParser.RecordEmitter emitter;
     private final Runnable onSuppressedCallback;
+    private final StreamPolicy policy;
 
     private volatile int protocol = PROTO_DETECTING;
     private final ByteArrayOutputStream sniffClientBuf = new ByteArrayOutputStream(32);
@@ -42,11 +74,23 @@ public final class TlsStreamObserver {
             Http1StreamParser.RecordEmitter emitter,
             Runnable onSuppressedCallback
     ) {
+        this(peerHost, peerPort, isTls, emitter, onSuppressedCallback, StreamPolicy.DEFAULT);
+    }
+
+    public TlsStreamObserver(
+            String peerHost,
+            int peerPort,
+            boolean isTls,
+            Http1StreamParser.RecordEmitter emitter,
+            Runnable onSuppressedCallback,
+            StreamPolicy policy
+    ) {
         this.peerHost = peerHost != null ? peerHost : "";
         this.peerPort = peerPort;
         this.isTls = isTls;
         this.emitter = emitter;
         this.onSuppressedCallback = onSuppressedCallback;
+        this.policy = policy != null ? policy : StreamPolicy.DEFAULT;
     }
 
     public void updatePeer(String host, int port) {
@@ -59,11 +103,11 @@ public final class TlsStreamObserver {
     }
 
     public boolean isPassthrough() {
-        return protocol == PROTO_PASSTHROUGH;
+        return protocol == PROTO_PASSTHROUGH || policy.shouldBypassStream();
     }
 
     public synchronized void onWrite(byte[] buf, int off, int len, boolean clientProbeActive) {
-        if (protocol == PROTO_PASSTHROUGH || buf == null || len <= 0) {
+        if (isPassthrough() || buf == null || len <= 0) {
             return;
         }
         try {
@@ -78,7 +122,7 @@ public final class TlsStreamObserver {
                 byte[] prefix = sniffClientBuf.toByteArray();
                 if (Http2StreamParser.matchesFullHttp2Preface(prefix, prefix.length)) {
                     protocol = PROTO_HTTP2;
-                    http2 = new Http2StreamParser(peerHost, peerPort, emitter, onSuppressedCallback);
+                    http2 = new Http2StreamParser(peerHost, peerPort, emitter, onSuppressedCallback, policy);
                     http2.onClientBytes(prefix, 0, prefix.length, sniffClientProbeActive);
                     if (len > needed) {
                         http2.onClientBytes(buf, off + needed, len - needed, clientProbeActive);
@@ -93,7 +137,7 @@ public final class TlsStreamObserver {
 
                 if (isH1 && !couldBeH2) {
                     protocol = PROTO_HTTP1;
-                    http1 = new Http1StreamParser(peerHost, peerPort, isTls, emitter, onSuppressedCallback);
+                    http1 = new Http1StreamParser(peerHost, peerPort, isTls, emitter, onSuppressedCallback, policy);
                     http1.onClientBytes(prefix, 0, prefix.length, sniffClientProbeActive);
                     if (len > needed) {
                         http1.onClientBytes(buf, off + needed, len - needed, clientProbeActive);
@@ -129,7 +173,7 @@ public final class TlsStreamObserver {
     }
 
     public synchronized void onRead(byte[] buf, int off, int len) {
-        if (protocol == PROTO_PASSTHROUGH || buf == null || len <= 0) {
+        if (isPassthrough() || buf == null || len <= 0) {
             return;
         }
         try {

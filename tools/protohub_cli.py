@@ -322,6 +322,9 @@ def ping_bridge(pkg: str, cfg: Optional[Dict[str, str]] = None, timeout_s: float
                 "clients": resp.get("clients", {}),
                 "settled_rules": resp.get("settled_rules", 0),
                 "settled_skipped": resp.get("settled_skipped", 0),
+                "capture_mode": resp.get("capture_mode", "full"),
+                "jsse_passthrough": bool(resp.get("jsse_passthrough", False)),
+                "jsse_early_body_skips": int(resp.get("jsse_early_body_skips", 0) or 0),
                 "endpoint_file": ep.get("endpoint_file", ""),
             }
         return {"package": pkg, "alive": False, "reason": resp.get("error", "ping_failed")}
@@ -528,7 +531,8 @@ def sync_settled_endpoints(
             chosen_dir.mkdir(parents=True, exist_ok=True)
 
         manifest = chosen_dir / "settled_endpoints.txt"
-        content = "# Auto-synced by ProtoHub from settled contracts\n# mode=drop\n" + "\n".join(rules) + "\n"
+        existing_mode = _read_existing_settled_mode(manifest)
+        content = f"# Auto-synced by ProtoHub from settled contracts\n# mode={existing_mode}\n" + "\n".join(rules) + "\n"
         tmp = chosen_dir / f".settled_endpoints.txt.tmp.{os.getpid()}"
         tmp.write_text(content, encoding="utf-8")
         try:
@@ -549,11 +553,63 @@ def sync_settled_endpoints(
         synced.append({
             "package": pkg,
             "rules": len(rules),
+            "mode": "auth_only" if existing_mode == "auth_only" else ("errors_only" if existing_mode == "errors_only" else "full"),
             "path": str(manifest),
             "bridge_reloaded": reloaded_bridge,
         })
 
     return {"ok": True, "synced": synced}
+
+
+def _read_existing_settled_mode(manifest: Path) -> str:
+    if not manifest.is_file() or manifest.is_symlink():
+        return "drop"
+    mode = "drop"
+    try:
+        for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip().lower()
+            if not s.startswith("#"):
+                continue
+            if "mode=auth_only" in s or "mode=auth-only" in s or "mode=silent" in s:
+                mode = "auth_only"
+            elif "mode=errors_only" in s or "mode=errors-only" in s:
+                mode = "errors_only"
+            elif "mode=drop" in s or "mode=full" in s:
+                mode = "drop"
+    except Exception:
+        pass
+    return mode
+
+
+def set_or_get_capture_mode(
+    pkg: str,
+    mode: str = "get",
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    conf = cfg or get_config()
+    if not is_valid_package(pkg):
+        return {"ok": False, "error": f"Invalid package name: {pkg}"}
+    norm = (mode or "get").strip().lower()
+    if norm not in ("get", "full", "auth_only", "errors_only"):
+        return {"ok": False, "error": f"Invalid capture mode: {mode}"}
+
+    res = run_webui(["capture-mode", pkg, norm], conf)
+    if norm != "get" and res.get("ok"):
+        reloaded = False
+        jsse_passthrough = None
+        ep = find_bridge_endpoint(pkg, conf)
+        if ep:
+            try:
+                r = send_bridge_rpc(ep, "reload_settled", timeout_s=2.0)
+                reloaded = bool(r.get("ok"))
+                if "jsse_passthrough" in r:
+                    jsse_passthrough = bool(r["jsse_passthrough"])
+            except Exception:
+                reloaded = False
+        res["bridge_reloaded"] = reloaded
+        if jsse_passthrough is not None:
+            res["jsse_passthrough"] = jsse_passthrough
+    return res
 
 
 # ---------------- Passive Auth Snapshot & Headless Process Control ----------------
@@ -3270,6 +3326,10 @@ def build_parser() -> argparse.ArgumentParser:
     ss = sub.add_parser("sync-settled", help="Sync settled_endpoints.txt from contracts")
     ss.add_argument("package", nargs="?")
 
+    cm = sub.add_parser("capture-mode", help="Get or set per-app capture mode (full | auth_only | errors_only)")
+    cm.add_argument("package")
+    cm.add_argument("mode", nargs="?", choices=["get", "full", "auth_only", "errors_only"], default="get")
+
     au = sub.add_parser("auth-status", help="Inspect passive auth_snapshot.json freshness and version alignment")
     au.add_argument("package", nargs="?")
 
@@ -3490,6 +3550,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.cmd == "sync-settled":
             res = sync_settled_endpoints(target_pkg=args.package, cfg=cfg)
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "capture-mode":
+            res = set_or_get_capture_mode(args.package, mode=args.mode, cfg=cfg)
             _print_result(res, args.json)
             return 0 if res.get("ok") else 1
 

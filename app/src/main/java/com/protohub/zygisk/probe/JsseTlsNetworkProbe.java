@@ -15,8 +15,10 @@ import java.security.Security;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLSocketFactory;
@@ -47,11 +49,48 @@ public final class JsseTlsNetworkProbe implements NetworkProbe {
 
     private final AtomicLong totalCaptured = new AtomicLong(0L);
     private final AtomicLong totalSuppressed = new AtomicLong(0L);
+    private final AtomicLong totalEarlyBodySkips = new AtomicLong(0L);
 
     private volatile String processName = "";
     private volatile String packageName = "";
     private volatile CapturePipeline livePipeline;
+    private volatile BooleanSupplier hasClientProbesSupplier = () -> false;
     private volatile SSLSocketFactory originalDefaultHttpsFactory;
+
+    private final TlsStreamObserver.StreamPolicy streamPolicy = new TlsStreamObserver.StreamPolicy() {
+        @Override
+        public boolean shouldBypassStream() {
+            return shouldBypassNewSocket();
+        }
+
+        @Override
+        public boolean isHeadersOnlyMode() {
+            return JsseTlsNetworkProbe.this.isHeadersOnlyMode();
+        }
+
+        @Override
+        public boolean shouldSkipEndpoint(String method, String url) {
+            CapturePipeline p = livePipeline;
+            return p != null && p.shouldSkipRequest(method, url);
+        }
+
+        @Override
+        public void onAuthHeadersObserved(
+                String url,
+                Map<String, String> requestHeaders,
+                Map<String, String> responseHeaders
+        ) {
+            CapturePipeline p = livePipeline;
+            if (p != null) {
+                p.observeAuthHeaders(url, requestHeaders, responseHeaders);
+            }
+        }
+
+        @Override
+        public void onEarlyBodySkipped() {
+            totalEarlyBodySkips.incrementAndGet();
+        }
+    };
 
     private JsseTlsNetworkProbe() {}
 
@@ -121,17 +160,55 @@ public final class JsseTlsNetworkProbe implements NetworkProbe {
         installed.set(false);
         active.set(true);
         livePipeline = null;
+        hasClientProbesSupplier = () -> false;
         processName = "";
         packageName = "";
         totalCaptured.set(0L);
         totalSuppressed.set(0L);
+        totalEarlyBodySkips.set(0L);
         synchronized (bufferLock) {
             earlyBuffer.clear();
         }
     }
 
+    public void setClientRegistry(HostClientRegistry registry) {
+        if (registry == null) {
+            this.hasClientProbesSupplier = () -> false;
+        } else {
+            this.hasClientProbesSupplier = () -> registry.totalAliveCount() > 0;
+        }
+    }
+
+    public void setHasClientProbesSupplier(BooleanSupplier supplier) {
+        this.hasClientProbesSupplier = supplier != null ? supplier : () -> false;
+    }
+
+    public boolean shouldBypassNewSocket() {
+        CapturePipeline p = this.livePipeline;
+        if (p == null || !p.isAuthOnlyMode()) {
+            return false;
+        }
+        try {
+            return hasClientProbesSupplier.getAsBoolean();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public boolean isHeadersOnlyMode() {
+        CapturePipeline p = this.livePipeline;
+        if (p == null || !p.isAuthOnlyMode()) {
+            return false;
+        }
+        try {
+            return !hasClientProbesSupplier.getAsBoolean();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     public TlsStreamObserver createStreamObserver(String peerHost, int peerPort) {
-        if (!active.get()) {
+        if (!active.get() || shouldBypassNewSocket()) {
             return null;
         }
         return new TlsStreamObserver(
@@ -139,7 +216,8 @@ public final class JsseTlsNetworkProbe implements NetworkProbe {
                 peerPort,
                 true,
                 this::onStreamRecord,
-                totalSuppressed::incrementAndGet
+                totalSuppressed::incrementAndGet,
+                streamPolicy
         );
     }
 
@@ -180,6 +258,7 @@ public final class JsseTlsNetworkProbe implements NetworkProbe {
 
     public void unbindPipeline() {
         this.livePipeline = null;
+        this.hasClientProbesSupplier = () -> false;
         this.active.set(false);
         synchronized (bufferLock) {
             earlyBuffer.clear();
@@ -244,10 +323,18 @@ public final class JsseTlsNetworkProbe implements NetworkProbe {
         return totalSuppressed.get();
     }
 
+    public long getTotalEarlyBodySkips() {
+        return totalEarlyBodySkips.get();
+    }
+
     public String formatStatusSummary() {
-        return (installed.get() ? "installed" : "off")
+        String state = !installed.get() ? "off"
+                : (shouldBypassNewSocket() ? "passthrough"
+                : (isHeadersOnlyMode() ? "headers-only" : "installed"));
+        return state
                 + "(captured=" + totalCaptured.get()
-                + ",suppressed=" + totalSuppressed.get() + ")";
+                + ",suppressed=" + totalSuppressed.get()
+                + ",earlySkips=" + totalEarlyBodySkips.get() + ")";
     }
 
     @Override
@@ -264,6 +351,7 @@ public final class JsseTlsNetworkProbe implements NetworkProbe {
         if (context != null) {
             installInternal(context.getProcessName());
         }
+        setClientRegistry(registry);
         int flushed = bindPipeline(context, pipeline);
         return new AttachResult(installed.get() ? 1 : 0, flushed, formatStatusSummary());
     }

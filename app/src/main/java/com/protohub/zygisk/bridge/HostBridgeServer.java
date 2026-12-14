@@ -5,6 +5,7 @@ import android.os.Process;
 import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CaptureObservationScope;
 import com.protohub.zygisk.capture.SettledEndpointRegistry;
+import com.protohub.zygisk.probe.JsseTlsNetworkProbe;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
 import com.protohub.zygisk.runtime.RuntimeLogger;
 
@@ -253,7 +254,11 @@ public final class HostBridgeServer {
             out.put("clients", clients);
             out.put("settled_rules", settledRegistry != null ? settledRegistry.getRuleCount() : 0);
             out.put("settled_skipped", settledRegistry != null ? settledRegistry.getSuppressedCount() : 0L);
+            out.put("capture_mode", settledRegistry != null ? settledRegistry.getExternalModeName() : "full");
             out.put("auth_hosts", authVault != null ? authVault.getHostCount() : 0);
+            JsseTlsNetworkProbe jsse = JsseTlsNetworkProbe.getInstance();
+            out.put("jsse_passthrough", jsse.shouldBypassNewSocket());
+            out.put("jsse_early_body_skips", jsse.getTotalEarlyBodySkips());
         } catch (Throwable ignored) {
         }
         return out;
@@ -275,10 +280,14 @@ public final class HostBridgeServer {
 
     private JSONObject handleReloadSettled() {
         int rules = settledRegistry != null ? settledRegistry.forceReload() : 0;
+        JsseTlsNetworkProbe jsse = JsseTlsNetworkProbe.getInstance();
         JSONObject out = new JSONObject();
         try {
             out.put("ok", true);
             out.put("settled_rules", rules);
+            out.put("capture_mode", settledRegistry != null ? settledRegistry.getExternalModeName() : "full");
+            out.put("jsse_passthrough", jsse.shouldBypassNewSocket());
+            out.put("jsse_early_body_skips", jsse.getTotalEarlyBodySkips());
         } catch (Throwable ignored) {
         }
         return out;

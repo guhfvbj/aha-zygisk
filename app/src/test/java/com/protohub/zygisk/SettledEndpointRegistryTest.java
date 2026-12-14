@@ -145,6 +145,40 @@ public class SettledEndpointRegistryTest {
         assertEquals(1, registry.getRuleCount());
     }
 
+    @Test
+    public void authOnlyModeSkipsAllRequestsEvenWithZeroRulesAndHotReloads() throws Exception {
+        File capDir = tempFolder.newFolder("cap_auth_only");
+        File manifest = new File(capDir, SettledEndpointRegistry.FILENAME);
+        writeUtf8(manifest, "# Auto-synced by ProtoHub\n# mode=auth_only\n");
+
+        SettledEndpointRegistry registry = new SettledEndpointRegistry(manifest, 0L);
+        assertTrue(registry.isAuthOnly());
+        assertEquals(SettledEndpointRegistry.Mode.AUTH_ONLY, registry.getMode());
+        assertEquals("auth_only", registry.getExternalModeName());
+        assertEquals(0, registry.getRuleCount());
+
+        // Even with 0 rules, auth_only skips every URL and drops every CaptureRecord
+        assertTrue(registry.shouldSkip("GET", "https://api.any.test/v1/unseen"));
+        assertTrue(registry.shouldSkip("POST", "https://api.any.test/v2/other"));
+        CaptureRecord rec = CaptureRecord.builder()
+                .timestampMs(1000L)
+                .stack("okhttp")
+                .method("GET")
+                .url("https://api.any.test/v1/unseen")
+                .statusCode(500)
+                .responseBody("{\"err\":1}")
+                .build();
+        assertTrue(registry.shouldDrop(rec));
+
+        // Hot-switch back to full (# mode=drop) without restart
+        writeUtf8(manifest, "# mode=drop\nGET api.any.test/v1/settled\n");
+        assertEquals(1, registry.forceReload());
+        assertFalse(registry.isAuthOnly());
+        assertEquals("full", registry.getExternalModeName());
+        assertFalse(registry.shouldSkip("GET", "https://api.any.test/v1/unseen"));
+        assertTrue(registry.shouldSkip("GET", "https://api.any.test/v1/settled"));
+    }
+
     private static void writeUtf8(File file, String content) throws Exception {
         try (FileOutputStream fos = new FileOutputStream(file)) {
             fos.write(content.getBytes(StandardCharsets.UTF_8));

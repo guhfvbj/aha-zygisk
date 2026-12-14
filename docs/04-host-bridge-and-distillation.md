@@ -137,12 +137,17 @@ python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/t
 源码：[HostBridgeServer.java](../app/src/main/java/com/protohub/zygisk/bridge/HostBridgeServer.java)
 
 - 随 `TrafficProbePlugin.onAttach()` 在 `127.0.0.1:0`（仅回环、临时端口、严格 Fail-Open）拉起，将 `{"port","token","pid","package","started_at_ms"}` 原子写入 `<captureDir>/.bridge_endpoint`（`token` 为 32 位十六进制 `SecureRandom` 随机鉴权口令，逐请求恒定时间校验）。
-- 支持行分隔 JSON-RPC 动作：`ping`、`reload_settled`、`auth_snapshot`、`execute`（在 `CaptureObservationScope` 作用域内经 `CompositeProtocolExecutor` 复用宿主活客户端实时签名执行，绝不触发二次自采集，且自动将新签名请求头与响应 `Set-Cookie` 同步刷盘至 `AuthSnapshotVault`）。
+- 支持行分隔 JSON-RPC 动作：`ping`（含 `capture_mode`、`jsse_passthrough`、`jsse_early_body_skips`）、`reload_settled`（立即热重载 `SettledEndpointRegistry` 并实时切换 JSSE 透传/仅头态）、`auth_snapshot`、`execute`（在 `CaptureObservationScope` 作用域内经 `CompositeProtocolExecutor` 复用宿主活客户端实时签名执行，绝不触发二次自采集，且自动将新签名请求头与响应 `Set-Cookie` 同步刷盘至 `AuthSnapshotVault`）。
 
-### 4.2 已沉淀端点零开销抑制与被动鉴权快照（`SettledEndpointRegistry` + `AuthSnapshotVault`）
+### 4.2 已沉淀端点抑制、省电 `auth_only` 模式与被动鉴权快照（`SettledEndpointRegistry` + `AuthSnapshotVault`）
 源码：[SettledEndpointRegistry.java](../app/src/main/java/com/protohub/zygisk/capture/SettledEndpointRegistry.java)、[AuthSnapshotVault.java](../app/src/main/java/com/protohub/zygisk/capture/AuthSnapshotVault.java)
 
-- **`SettledEndpointRegistry`**：从宿主可读的 `<captureDir>/settled_endpoints.txt` 加载已蒸馏端点（支持精确 `METHOD host/normalized_path`、`ANY host/path` 与前缀 `*`，默认 `# mode=drop`，可选 `# mode=errors_only`），每 15 秒懒检查一次 `lastModified()` 或由 `reload_settled` 立即刷新。`webui.sh sync-settled` 落盘后自动对齐 `/data/media/0/Android/data/<pkg>` 的 `UID:GID` 与 SELinux MCS 标签，确保宿主进程在 Android 11–17 FUSE 下稳定可读。
+- **`SettledEndpointRegistry`**：从宿主可读的 `<captureDir>/settled_endpoints.txt` 加载已蒸馏端点（支持精确 `METHOD host/normalized_path`、`ANY host/path` 与前缀 `*`），支持三种模式：
+  - `# mode=drop`（对外显示 `full`）：跳过已沉淀端点，继续采集未沉淀接口；
+  - `# mode=auth_only`（省电·仅保鲜认证）：跳过全部正文克隆、解压与 `.jsonl` 落盘，仅保持 `AuthSnapshotVault` 头级保鲜；若宿主已有高层客户端探测器（OkHttp/Retrofit/TTNet/MTOP），`JsseTlsNetworkProbe` 自动降为零开销原始套接字透传（新建连接直接返回未包装 delegate，存量连接单次 volatile 检查短路），并跳过冗余 Activity 恢复补扫；若宿主为纯 JSSE 栈，则切至仅解析请求/响应头的 `headers-only` 模式；
+  - `# mode=errors_only`：仅记录非 2xx 错误以便漂移观测。
+  - 每次 `webui.sh sync-settled` 或 CLI `sync-settled` 均自动保留现有 `# mode=...` 指令并对齐 `/data/media/0/Android/data/<pkg>` 的 `UID:GID` 与 SELinux MCS 标签；可通过 WebUI「捕获」页、`protohub capture-mode <pkg> auth_only` 或 MCP `protohub_capture_mode` 随时免重启热切换。
+- **TLS 媒体/二进制/已沉淀流早丢弃**：`Http1StreamParser` 与 `Http2StreamParser` 在解析完请求/响应头后，对静态资源后缀、二进制/媒体 `Content-Type`（`image/*`、`video/*`、`audio/*`、`font/*`、`application/octet-stream`、`text/event-stream` 等）、已沉淀端点及 `headers-only` 流量立即置 `skipResponseBody=true`，零分配跳过正文缓冲与 gzip/deflate 解压。
 - **`AuthSnapshotVault`（`auth_snapshot.json`）**：在常规使用与宿主桥执行期间被动按域名记录鉴权/会话/设备/版本请求头，自动剥离逐跳传输头、合并响应 `Set-Cookie` 到 `cookies` 与 `Cookie`，并记录 `app_version_name`/`app_version_code`/`apk_mtime_ms`（应用升级后首个新请求自动替换旧版头）。即使已沉淀端点在 `CapturePipeline.shouldSkipRequest(...)` 跳过正文采集与落盘，探测器仍只读取请求/响应头并调用 `observeAuthHeaders(...)` 刷新快照（按主机新出现、指纹变更或间隔 ≥ 60s 且全局 2s 防抖节流写盘）。
 
 ### 4.3 零 UI 无头唤醒、快照优先执行链与统一 CLI / MCP 服务端
@@ -173,7 +178,7 @@ python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/t
   python3 tools/protohub_cli.py tools refine-format coolapk_get_home_feed --pagination-json '{"strategy":"cursor_sequential","page_param":"page","first_cursor_param":"firstItem","next_cursor_param":"lastItem","first_cursor_from":"first_item.id","next_cursor_from":"last_item.id"}' --transport-json '{"keep_alive":true,"max_concurrency":1,"request_delay_ms":0,"retry_on_429":true}'
   python3 tools/protohub_cli.py stop-headless com.coolapk.market --json
   ```
-- **标准 MCP Stdio 服务端（`tools/protohub_mcp.py`）**：零第三方依赖，支持换行与 `Content-Length` 双帧，动态暴露 `protohub_*` 控制元工具（`protohub_status`、`protohub_scope_manage`、`protohub_captures_inspect`、`protohub_distill_app`、`protohub_contract_upsert`、`protohub_sync_settled`、`protohub_auth_status`、`protohub_headless_control`、`protohub_probe_pagination`、`protohub_call_tool`）以及契约目录中所有已沉淀 App 工具（支持 `_pages`、`_concurrency`、`_pagination_strategy`、`_mode`、`_keep_alive`、`_format`、`_max_items` 参数覆盖），可直接注册至 Eta / Claude / Codex：
+- **标准 MCP Stdio 服务端（`tools/protohub_mcp.py`）**：零第三方依赖，支持换行与 `Content-Length` 双帧，动态暴露 `protohub_*` 控制元工具（`protohub_status`、`protohub_scope_manage`、`protohub_captures_inspect`、`protohub_distill_app`、`protohub_contract_upsert`、`protohub_sync_settled`、`protohub_capture_mode`、`protohub_auth_status`、`protohub_headless_control`、`protohub_probe_pagination`、`protohub_call_tool`）以及契约目录中所有已沉淀 App 工具（支持 `_pages`、`_concurrency`、`_pagination_strategy`、`_mode`、`_keep_alive`、`_format`、`_max_items` 参数覆盖），可直接注册至 Eta / Claude / Codex：
   ```json
   {
     "mcpServers": {

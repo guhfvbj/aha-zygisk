@@ -39,6 +39,8 @@ public final class Http1StreamParser {
         final String contentType;
         final String contentEncoding;
         final boolean suppressedByClientProbe;
+        final boolean staticAssetUrl;
+        final boolean skipBodyOnRequest;
         byte[] rawBody;
         boolean rawBodyTruncated;
         boolean bodyComplete;
@@ -51,7 +53,9 @@ public final class Http1StreamParser {
                 Map<String, String> headers,
                 String contentType,
                 String contentEncoding,
-                boolean suppressedByClientProbe
+                boolean suppressedByClientProbe,
+                boolean staticAssetUrl,
+                boolean skipBodyOnRequest
         ) {
             this.startMs = startMs;
             this.startNs = startNs;
@@ -61,6 +65,8 @@ public final class Http1StreamParser {
             this.contentType = contentType;
             this.contentEncoding = contentEncoding;
             this.suppressedByClientProbe = suppressedByClientProbe;
+            this.staticAssetUrl = staticAssetUrl;
+            this.skipBodyOnRequest = skipBodyOnRequest;
         }
     }
 
@@ -77,6 +83,7 @@ public final class Http1StreamParser {
     private final String scheme;
     private final RecordEmitter emitter;
     private final Runnable onSuppressedCallback;
+    private final TlsStreamObserver.StreamPolicy policy;
 
     private final ArrayDeque<PendingRequest> pendingRequests = new ArrayDeque<>();
     private PendingRequest activeClientReq;
@@ -106,6 +113,7 @@ public final class Http1StreamParser {
     private Map<String, String> respHeaders = new LinkedHashMap<>();
     private String respContentType = "";
     private String respContentEncoding = "";
+    private boolean respSkipBody = false;
 
     public Http1StreamParser(
             String peerHost,
@@ -114,11 +122,23 @@ public final class Http1StreamParser {
             RecordEmitter emitter,
             Runnable onSuppressedCallback
     ) {
+        this(peerHost, peerPort, isTls, emitter, onSuppressedCallback, TlsStreamObserver.StreamPolicy.DEFAULT);
+    }
+
+    public Http1StreamParser(
+            String peerHost,
+            int peerPort,
+            boolean isTls,
+            RecordEmitter emitter,
+            Runnable onSuppressedCallback,
+            TlsStreamObserver.StreamPolicy policy
+    ) {
         this.peerHost = peerHost != null ? peerHost : "";
         this.peerPort = peerPort;
         this.scheme = isTls ? "https" : "http";
         this.emitter = emitter;
         this.onSuppressedCallback = onSuppressedCallback;
+        this.policy = policy != null ? policy : TlsStreamObserver.StreamPolicy.DEFAULT;
     }
 
     public boolean isPassthrough() {
@@ -180,7 +200,9 @@ public final class Http1StreamParser {
                 }
                 case STATE_BODY_FIXED: {
                     int take = (int) Math.min(reqRemaining, (long) (end - idx));
-                    appendBounded(reqBodyBuf, buf, idx, take, MAX_REQUEST_BODY_BYTES, true);
+                    if (activeClientReq != null && !activeClientReq.skipBodyOnRequest) {
+                        appendBounded(reqBodyBuf, buf, idx, take, MAX_REQUEST_BODY_BYTES, true);
+                    }
                     idx += take;
                     reqRemaining -= take;
                     if (reqRemaining <= 0L) {
@@ -214,7 +236,9 @@ public final class Http1StreamParser {
                 }
                 case STATE_BODY_CHUNK_DATA: {
                     int take = (int) Math.min(reqRemaining, (long) (end - idx));
-                    appendBounded(reqBodyBuf, buf, idx, take, MAX_REQUEST_BODY_BYTES, true);
+                    if (activeClientReq != null && !activeClientReq.skipBodyOnRequest) {
+                        appendBounded(reqBodyBuf, buf, idx, take, MAX_REQUEST_BODY_BYTES, true);
+                    }
                     idx += take;
                     reqRemaining -= take;
                     if (reqRemaining <= 0L) {
@@ -271,7 +295,9 @@ public final class Http1StreamParser {
                 }
                 case STATE_BODY_FIXED: {
                     int take = (int) Math.min(respRemaining, (long) (end - idx));
-                    appendBounded(respBodyBuf, buf, idx, take, MAX_RESPONSE_BODY_BYTES, false);
+                    if (!respSkipBody) {
+                        appendBounded(respBodyBuf, buf, idx, take, MAX_RESPONSE_BODY_BYTES, false);
+                    }
                     idx += take;
                     respRemaining -= take;
                     if (respRemaining <= 0L) {
@@ -305,7 +331,9 @@ public final class Http1StreamParser {
                 }
                 case STATE_BODY_CHUNK_DATA: {
                     int take = (int) Math.min(respRemaining, (long) (end - idx));
-                    appendBounded(respBodyBuf, buf, idx, take, MAX_RESPONSE_BODY_BYTES, false);
+                    if (!respSkipBody) {
+                        appendBounded(respBodyBuf, buf, idx, take, MAX_RESPONSE_BODY_BYTES, false);
+                    }
                     idx += take;
                     respRemaining -= take;
                     if (respRemaining <= 0L) {
@@ -337,7 +365,9 @@ public final class Http1StreamParser {
                 }
                 case STATE_BODY_CLOSE_DELIMITED: {
                     int take = end - idx;
-                    appendBounded(respBodyBuf, buf, idx, take, MAX_RESPONSE_BODY_BYTES, false);
+                    if (!respSkipBody) {
+                        appendBounded(respBodyBuf, buf, idx, take, MAX_RESPONSE_BODY_BYTES, false);
+                    }
                     idx = end;
                     break;
                 }
@@ -391,6 +421,13 @@ public final class Http1StreamParser {
         String te = HttpBodyDecoder.findHeaderIgnoreCase(headers, "transfer-encoding").toLowerCase(Locale.US);
         long contentLength = parseContentLength(HttpBodyDecoder.findHeaderIgnoreCase(headers, "content-length"));
 
+        boolean isStaticAsset = HttpBodyDecoder.isStaticAssetUrl(url);
+        boolean skipOnReq = clientProbeActive
+                || isStaticAsset
+                || HttpBodyDecoder.isBinaryOrMediaContentType(contentType)
+                || policy.isHeadersOnlyMode()
+                || policy.shouldSkipEndpoint(method, url);
+
         PendingRequest req = new PendingRequest(
                 System.currentTimeMillis(),
                 System.nanoTime(),
@@ -399,7 +436,9 @@ public final class Http1StreamParser {
                 headers,
                 contentType,
                 contentEncoding,
-                clientProbeActive
+                clientProbeActive,
+                isStaticAsset,
+                skipOnReq
         );
         if (pendingRequests.size() >= MAX_PENDING_REQUESTS) {
             pendingRequests.removeFirst();
@@ -481,6 +520,16 @@ public final class Http1StreamParser {
         respBodyTruncated = false;
 
         PendingRequest headReq = pendingRequests.peekFirst();
+        boolean mediaResp = HttpBodyDecoder.isBinaryOrMediaContentType(respContentType);
+        boolean reqSkip = headReq != null && headReq.skipBodyOnRequest;
+        respSkipBody = reqSkip || mediaResp;
+        if (respSkipBody && (headReq == null || !headReq.suppressedByClientProbe)) {
+            policy.onEarlyBodySkipped();
+            if (headReq != null && !headReq.staticAssetUrl && !mediaResp) {
+                policy.onAuthHeadersObserved(headReq.url, headReq.headers, respHeaders);
+            }
+        }
+
         boolean isHeadRequest = headReq != null && "HEAD".equals(headReq.method);
         if (isHeadRequest || code == 204 || code == 304 || (code >= 100 && code < 200)) {
             finishServerResponse();
@@ -504,7 +553,8 @@ public final class Http1StreamParser {
 
     private void finishServerResponse() {
         PendingRequest req = pendingRequests.pollFirst();
-        byte[] rawRespBytes = respBodyBuf.toByteArray();
+        boolean skipBody = respSkipBody;
+        byte[] rawRespBytes = skipBody ? new byte[0] : respBodyBuf.toByteArray();
         boolean rawRespTruncated = respBodyTruncated;
         int code = respStatusCode;
         Map<String, String> rHeaders = respHeaders;
@@ -513,6 +563,7 @@ public final class Http1StreamParser {
 
         respBodyBuf.reset();
         respBodyTruncated = false;
+        respSkipBody = false;
         respRemaining = 0L;
         respStatusCode = 0;
         respHeaders = new LinkedHashMap<>();
@@ -527,6 +578,9 @@ public final class Http1StreamParser {
             if (onSuppressedCallback != null) {
                 onSuppressedCallback.run();
             }
+            return;
+        }
+        if (skipBody) {
             return;
         }
 
@@ -613,8 +667,23 @@ public final class Http1StreamParser {
             String name = line.substring(0, colon).trim();
             String value = line.substring(colon + 1).trim();
             if (!name.isEmpty()) {
-                String prev = map.get(name);
-                map.put(name, prev == null ? value : (prev + ", " + value));
+                if ("set-cookie".equalsIgnoreCase(name)) {
+                    String existingKey = name;
+                    String prev = map.get(name);
+                    if (prev == null) {
+                        for (Map.Entry<String, String> e : map.entrySet()) {
+                            if ("set-cookie".equalsIgnoreCase(e.getKey())) {
+                                existingKey = e.getKey();
+                                prev = e.getValue();
+                                break;
+                            }
+                        }
+                    }
+                    map.put(existingKey, prev == null ? value : (prev + "\n" + value));
+                } else {
+                    String prev = map.get(name);
+                    map.put(name, prev == null ? value : (prev + ", " + value));
+                }
             }
         }
         return map;

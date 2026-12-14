@@ -2,6 +2,8 @@
 import { computed, ref, watch } from 'vue'
 import { provideSession } from './session.js'
 import Icon from './Icon.vue'
+import AppIcon from './AppIcon.vue'
+import FilePath from './FilePath.vue'
 import Segments from './Segments.vue'
 import Overlay from './Overlay.vue'
 import FloatingBar from './FloatingBar.vue'
@@ -20,7 +22,7 @@ const tabs = [
   { id: 'tools', label: '工具' },
 ]
 const pages = { status: Overview, logs: Logs, scope: Scope, captures: Captures, tools: Tools }
-const { tab, overview, active, refreshId, refreshing, connected, toast, dialog, confirming } =
+const { tab, overview, active, refreshId, refreshing, connected, toast, dialog, confirming, label } =
   provideSession(props.bridge, props.demo)
 const index = computed(() => tabs.findIndex(t => t.id === tab.value))
 const scopePane = ref(0)
@@ -72,8 +74,12 @@ function openLogs() {
   </div>
   <Overlay v-model="confirming" :title="dialog?.title">
     <h2>{{ dialog?.title }}</h2>
+    <div v-if="dialog?.pkg" class="row app-context">
+      <AppIcon :pkg="dialog.pkg" :fallback="dialog.fallback" />
+      <b>{{ label(dialog.pkg, dialog.fallback) }}</b>
+    </div>
     <div v-if="dialog?.path" class="confirm-path mono">
-      <template v-for="(part, i) in dialog.path.split('/')" :key="i"><template v-if="i">/<wbr></template>{{ part }}</template>
+      <FilePath :path="dialog.path" />
     </div>
     <p>{{ dialog?.summary }}</p>
     <div class="actions">

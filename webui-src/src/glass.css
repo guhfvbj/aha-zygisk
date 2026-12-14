@@ -27,7 +27,7 @@
 .bar-scrim {
   position: fixed;
   inset: auto 0 0;
-  height: calc(80px + var(--inset-bottom));
+  height: calc(104px + var(--inset-bottom));
   pointer-events: none;
   background: linear-gradient(transparent 22%, var(--canvas));
   opacity: .48;
@@ -39,7 +39,7 @@
   right: 20px;
   margin: 0 auto;
   max-width: 400px;
-  bottom: calc(var(--inset-bottom) + 12px);
+  bottom: calc(var(--inset-bottom) + 26px);
   height: 64px;
   padding: 4px;
   border-radius: 9999px;
@@ -96,7 +96,7 @@
   color: var(--glass-text);
   transition: color .21s, transform .31s var(--settle);
 }
-.bar-track button.active { color: var(--accent); font-weight: 640; }
+.bar-track button.active { color: var(--accent-text); font-weight: 640; }
 .bar-track .active:first-child svg { fill: currentColor; stroke-width: 1.4; }
 .bar-track .active > * { animation: select-tab .38s var(--settle); }
 .bar-track button:not(:disabled):active { opacity: 1; }

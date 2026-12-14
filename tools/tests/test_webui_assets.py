@@ -89,15 +89,23 @@ class WebUiStaticAssetsTest(unittest.TestCase):
         # Native controls and local Vue components remain in the offline bundle.
         for control in ('role:"switch"', 'role:"tablist"', 'role:"dialog"', 'type:"search"',
                         "aria-modal", "aria-checked", "aria-selected", "aria-expanded",
+                        "app-icon", "app-context", "badge positive", "badge method", "badge status-code",
+                        "badge protocol count", "已同步", "同步中",
                         "复制 JSON", "同步去重", "复制命令", "全部展开", "全部折叠"):
             self.assertIn(control, app_js)
-        for token in ("--primary", "--onPrimary", "--surface", "--surfaceContainer", "--onSurface",
-                      "--outlineVariant", "--error", "--accent", "--card", ".segments", ".switch",
+        # The host supplies window insets, while COUI controls keep their own color pairs.
+        for token in ("--accent", "--accent-text", "--card", ".segments", ".switch", ".badge",
+                      ".positive", ".info", ".warning", ".negative", ".protocol", ".neutral",
                       "--window-inset-top", "--window-inset-bottom", "env(safe-area-inset-top",
                       "env(safe-area-inset-bottom", ".app-icon", "prefers-color-scheme:dark",
                       "prefers-reduced-motion:reduce", "@keyframes shimmer", "grid-template-rows:0fr",
                       "grid-template-rows:1fr", ".forward-enter-from", ".back-enter-from"):
             self.assertIn(token, style_css)
+        for name, colors in {"accent": ["#0080ff", "#1a8cff"], "accent-text": ["#0080ff", "#5c9dff"],
+                             "canvas": ["#f0f1f2", "#000"], "card": ["#fff", "#1a1a1a"]}.items():
+            self.assertEqual(colors, re.findall(rf'--{name}:\s*([^;}}]+)', style_css))
+        self.assertNotRegex(style_css, r'(?i)#087f62|#6ce1bf|var\(--primary\b')
+        self.assertRegex(style_css, r'--end:\s*calc\(var\(--inset-bottom\) \+ 124px\)')
 
         def declarations(selector: str) -> str:
             match = re.search(re.escape(selector) + r'\{([^}]+)\}', style_css)
@@ -106,7 +114,7 @@ class WebUiStaticAssetsTest(unittest.TestCase):
 
         bar = declarations(".floating-bar")
         for rule in ("position:fixed", "left:20px", "right:20px", "max-width:400px", "height:64px",
-                     "bottom:calc(var(--inset-bottom) + 12px)", "padding:4px", "border-radius:9999px",
+                     "bottom:calc(var(--inset-bottom) + 26px)", "padding:4px", "border-radius:9999px",
                      "touch-action:none", "box-shadow:inset", "var(--nudge"):
             self.assertIn(rule, bar)
         # The blurred base, moving refraction layer and text render separately.
@@ -116,6 +124,7 @@ class WebUiStaticAssetsTest(unittest.TestCase):
             self.assertIn(rule, glass)
         self.assertIn("grid-template-columns:repeat(4,", declarations(".bar-track"))
         self.assertIn("pointer-events:none", declarations(".bar-scrim"))
+        self.assertIn("height:calc(104px + var(--inset-bottom))", declarations(".bar-scrim"))
         lens = declarations(".liquid-lens")
         for rule in ("width:25%", "height:56px", "border-radius:9999px", "translate3d",
                      "scale(var(--sx", "var(--sy", "pointer-events:none"):

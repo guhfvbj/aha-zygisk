@@ -22,11 +22,11 @@ function contract(pkg, source, entries) {
   }
 }
 
-function record(pkg, path, status, duration, data) {
+function record(pkg, path, status, duration, data, method = 'GET') {
   const host = pkg.split('.').pop() + '.example'
   return JSON.stringify({
     timestamp_ms: Date.now() - duration * 1000, process_name: pkg, package_name: pkg,
-    method: 'GET', host, path, normalized_path: path, endpoint_key: 'GET ' + host + path,
+    method, host, path, normalized_path: path, endpoint_key: method + ' ' + host + path,
     stack: 'okhttp', status_code: status, duration_ms: duration,
     sample_reason: status === 200 ? 'ACCEPT_INITIAL' : 'ACCEPT_ERROR_RESERVE',
     duplicate_suppressed_count: 3, page_activity: pkg + '.HomeActivity',
@@ -47,7 +47,7 @@ export function createDemo(metadata) {
   let raw = ['# ProtoHub', shop + '  # 主进程', reader, music, shop + ':worker', ''].join('\n')
   const records = new Map([
     [shop, [
-      record(shop, '/v1/cart', 429, 68, { retry_after: 10 }),
+      record(shop, '/v1/cart', 429, 68, { retry_after: 10 }, 'POST'),
       record(shop, '/v1/items', 200, 41, { items: [{ title: '机械键盘', price: 299 }] }),
     ]],
     [reader, [record(reader, '/v1/books', 200, 53, { items: [{ title: '山海经' }] })]],
@@ -115,7 +115,7 @@ export function createDemo(metadata) {
       case 'tool-delete':
         files = files.filter(f => f.source !== pkg || f.name !== arg)
         return { deleted: true }
-      case 'sync-settled': return { synced: parseToolFilesIntoAppGroups(files).map(g => ({ rules: g.tools.length })) }
+      case 'sync-settled': return { synced: parseToolFilesIntoAppGroups(files).map(g => ({ package: g.pkg, rules: g.tools.length })) }
       case 'logs': return {
         diagnostics: ['ProtoHub Zygisk Runtime  v0.2.0', 'Active DEX  156420 bytes', ...processes.map(p => p.process + '  pid=' + p.pid)].join('\n'),
         logcat: [

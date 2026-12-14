@@ -4,6 +4,8 @@ import Segments from './Segments.vue'
 import { useSession, onPage, resource } from './session.js'
 import { parsed, pretty, size, time } from './model.js'
 import Icon from './Icon.vue'
+import AppIcon from './AppIcon.vue'
+import HttpBadges from './HttpBadges.vue'
 import Skeleton from './Skeleton.vue'
 import Details from './Details.vue'
 
@@ -44,13 +46,13 @@ function exportData(pkg) {
   })
 }
 function clear(pkg) {
-  confirm('清空捕获', '删除 ' + label(pkg) + ' 的全部内外部分片并重置去重索引？此操作无法撤销。', '确认清空', () =>
+  confirm('清空捕获', '删除该应用的全部内外部分片并重置去重索引？此操作无法撤销。', '确认清空', () =>
     action(pkg, async () => {
       const result = await run('capture-clear', pkg)
       if (selected.value === pkg) selected.value = ''
       notify('已清空 ' + result.deleted_files + ' 个分片')
       await captures.load()
-    }))
+    }), { pkg })
 }
 
 const opened = ref(false)
@@ -81,6 +83,7 @@ const sections = computed(() => {
   <Skeleton v-if="captures.loading && !captures.data" kind="captures" />
   <div v-for="(app, i) in captures.data" :key="app.package" class="card padded reveal capture" :style="{ '--i': Math.min(i, 6) }">
     <button class="row app-head" :aria-expanded="selected === app.package" @click="inspect(app.package)">
+      <AppIcon :pkg="app.package" />
       <span class="grow">
         <b>{{ label(app.package) }}</b>
         <span v-if="label(app.package) !== app.package" class="sub">{{ app.package }}</span>
@@ -88,12 +91,13 @@ const sections = computed(() => {
       <span v-if="pending.has(app.package)" role="progressbar" class="spinner"></span>
       <Icon name="down" :class="{ flipped: selected === app.package }" />
     </button>
-    <div class="inline-meta stats">
+    <div class="badges stats">
       <span>{{ app.shards }} 分片</span>
       <span>{{ size(app.total_bytes) }}</span>
-      <span>{{ app.captured_unique_endpoints || 0 }} 唯一接口</span>
+      <span class="badge protocol">{{ app.captured_unique_endpoints || 0 }} 唯一接口</span>
     </div>
-    <Segments class="modes" :aria-label="label(app.package) + ' 捕获模式'"
+    <Segments class="modes" :class="app.capture_mode === 'errors_only' ? 'negative' : 'info'"
+              :aria-label="label(app.package) + ' 捕获模式'"
               :disabled="pending.has(app.package)"
               :model-value="Math.max(0, modes.indexOf(app.capture_mode))" :tabs="['全量', '仅认证', '仅错误']"
               @update:model-value="setMode(app.package, $event)" />
@@ -124,13 +128,16 @@ const sections = computed(() => {
               </details>
               <button v-for="(item, j) in tail.data?.records" :key="j" class="record reveal" @click="inspectRecord(item)">
                 <template v-if="item.data">
-                  <span class="inline-meta">
-                    <span class="method">{{ item.data.method }}</span>
-                    <span :class="item.data.status_code >= 200 && item.data.status_code < 300 ? 'good' : 'bad'">{{ item.data.status_code || 0 }}</span>
+                  <span class="badges">
+                    <HttpBadges :method="item.data.method" :status="item.data.status_code ?? 0" />
                     <span>{{ item.data.stack }}</span><span>{{ item.data.duration_ms ?? '—' }} ms</span>
                   </span>
                   <b class="mono">{{ item.data.host }}{{ item.data.normalized_path || item.data.path || item.data.url }}</b>
-                  <span class="sub">{{ item.data.sample_reason }} · 重复 {{ item.data.duplicate_suppressed_count || 0 }} · {{ item.data.page_activity?.split('.').pop() }}</span>
+                  <span class="badges">
+                    <span class="badge neutral">重复 {{ item.data.duplicate_suppressed_count || 0 }}</span>
+                    <span>{{ item.data.sample_reason }}</span>
+                    <span>{{ item.data.page_activity?.split('.').pop() }}</span>
+                  </span>
                 </template>
                 <template v-else>未完整尾行<span class="sub">{{ item.raw.slice(0, 140) }}</span></template>
               </button>
@@ -142,9 +149,10 @@ const sections = computed(() => {
     </div>
   </div>
   <div v-if="!captures.loading && !captures.error && !captures.data?.length" class="empty">暂无数据</div>
-  <Details v-model="opened" :title="record ? record.method + ' · ' + record.status_code : '原始记录'"
+  <Details v-model="opened" :pkg="selected" :title="record ? record.method + ' · ' + (record.status_code ?? 0) : '原始记录'"
            :subtitle="record && [record.endpoint_key || record.url, time(record.timestamp_ms)].join(' · ')"
            :sections="sections" :json="record && !rawMode ? pretty(record) : entry?.raw">
+    <template v-if="record" #title><HttpBadges :method="record.method" :status="record.status_code ?? 0" /></template>
     <Segments v-if="record" v-model="rawMode" class="mt" :tabs="['格式化', '原始']" />
   </Details>
 </template>

@@ -118,7 +118,7 @@ function process(pkg) {
                 <h3>{{ label(item.package) }}</h3>
                 <div v-if="label(item.package) !== item.package" class="sub">{{ item.package }}</div>
                 <div class="inline-meta">
-                  <span v-if="item.running || process(item.package)?.running">PID {{ item.pid || process(item.package)?.pid || '—' }}</span>
+                  <span v-if="item.running || process(item.package)?.running" class="badge positive">PID {{ item.pid || process(item.package)?.pid || '—' }}</span>
                   <span v-if="children.has(item.package)">子进程</span>
                   <span v-if="metadata.get(item.package)?.versionName">v{{ metadata.get(item.package).versionName }}</span>
                 </div>

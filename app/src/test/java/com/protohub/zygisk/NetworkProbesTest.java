@@ -1,5 +1,7 @@
 package com.protohub.zygisk;
 
+import android.app.Activity;
+
 import com.protohub.zygisk.bridge.HostClientRegistry;
 import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.capture.CaptureRecord;
@@ -19,8 +21,11 @@ import com.protohub.zygisk.runtime.WeakIdentitySet;
 
 import org.junit.Test;
 
+import java.io.Closeable;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.ref.WeakReference;
+import java.net.ProxySelector;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -32,6 +37,8 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.net.SocketFactory;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -468,5 +475,333 @@ public class NetworkProbesTest {
         assertTrue(set.add(ephemeral));
         assertEquals(1, set.size());
         return new WeakReference<>(ephemeral);
+    }
+
+    // ---- Simulated R8-obfuscated OkHttp stack (all class/field/method names obfuscated) ----
+
+    public interface ObfInterceptor {
+        ObfResponse a(ObfChain chain) throws IOException;
+    }
+
+    public interface ObfChain {
+        ObfRequest a();
+        ObfResponse b(ObfRequest req) throws IOException;
+    }
+
+    public interface ObfCall {
+        ObfResponse a() throws IOException;
+    }
+
+    public interface ObfCallFactory {
+        ObfCall a(ObfRequest req);
+    }
+
+    public static final class ObfHttpUrl {
+        private final String a;
+
+        public ObfHttpUrl(String rawUrl) {
+            this.a = rawUrl;
+        }
+
+        @Override
+        public String toString() {
+            return a;
+        }
+    }
+
+    public static final class ObfHeaders {
+        @SuppressWarnings("unused")
+        private final String[] a; // alternating name/value pairs like OkHttp Headers.namesAndValues
+
+        public ObfHeaders(String... namesAndValues) {
+            this.a = namesAndValues;
+        }
+    }
+
+    public static final class ObfMediaType {
+        private final String a;
+
+        public ObfMediaType(String value) {
+            this.a = value;
+        }
+
+        @Override
+        public String toString() {
+            return a;
+        }
+    }
+
+    public static final class ObfRequestBody {
+        private final ObfMediaType a;
+        private final byte[] b;
+
+        public ObfRequestBody(String contentType, String content) {
+            this.a = new ObfMediaType(contentType);
+            this.b = content.getBytes(StandardCharsets.UTF_8);
+        }
+
+        public ObfMediaType x() { return a; }
+        public long y() { return b.length; }
+        public void z(OutputStream out) throws IOException { out.write(b); }
+    }
+
+    public static final class ObfRequest {
+        @SuppressWarnings("unused")
+        private final ObfHttpUrl a;
+        @SuppressWarnings("unused")
+        private final String b;
+        @SuppressWarnings("unused")
+        private final ObfHeaders c;
+        @SuppressWarnings("unused")
+        private final ObfRequestBody d;
+
+        public ObfRequest(String method, String url, ObfHeaders headers, ObfRequestBody body) {
+            this.a = new ObfHttpUrl(url);
+            this.b = method;
+            this.c = headers;
+            this.d = body;
+        }
+    }
+
+    public static final class ObfResponseBody implements Closeable {
+        private final ObfMediaType a;
+        private final String b;
+        final AtomicBoolean consumed = new AtomicBoolean(false);
+
+        public ObfResponseBody(String contentType, String content) {
+            this.a = new ObfMediaType(contentType);
+            this.b = content;
+        }
+
+        public ObfMediaType x() { return a; }
+        public long y() { return b.getBytes(StandardCharsets.UTF_8).length; }
+
+        public String z() {
+            if (!consumed.compareAndSet(false, true)) {
+                throw new IllegalStateException("ObfResponseBody stream already consumed");
+            }
+            return b;
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    public static final class ObfResponse implements Closeable {
+        @SuppressWarnings("unused")
+        private final int a; // status code
+        @SuppressWarnings("unused")
+        private final ObfHeaders b;
+        private final ObfResponseBody c;
+        final AtomicInteger peekCount = new AtomicInteger(0);
+
+        public ObfResponse(int code, ObfHeaders headers, ObfResponseBody body) {
+            this.a = code;
+            this.b = headers;
+            this.c = body;
+        }
+
+        public ObfResponseBody d(long maxBytes) {
+            peekCount.incrementAndGet();
+            String raw = c.b;
+            String slice = raw.length() > maxBytes ? raw.substring(0, (int) maxBytes) : raw;
+            return new ObfResponseBody(c.a.toString(), slice);
+        }
+
+        public ObfResponseBody e() { return c; }
+
+        @Override
+        public void close() {}
+    }
+
+    public static final class ObfOkHttpClient implements ObfCallFactory {
+        // Primary & network interceptor lists start empty; generic type List<ObfInterceptor> is preserved
+        private final List<ObfInterceptor> c;
+        @SuppressWarnings("unused")
+        private final List<ObfInterceptor> d;
+        @SuppressWarnings("unused")
+        private final SocketFactory e = SocketFactory.getDefault();
+        @SuppressWarnings("unused")
+        private final ProxySelector f = ProxySelector.getDefault();
+        private final ObfResponse scriptedResponse;
+
+        public ObfOkHttpClient(ObfResponse scriptedResponse) {
+            this.c = Collections.unmodifiableList(new ArrayList<>());
+            this.d = Collections.unmodifiableList(new ArrayList<>());
+            this.scriptedResponse = scriptedResponse;
+        }
+
+        @Override
+        public ObfCall a(ObfRequest req) {
+            return () -> run(0, req);
+        }
+
+        private ObfResponse run(int idx, ObfRequest req) throws IOException {
+            if (idx >= c.size()) {
+                return scriptedResponse;
+            }
+            return c.get(idx).a(new ObfChain() {
+                @Override
+                public ObfRequest a() { return req; }
+
+                @Override
+                public ObfResponse b(ObfRequest nextReq) throws IOException {
+                    return run(idx + 1, nextReq);
+                }
+            });
+        }
+    }
+
+    public static final class DelegatingObfCallFactory implements ObfCallFactory {
+        private final ObfCallFactory inner;
+
+        public DelegatingObfCallFactory(ObfCallFactory inner) {
+            this.inner = inner;
+        }
+
+        @Override
+        public ObfCall a(ObfRequest req) {
+            return inner.a(req);
+        }
+    }
+
+    public static final class ObfuscatedRetrofitWithObfClient {
+        @SuppressWarnings("unused")
+        private final Map<Object, Object> x = new HashMap<>();
+        @SuppressWarnings("unused")
+        private final ObfHttpUrl y = new ObfHttpUrl("https://api.obf.example.com/");
+        @SuppressWarnings("unused")
+        private final ObfCallFactory z;
+
+        public ObfuscatedRetrofitWithObfClient(ObfCallFactory factory) {
+            this.z = factory;
+        }
+    }
+
+    public static final class HostStaticSingletonHolder {
+        @SuppressWarnings("unused")
+        public static Object INSTANCE;
+    }
+
+    public static final class FakeHostActivity extends Activity {
+        @SuppressWarnings("unused")
+        private final Object repo;
+
+        public FakeHostActivity(Object repo) {
+            this.repo = repo;
+        }
+
+        @Override
+        public boolean isDestroyed() {
+            return false;
+        }
+    }
+
+    @Test
+    public void obfuscatedOkHttpAndWrappedRetrofitCaptureEndToEndNonDestructively() throws Exception {
+        List<CaptureRecord> captured = new ArrayList<>();
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(),
+                new PreciseRedundancySampler(),
+                null,
+                CaptureRecordProcessor.PASSTHROUGH,
+                captured::add
+        );
+        HostClientRegistry registry = new HostClientRegistry();
+
+        ObfResponseBody liveBody = new ObfResponseBody("application/json; charset=utf-8", "{\"feed\":[{\"id\":99}]}");
+        ObfResponse scripted = new ObfResponse(
+                201,
+                new ObfHeaders("Content-Type", "application/json; charset=utf-8", "X-Server", "obf-edge"),
+                liveBody
+        );
+        ObfOkHttpClient obfClient = new ObfOkHttpClient(scripted);
+        assertTrue("Structural detection must recognize obfuscated OkHttpClient",
+                OkHttpNetworkProbe.isOkHttpClient(obfClient));
+
+        ObfCallFactory wrappedFactory = new DelegatingObfCallFactory(obfClient);
+        ObfuscatedRetrofitWithObfClient obfRetrofit = new ObfuscatedRetrofitWithObfClient(wrappedFactory);
+        assertTrue("Structural detection must recognize obfuscated Retrofit with wrapped CallFactory",
+                RetrofitNetworkProbe.isRetrofitLike(obfRetrofit));
+
+        OkHttpNetworkProbe okProbe = new OkHttpNetworkProbe();
+        RetrofitNetworkProbe retrofitProbe = new RetrofitNetworkProbe(okProbe);
+        retrofitProbe.addRootProvider(c -> Collections.singletonList(
+                new ObjectGraphScanner.NamedRoot("obfRoot", obfRetrofit)
+        ));
+
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.protohub.zygisk", "com.protohub.zygisk"
+        );
+        NetworkProbe.AttachResult attach = retrofitProbe.scanAndAttach(ctx, pipeline, registry);
+        assertEquals(1, attach.discoveredClients);
+        assertEquals(1, attach.newlyAttachedClients);
+        assertEquals(1, registry.countAlive(HostClientRegistry.ClientType.OKHTTP));
+
+        ObfRequest req = new ObfRequest(
+                "POST",
+                "https://api.obf.example.com/v2/feed/5566?page=1",
+                new ObfHeaders("X-Token", "tok-abc", "Accept", "application/json"),
+                new ObfRequestBody("application/json", "{\"cursor\":\"c1\"}")
+        );
+        ObfResponse actual = obfClient.a(req).a();
+        assertEquals(1, scripted.peekCount.get());
+        assertFalse("Host obfuscated ResponseBody stream must remain unconsumed", liveBody.consumed.get());
+        assertEquals("{\"feed\":[{\"id\":99}]}", actual.e().z());
+
+        assertEquals(1, captured.size());
+        CaptureRecord rec = captured.get(0);
+        assertEquals("POST", rec.method);
+        assertEquals("POST api.obf.example.com/v2/feed/{id}", rec.endpointKey);
+        assertEquals("tok-abc", rec.requestHeaders.get("X-Token"));
+        assertEquals("{\"cursor\":\"c1\"}", rec.requestBody);
+        assertEquals(201, rec.statusCode);
+        assertEquals("obf-edge", rec.responseHeaders.get("X-Server"));
+        assertEquals("{\"feed\":[{\"id\":99}]}", rec.responseBody);
+    }
+
+    @Test
+    public void trafficProbePluginDiscoversObfuscatedClientViaStaticSingletonAndLiveActivity() throws Exception {
+        List<CaptureRecord> captured = new ArrayList<>();
+        ObfResponseBody liveBody = new ObfResponseBody("application/json", "{\"ok\":1}");
+        ObfResponse scripted = new ObfResponse(200, new ObfHeaders("Content-Type", "application/json"), liveBody);
+        ObfOkHttpClient obfClient = new ObfOkHttpClient(scripted);
+        ObfuscatedRetrofitWithObfClient retrofit = new ObfuscatedRetrofitWithObfClient(obfClient);
+
+        // Place Retrofit inside a host-package static singleton referenced only via class static field
+        HostStaticSingletonHolder.INSTANCE = retrofit;
+        try {
+            FakeHostActivity activity = new FakeHostActivity(new HostStaticSingletonHolder());
+
+            TrafficProbePlugin plugin = new TrafficProbePlugin(
+                    Collections.singleton("com.protohub.zygisk"),
+                    captured::add,
+                    CaptureRecordProcessor.PASSTHROUGH,
+                    new long[0]
+            );
+            plugin.getPageTracker().recordActivityInstance(activity);
+            plugin.getPageTracker().recordActivityResumed(activity.getClass().getName(), System.currentTimeMillis() - 20L);
+
+            AppRuntimeContext ctx = new AppRuntimeContext(
+                    null, getClass().getClassLoader(), "com.protohub.zygisk", "com.protohub.zygisk"
+            );
+            plugin.onAttach(ctx);
+
+            assertEquals(1, plugin.getClientRegistry().countAlive(HostClientRegistry.ClientType.RETROFIT));
+            assertEquals(1, plugin.getClientRegistry().countAlive(HostClientRegistry.ClientType.OKHTTP));
+
+            obfClient.a(new ObfRequest(
+                    "GET",
+                    "https://api.obf.example.com/v1/profile/77",
+                    new ObfHeaders("X-Client", "cool"),
+                    null
+            )).a();
+
+            assertEquals(1, captured.size());
+            assertEquals("GET api.obf.example.com/v1/profile/{id}", captured.get(0).endpointKey);
+            plugin.onDetach();
+        } finally {
+            HostStaticSingletonHolder.INSTANCE = null;
+        }
     }
 }

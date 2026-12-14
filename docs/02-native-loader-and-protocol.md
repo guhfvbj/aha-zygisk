@@ -107,22 +107,25 @@ Offset  Size (bytes)  Field                 Value / Constraint
 ```text
 Offset  Size (bytes)  Field                 Value
 ------  ------------  --------------------  ------------------------------------------
-0       4             size (uint32_t)       DEX 字节数（仅 mode == 2 时 > 0）
+0       4             size (uint32_t)       DEX 字节数（仅 mode == 2 或 mode == 3 时 > 0）
 4       4             mode (uint32_t)       0 = kReplyModeError
                                             1 = kReplyModeNotScoped
-                                            2 = kReplyModeMemfd（附带 1 个 SCM_RIGHTS fd）
+                                            2 = kReplyModeMemfd（主路径，附带 1 个 SCM_RIGHTS fd）
+                                            3 = kReplyModeInline（回退路径，memfd 创建受限时紧随 size 字节原始 DEX）
 ```
 
-### 4.3 `SCM_RIGHTS` 描述符校验与泄漏防护
-- 接收侧 `recvReplyWithFd` 使用 `recvmsg(sock, &msg, MSG_CMSG_CLOEXEC)`：
-  - 验证 `recvd == sizeof(CompanionReply)` 且 `(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) == 0`；
-  - 遍历全部控制消息，若出现多余 FD 立即 `close(fd)` 并将结果标为无效，防止描述符泄漏。
-- 校验收到的 `recvFd`：
-  1. `reply.mode == kReplyModeMemfd` 且 `0 < reply.size <= 16 MiB`；
-  2. `fcntl(recvFd, F_GET_SEALS)` 返回值包含全部 `kRequiredSeals`（`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL`），确保收到的确是不可变匿名内存文件；
+### 4.3 `SCM_RIGHTS` 描述符校验、容错与泄漏防护
+- 接收侧 `recvReplyWithFd` 使用 `recvmsg(sock, &msg, MSG_CMSG_CLOEXEC)` 并预留充足的辅助消息缓冲区（`CMSG_SPACE(sizeof(int)) + 256`），防止内核附带 `SCM_CREDENTIALS` / `SCM_SECURITY` 等控制消息时发生 `MSG_CTRUNC`：
+  - 验证 `recvd == sizeof(CompanionReply)` 且 `(msg.msg_flags & MSG_TRUNC) == 0`；
+  - 遍历 `CMSG_NXTHDR` 时安全忽略非 `SCM_RIGHTS` 辅助头；若出现多余 `SCM_RIGHTS` FD 立即 `close(fd)` 防止描述符泄漏；若观测到 `MSG_CTRUNC` 则输出告警日志并仍以是否成功提取有效 FD 判定。
+- 校验收到的 `recvFd`（`mode == kReplyModeMemfd`）：
+  1. `0 < reply.size <= 16 MiB`；
+  2. `fcntl(recvFd, F_GET_SEALS)` 成功时验证包含全部 `kRequiredSeals`（`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL`）；若在受限内核/策略下返回 `EINVAL`/`ENOSYS`/`EPERM`，输出 `LOGW` 并继续通过 `fstat` + DEX 魔数校验；
   3. `fstat(recvFd, &st)` 为常规文件且 `st.st_size == reply.size`；
   4. `mmap(nullptr, reply.size, PROT_READ, MAP_PRIVATE, recvFd, 0)` 后**立即无条件 `close(recvFd)`**，保证跨越 `preAppSpecialize` 返回时进程 FD 表零新增；
   5. 校验 DEX 头部 8 字节 `isValidDexMagic`：`dex\n` + 3 位 ASCII 数字（如 `035`/`039`/`041`）+ `\0`。
+- 若 Companion 侧 `createSealedMemfdFromBuffer` 失败，自动回退为 `kReplyModeInline` 经 Unix Socket 直接传输并校验相同 DEX 魔数，客户端释放时根据 `dex_is_mmap_` 分别调用 `munmap` 或 `free`。
+- `setSocketTimeoutMsBestEffort` 将 `SO_RCVTIMEO`/`SO_SNDTIMEO` 设为尽力而为配置（失败仅记录 `LOGW`，不中断握手）；非作用域进程（`kReplyModeNotScoped`）保持完全静默，仅作用域命中或错误路径记录简洁诊断日志。
 
 ---
 
@@ -141,7 +144,7 @@ Offset  Size (bytes)  Field                 Value
      - 调用 `ByteBuffer.allocateDirect(len)` -> `dstBuf.put(srcView)` -> `dstBuf.rewind()` 完成零 Java `byte[]` 中间拷贝；
      - 立即调用 `releaseDexMapping()` 执行 `munmap(dex_ptr_, dex_size_)`，在执行任何 Java 字节码前解除原 `memfd` 虚拟内存映射；
   3. 实例化 `dalvik/system/InMemoryDexClassLoader(byteBuf, ClassLoader.getSystemClassLoader())`，加载 `com.protohub.zygisk.ZygiskEntry`；
-  4. 在 Native 可信帧中通过 `env_->ToReflectedMethod(atCls, curAppMid, JNI_TRUE)` 预解析 `android/app/ActivityThread#currentApplication()Landroid/app/Application;`；
+  4. 在 Native 可信帧中通过 `env_->ToReflectedMethod(atCls, curAppMid, JNI_TRUE)` 预解析 `android/app/ActivityThread#currentApplication()Landroid/app/Application;`；若预解析返回 `nullptr`，输出 `LOGW` 并继续向 Java 传递 `nullptr`（由 `ZygiskEntry.resolveCurrentApplication()` 内的三层 Java 反射回退接管）；
   5. 调用 Java 静态入口：
      - 类名：`com.protohub.zygisk.ZygiskEntry`
      - 方法名：`onZygiskLoad`
@@ -191,8 +194,10 @@ Offset  Size (bytes)  Field                 Value
 | `scope-get` | 无参 | 读取活跃 `scope.conf` 原文 `raw`、同构校验态 `valid`/`error` 及解析条目 `entries` |
 | `scope-set <base64>` | 仅 `[A-Za-z0-9+/=]`，解码后 ≤ 64 KiB | 解码到同目录临时文件后执行与 `scope.hpp` 完全同构的校验（≤ 64 KiB、无 `\0`、单行 ≤ 255 B、≤ 256 条、精确进程名正则），全部通过后 `chmod 0600 + mv -f` 原子替换；校验失败直接删除临时文件不改写现网配置 |
 | `restart <pkg>` | 严格纯包名 | 执行 `am force-stop <pkg>` 使新作用域或热更 DEX 在下次冷启动生效 |
-| `captures` | 无参 | 扫描作用域内全部包名在外部（`/sdcard/Android/data/<pkg>/files/protohub_captures`）与内部（`/data/data/<pkg>/files/protohub_captures`）私有目录的 `capture-*.jsonl` 分片数、总字节数、最新修改时间与路径 |
+| `captures` | 无参 | 扫描作用域内全部包名在外部（`/sdcard/Android/data/<pkg>/files/protohub_captures`）与内部（`/data/data/<pkg>/files/protohub_captures`，挂载命名空间隔离时自动回退 `/proc/1/root/data/user/0/<pkg>/files/protohub_captures`）私有目录的 `capture-*.jsonl` 分片数、总字节数、最新修改时间与路径 |
 | `capture-tail <pkg> [limit]` | 纯包名；`limit` 默认 `20`、上限 `50` | 读取最新分片的最近 `limit` 条原始 NDJSON 行字符串返回给前端逐条解析展示 |
 | `capture-export <pkg>` | 严格纯包名 | 复制 `capture-*.jsonl` 分片至 `/sdcard/Download/ProtoHubCaptures/<pkg>/`（内外同名分片自动加 `internal-` 前缀防覆盖） |
 | `capture-clear <pkg>` | 严格纯包名 | 仅清理该包内外捕获目录下的 `capture-*.jsonl` 常规分片文件 |
+| `tools` | 无参 | 扫描 `/data/adb/modules/protohub_zygisk/tools/` 与 `/sdcard/Download/ProtoHubTools/` 下常规非软链 `*.json`（单文件 ≤ 512 KiB、上限 64 个），返回存储目录、外部 Agent 读取命令与文件 Base64 内容供前端按应用分组解析展示 |
+| `tool-delete <source> <filename>` | `source` 仅限 `module`/`download`；文件名白名单 `^[A-Za-z0-9][A-Za-z0-9._-]*\.json$` | 安全移除指定契约 JSON 文件（拒绝软链与路径穿越） |
 | `logs [lines]` | 正整数，默认 `120`、上限 `1000` | 返回 `logcat -d -t <lines> -s ProtoHubZygisk` 及 `action.sh` 只读诊断摘要 |

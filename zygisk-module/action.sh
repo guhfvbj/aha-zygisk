@@ -52,7 +52,12 @@ if [ "$COUNT" -gt 0 ]; then
   for PROC in $TARGETS; do
     PID=$(pidof "$PROC" 2>/dev/null | awk '{print $1}')
     if [ -n "$PID" ]; then
-      SO_RESIDENT=$(grep -c "protohub_zygisk" "/proc/$PID/maps" 2>/dev/null || echo 0)
+      if [ -r "/proc/$PID/maps" ]; then
+        SO_RESIDENT=$(LC_ALL=C awk '/protohub_zygisk/ { c++ } END { print c + 0 }' "/proc/$PID/maps" 2>/dev/null)
+        [ -n "$SO_RESIDENT" ] || SO_RESIDENT=0
+      else
+        SO_RESIDENT=0
+      fi
       echo "  $PROC  pid=$PID  resident_so_maps=$SO_RESIDENT"
     else
       echo "  $PROC  stopped"

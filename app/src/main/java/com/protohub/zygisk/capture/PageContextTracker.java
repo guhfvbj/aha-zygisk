@@ -4,15 +4,24 @@ import android.app.Activity;
 import android.app.Application;
 import android.os.Bundle;
 
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Lightweight foreground Activity tracker using {@link Application.ActivityLifecycleCallbacks}.
  *
  * <p>Performs zero View hierarchy traversal on the main thread; records only the active Activity
- * class name and transition timestamp so captured requests carry lightweight UI context.
+ * class name, transition timestamp, and a small bounded set of weak Activity references so
+ * captured requests carry UI context and bounded probe scans can inspect active Activity roots
+ * without retaining any strong references.
  */
 public final class PageContextTracker implements Application.ActivityLifecycleCallbacks {
+
+    private static final int MAX_TRACKED_ACTIVITIES = 4;
 
     public static final class PageSnapshot {
         public final String activityName;
@@ -25,6 +34,8 @@ public final class PageContextTracker implements Application.ActivityLifecycleCa
     }
 
     private final AtomicReference<Application> attachedApp = new AtomicReference<>();
+    private final CopyOnWriteArrayList<WeakReference<Activity>> liveActivityRefs =
+            new CopyOnWriteArrayList<>();
     private volatile String currentActivityName = "";
     private volatile long lastTransitionMs = 0L;
 
@@ -56,12 +67,87 @@ public final class PageContextTracker implements Application.ActivityLifecycleCa
             } catch (Throwable ignored) {
             }
         }
+        liveActivityRefs.clear();
     }
 
     public void recordActivityResumed(String activityClassName, long timestampMs) {
         if (activityClassName != null && !activityClassName.isEmpty()) {
             this.currentActivityName = activityClassName;
             this.lastTransitionMs = timestampMs;
+        }
+    }
+
+    /**
+     * Tracks an Activity weakly for bounded probe root discovery without retaining it across GC.
+     */
+    public void recordActivityInstance(Activity activity) {
+        if (activity == null) {
+            return;
+        }
+        List<WeakReference<Activity>> updated = new ArrayList<>(MAX_TRACKED_ACTIVITIES);
+        updated.add(new WeakReference<>(activity));
+        for (WeakReference<Activity> ref : liveActivityRefs) {
+            if (updated.size() >= MAX_TRACKED_ACTIVITIES) {
+                break;
+            }
+            Activity existing = ref.get();
+            if (existing != null && existing != activity) {
+                updated.add(ref);
+            }
+        }
+        liveActivityRefs.clear();
+        liveActivityRefs.addAll(updated);
+    }
+
+    /**
+     * Returns currently live tracked Activities (most recent first) and prunes cleared weak refs.
+     */
+    public List<Activity> getLiveActivities() {
+        List<Activity> result = new ArrayList<>();
+        List<WeakReference<Activity>> stale = null;
+        for (WeakReference<Activity> ref : liveActivityRefs) {
+            Activity act = ref.get();
+            if (act == null) {
+                if (stale == null) stale = new ArrayList<>();
+                stale.add(ref);
+                continue;
+            }
+            boolean usable = true;
+            try {
+                if (act.isDestroyed()) {
+                    usable = false;
+                }
+            } catch (Throwable ignored) {
+            }
+            if (usable) {
+                result.add(act);
+            } else {
+                if (stale == null) stale = new ArrayList<>();
+                stale.add(ref);
+            }
+        }
+        if (stale != null) {
+            liveActivityRefs.removeAll(stale);
+        }
+        return result;
+    }
+
+    private void removeActivityInstance(Activity activity) {
+        if (activity == null) {
+            return;
+        }
+        List<WeakReference<Activity>> toRemove = null;
+        Iterator<WeakReference<Activity>> it = liveActivityRefs.iterator();
+        while (it.hasNext()) {
+            WeakReference<Activity> ref = it.next();
+            Activity existing = ref.get();
+            if (existing == null || existing == activity) {
+                if (toRemove == null) toRemove = new ArrayList<>();
+                toRemove.add(ref);
+            }
+        }
+        if (toRemove != null) {
+            liveActivityRefs.removeAll(toRemove);
         }
     }
 
@@ -81,17 +167,25 @@ public final class PageContextTracker implements Application.ActivityLifecycleCa
 
     @Override
     public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
-        if (activity != null && (currentActivityName == null || currentActivityName.isEmpty())) {
-            recordActivityResumed(activity.getClass().getName(), System.currentTimeMillis());
+        if (activity != null) {
+            recordActivityInstance(activity);
+            if (currentActivityName == null || currentActivityName.isEmpty()) {
+                recordActivityResumed(activity.getClass().getName(), System.currentTimeMillis());
+            }
         }
     }
 
     @Override
-    public void onActivityStarted(Activity activity) {}
+    public void onActivityStarted(Activity activity) {
+        if (activity != null) {
+            recordActivityInstance(activity);
+        }
+    }
 
     @Override
     public void onActivityResumed(Activity activity) {
         if (activity != null) {
+            recordActivityInstance(activity);
             recordActivityResumed(activity.getClass().getName(), System.currentTimeMillis());
         }
     }
@@ -106,5 +200,7 @@ public final class PageContextTracker implements Application.ActivityLifecycleCa
     public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
 
     @Override
-    public void onActivityDestroyed(Activity activity) {}
+    public void onActivityDestroyed(Activity activity) {
+        removeActivityInstance(activity);
+    }
 }

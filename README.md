@@ -42,7 +42,7 @@
 ```
 
 1. **端侧通用容器底座与内置 WebUI**：Zygisk API v5、`scope.hpp` 严格白名单校验、活跃目录单真源快照读取、`sealed memfd` + `SCM_RIGHTS`、移交后立即 `dlclose`、同 `.so` 哈希免重启 DEX/WebUI 热更新，以及完全离线的 SukiSU Ultra / KernelSU / APatch 内置 WebUI（`webroot/` + `webui.sh`）。
-2. **多栈零 ART Hook 静默探测**：基于 `ObjectGraphScanner`、`ChainProxySupport` 与 `WeakIdentitySet`，通过 `TrafficProbePlugin` 统一适配 OkHttp（`peekBody` 非破坏读体，跳过 `isOneShot`）、Retrofit（兼容 R8 混淆结构特征）与 MTOP 过滤链，并支持有限次低频延迟补扫与 `HttpGroup` 等自定义扩展。
+2. **多栈零 ART Hook 静默探测**：基于 `ObjectGraphScanner`（支持有限主机包名静态单例、前台 Activity 弱引用根与 JDK `Proxy` 处理器遍历）、`ChainProxySupport` 与 `WeakIdentitySet`，通过 `TrafficProbePlugin` 统一适配标准及 R8 混淆 OkHttp（泛型/结构识别 `OkHttpClient`/`Interceptor`/`Chain`/`Headers`/`peekBody(long)` 与 `BufferedSource.peek()` 非破坏读体，跳过 `isOneShot`）、Retrofit（含多层 `Call.Factory` 解包）与 MTOP 过滤链，并支持有限次低频延迟补扫与 `HttpGroup` 等自定义扩展。
 3. **精准冗余与低功耗采集**：热路径零正则剔除静态资源、埋点心跳与超限包；`PreciseRedundancySampler` 合并跨层重复观测，按归一化端点与 FNV-1a JSON 结构指纹保留有限对照样本，并为非 2xx 错误与新结构变体预留独立槽位；单线程阻塞休眠异步落盘 `.jsonl`。
 4. **数据脱敏策略**：初期 Demo 默认使用 `CaptureRecordProcessor.PASSTHROUGH` 保留完整原始报文便于无损分析，后期直接注入自定义处理器即可实现字段脱敏与敏感域过滤。
 5. **离线蒸馏与轻量执行桥**：进程外 `tools/distill_ndjson.py` 将原始 `.jsonl` 归约为含参数角色、响应 Schema 树与错误变体的 `protohub.contract.draft.v1` 草案，供 AI 精炼与 MCP 网关暴露；端侧 `bridge/` 提供弱引用客户端注册表与 OkHttp 3/4、MTOP 纯 Java 反射执行底座。

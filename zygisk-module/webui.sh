@@ -9,7 +9,10 @@ ACTIVE_DIR="${PROTOHUB_ACTIVE_DIR:-$MODULES_ROOT/$MOD_ID}"
 UPDATE_DIR="${PROTOHUB_UPDATE_DIR:-/data/adb/modules_update/$MOD_ID}"
 SDCARD_ROOT="${PROTOHUB_SDCARD_ROOT:-/sdcard}"
 DATA_ROOT="${PROTOHUB_DATA_ROOT:-/data/data}"
+PROC1_DATA_ROOT="${PROTOHUB_PROC1_DATA_ROOT:-/proc/1/root/data/user/0}"
 PROC_ROOT="${PROTOHUB_PROC_ROOT:-/proc}"
+TOOLS_DIR="${PROTOHUB_TOOLS_DIR:-$ACTIVE_DIR/tools}"
+SDCARD_TOOLS_DIR="${PROTOHUB_SDCARD_TOOLS_DIR:-$SDCARD_ROOT/Download/ProtoHubTools}"
 
 SCOPE_FILE="$ACTIVE_DIR/scope.conf"
 DEX_FILE="$ACTIVE_DIR/dex/classes.dex"
@@ -597,6 +600,35 @@ cmd_restart() {
   fi
 }
 
+# Strict tool JSON filename validation (no path separators, no '..' or hidden dotfiles).
+is_valid_tool_filename() {
+  _fn="$1"
+  [ -n "$_fn" ] && [ "${#_fn}" -le 200 ] || return 1
+  case "$_fn" in
+    .*|*..*|*/*) return 1 ;;
+  esac
+  printf '%s\n' "$_fn" | LC_ALL=C awk '
+    NR == 1 && /^[A-Za-z0-9][A-Za-z0-9._-]*\.json$/ { ok = 1 }
+    END { exit (ok ? 0 : 1) }
+  '
+}
+
+# Resolve internal capture directory with /proc/1/root/data/user/0 mount-namespace fallback.
+resolve_internal_capture_dir() {
+  _pkg="$1"
+  _direct="$DATA_ROOT/$_pkg/files/protohub_captures"
+  if [ -d "$_direct" ] && [ ! -L "$_direct" ]; then
+    printf '%s' "$_direct"
+    return 0
+  fi
+  _ns_fallback="$PROC1_DATA_ROOT/$_pkg/files/protohub_captures"
+  if [ -d "$_ns_fallback" ] && [ ! -L "$_ns_fallback" ]; then
+    printf '%s' "$_ns_fallback"
+    return 0
+  fi
+  printf '%s' "$_direct"
+}
+
 # ---------------- Subcommand: captures ----------------
 cmd_captures() {
   _pkgs=""
@@ -615,7 +647,7 @@ cmd_captures() {
     for _pkg in $_pkgs; do
       is_valid_package "$_pkg" || continue
       _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures"
-      _int_dir="$DATA_ROOT/$_pkg/files/protohub_captures"
+      _int_dir=$(resolve_internal_capture_dir "$_pkg")
       _shards="0"
       _total_bytes="0"
       _latest_mtime="0"
@@ -666,7 +698,8 @@ find_latest_shard() {
   _pkg="$1"
   _best=""
   _best_mtime="-1"
-  for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$DATA_ROOT/$_pkg/files/protohub_captures"; do
+  _int_dir=$(resolve_internal_capture_dir "$_pkg")
+  for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$_int_dir"; do
     [ -d "$_dir" ] && [ ! -L "$_dir" ] || continue
     for _f in "$_dir"/capture-*.jsonl; do
       [ -f "$_f" ] && [ ! -L "$_f" ] || continue
@@ -715,7 +748,7 @@ cmd_capture_export() {
 
   _export_dir="$SDCARD_ROOT/Download/ProtoHubCaptures/$_pkg"
   _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures"
-  _int_dir="$DATA_ROOT/$_pkg/files/protohub_captures"
+  _int_dir=$(resolve_internal_capture_dir "$_pkg")
 
   _exported="0"
   _bytes="0"
@@ -749,8 +782,9 @@ cmd_capture_clear() {
   _pkg="$1"
   is_valid_package "$_pkg" || emit_error "Invalid package name"
 
+  _int_dir=$(resolve_internal_capture_dir "$_pkg")
   _deleted="0"
-  for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$DATA_ROOT/$_pkg/files/protohub_captures"; do
+  for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$_int_dir"; do
     [ -d "$_dir" ] && [ ! -L "$_dir" ] || continue
     for _f in "$_dir"/capture-*.jsonl; do
       [ -f "$_f" ] && [ ! -L "$_f" ] || continue
@@ -761,6 +795,66 @@ cmd_capture_clear() {
   done
 
   emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"deleted_files\":$_deleted}"
+}
+
+# ---------------- Subcommand: tools ----------------
+cmd_tools() {
+  _files_json="["
+  _first="1"
+  _count="0"
+  _max_files="64"
+  _max_file_bytes="524288"
+
+  for _src_tag in module download; do
+    if [ "$_src_tag" = "module" ]; then
+      _tdir="$TOOLS_DIR"
+    else
+      _tdir="$SDCARD_TOOLS_DIR"
+    fi
+    [ -d "$_tdir" ] && [ ! -L "$_tdir" ] || continue
+    for _f in "$_tdir"/*.json; do
+      [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+      [ "$_count" -lt "$_max_files" ] || break
+      _bn=$(basename "$_f")
+      is_valid_tool_filename "$_bn" || continue
+      _sm=$(stat_size_mtime "$_f")
+      _fsz=${_sm%% *}
+      _fmt=${_sm#* }
+      is_uint "$_fsz" || _fsz=0
+      is_uint "$_fmt" || _fmt=0
+      if [ "$_fsz" -eq 0 ] || [ "$_fsz" -gt "$_max_file_bytes" ]; then
+        continue
+      fi
+      _b64=$(base64 < "$_f" 2>/dev/null | tr -d '\r\n')
+      [ -n "$_b64" ] || continue
+      [ "$_first" = "1" ] || _files_json="$_files_json,"
+      _first="0"
+      _count=$((_count + 1))
+      _files_json="$_files_json{\"source\":$(json_str "$_src_tag"),\"name\":$(json_str "$_bn"),\"path\":$(json_str "$_f"),\"bytes\":$_fsz,\"mtime\":$_fmt,\"content_b64\":$(json_str "$_b64")}"
+    done
+  done
+  _files_json="$_files_json]"
+
+  _agent_cmd="PROTOHUB_RAW_JSON=1 sh /data/adb/modules/$MOD_ID/webui.sh tools"
+  emit_b64 "{\"ok\":true,\"storage_dirs\":[$(json_str "$TOOLS_DIR"),$(json_str "$SDCARD_TOOLS_DIR")],\"agent_command\":$(json_str "$_agent_cmd"),\"files\":$_files_json}"
+}
+
+# ---------------- Subcommand: tool-delete <source> <filename> ----------------
+cmd_tool_delete() {
+  _src_tag="$1"
+  _fname="$2"
+  case "$_src_tag" in
+    module) _tdir="$TOOLS_DIR" ;;
+    download) _tdir="$SDCARD_TOOLS_DIR" ;;
+    *) emit_error "Invalid tool source: must be module or download" ;;
+  esac
+  is_valid_tool_filename "$_fname" || emit_error "Invalid tool filename"
+  [ -d "$_tdir" ] && [ ! -L "$_tdir" ] || emit_error "Tool directory unavailable"
+
+  _target="$_tdir/$_fname"
+  [ -f "$_target" ] && [ ! -L "$_target" ] || emit_error "Tool file not found"
+  rm -f -- "$_target" || emit_error "Failed to delete tool file"
+  emit_b64 "{\"ok\":true,\"source\":$(json_str "$_src_tag"),\"name\":$(json_str "$_fname"),\"deleted\":true}"
 }
 
 # ---------------- Subcommand: logs [lines] ----------------
@@ -830,6 +924,14 @@ case "$CMD" in
   capture-clear)
     [ "$#" -eq 2 ] || emit_error "Usage: webui.sh capture-clear <pkg>"
     cmd_capture_clear "$2"
+    ;;
+  tools)
+    [ "$#" -eq 1 ] || emit_error "Usage: webui.sh tools"
+    cmd_tools
+    ;;
+  tool-delete)
+    [ "$#" -eq 3 ] || emit_error "Usage: webui.sh tool-delete <module|download> <filename.json>"
+    cmd_tool_delete "$2" "$3"
     ;;
   logs)
     [ "$#" -le 2 ] || emit_error "Usage: webui.sh logs [lines]"

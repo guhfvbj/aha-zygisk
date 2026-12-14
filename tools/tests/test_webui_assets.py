@@ -68,28 +68,44 @@ class WebUiStaticAssetsTest(unittest.TestCase):
 
         # Offline self-contained: no external CDN URLs in script/link tags
         self.assertIsNone(re.search(r'<(?:script|link)\b[^>]+(?:src|href)\s*=\s*["\']https?://', index_html, re.I))
-        # SukiSU / KernelSU Material You colors stylesheet & safe area viewport
+        # SukiSU / KernelSU Material You colors + insets stylesheets & safe area viewport
         self.assertIn('href="/internal/colors.css"', index_html)
+        self.assertIn('href="/internal/insets.css"', index_html)
         self.assertIn("viewport-fit=cover", index_html)
-        for tab_id in ("tab-status", "tab-scope", "tab-captures", "tab-logs"):
+        for tab_id in ("tab-status", "tab-scope", "tab-captures", "tab-tools", "tab-logs"):
             self.assertIn(f'id="{tab_id}"', index_html)
         self.assertIn('id="recordModal"', index_html)
+        self.assertIn('id="toolModal"', index_html)
         self.assertIn('id="confirmModal"', index_html)
 
-        # CSS safe areas + Material You token inheritance + dark fallback
+        # CSS pinned viewport-locked shell + safe areas + Material You token inheritance + 5-tab nav + app icons
+        self.assertIn("position: fixed;", style_css)
         self.assertIn("env(safe-area-inset-top", style_css)
         self.assertIn("env(safe-area-inset-bottom", style_css)
+        self.assertIn("--window-inset-top", style_css)
+        self.assertIn("--window-inset-bottom", style_css)
+        self.assertIn("repeat(5,", style_css)
+        self.assertIn(".app-icon-wrap", style_css)
+        self.assertIn(".app-icon-img", style_css)
         for token in ("--primary", "--onPrimary", "--surface", "--surfaceContainer", "--onSurface", "--outlineVariant", "--error"):
             self.assertIn(token, style_css)
         self.assertIn("prefers-color-scheme: dark", style_css)
 
-        # JS dual-mode bridge + Base64 + toast + non-WebUI notice
+        # JS dual-mode bridge + native package info & icons + per-app tools + Base64 + toast + non-WebUI notice
         self.assertIn("window.ksu", app_js)
         self.assertIn("window.kernelsu", app_js)
         self.assertIn("bridge.exec(cmd, '{}', cbName)", app_js)
         self.assertIn("bridge.exec(cmd)", app_js)
         self.assertIn("ksu.toast", app_js)
+        self.assertIn("getPackagesInfo", app_js)
+        self.assertIn("listPackages", app_js)
+        self.assertIn("ksu://icon/", app_js)
+        self.assertIn("parseToolFilesIntoAppGroups", app_js)
         self.assertIn("SukiSU Ultra", app_js)
+
+        # action.sh must not use the grep -c ... || echo 0 double-zero pattern
+        action_text = ACTION_SH.read_text(encoding="utf-8")
+        self.assertNotIn("grep -c \"protohub_zygisk\" \"/proc/$PID/maps\" 2>/dev/null || echo 0", action_text)
 
     def test_gradle_and_customize_packaging_and_hotsync_consistency(self) -> None:
         gradle_text = GRADLE_KTS.read_text(encoding="utf-8")
@@ -120,7 +136,10 @@ class WebUiBackendScriptTest(unittest.TestCase):
         self.update_dir = self.root / "modules_update" / "protohub_zygisk"
         self.sdcard_root = self.root / "sdcard"
         self.data_root = self.root / "data_data"
+        self.proc1_data_root = self.root / "proc1_data_user_0"
         self.proc_root = self.root / "proc"
+        self.tools_dir = self.active_dir / "tools"
+        self.sdcard_tools_dir = self.sdcard_root / "Download" / "ProtoHubTools"
         self.fake_bin = self.root / "bin"
         self.am_log = self.root / "am_calls.log"
 
@@ -129,7 +148,10 @@ class WebUiBackendScriptTest(unittest.TestCase):
             self.modules_root / "zygisksu",
             self.sdcard_root,
             self.data_root,
+            self.proc1_data_root,
             self.proc_root,
+            self.tools_dir,
+            self.sdcard_tools_dir,
             self.fake_bin,
         ):
             d.mkdir(parents=True, exist_ok=True)
@@ -234,7 +256,10 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         env["PROTOHUB_UPDATE_DIR"] = str(self.update_dir)
         env["PROTOHUB_SDCARD_ROOT"] = str(self.sdcard_root)
         env["PROTOHUB_DATA_ROOT"] = str(self.data_root)
+        env["PROTOHUB_PROC1_DATA_ROOT"] = str(self.proc1_data_root)
         env["PROTOHUB_PROC_ROOT"] = str(self.proc_root)
+        env["PROTOHUB_TOOLS_DIR"] = str(self.tools_dir)
+        env["PROTOHUB_SDCARD_TOOLS_DIR"] = str(self.sdcard_tools_dir)
 
         proc = subprocess.run(
             ["sh", str(WEBUI_SH), *args],
@@ -433,6 +458,86 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         rc, bad = self._run_webui("unknown-cmd")
         self.assertNotEqual(0, rc)
         self.assertFalse(bad["ok"])
+
+    def test_captures_fallback_to_proc1_namespace_dir(self) -> None:
+        # Simulate Android 14+ mount namespace where /data/data/<pkg> is missing but
+        # /proc/1/root/data/user/0/<pkg>/files/protohub_captures is visible.
+        ns_dir = self.proc1_data_root / "com.demo.idle" / "files" / "protohub_captures"
+        ns_dir.mkdir(parents=True, exist_ok=True)
+        ns_shard = ns_dir / "capture-1700000009000-0001.jsonl"
+        rec = json.dumps({"method": "GET", "status_code": 200, "normalized_path": "/v1/ns"})
+        ns_shard.write_text(rec + "\n", encoding="utf-8")
+
+        rc, caps = self._run_webui("captures")
+        self.assertEqual(0, rc)
+        apps = {a["package"]: a for a in caps["apps"]}
+        self.assertEqual(1, apps["com.demo.idle"]["shards"])
+        self.assertEqual(1, apps["com.demo.idle"]["internal_shards"])
+        self.assertEqual(str(ns_dir), apps["com.demo.idle"]["path"])
+
+        rc, tail = self._run_webui("capture-tail", "com.demo.idle", "10")
+        self.assertEqual(0, rc)
+        self.assertEqual([rec], tail["lines"])
+
+        rc, exp = self._run_webui("capture-export", "com.demo.idle")
+        self.assertEqual(0, rc)
+        self.assertEqual(1, exp["exported_files"])
+
+        rc, clr = self._run_webui("capture-clear", "com.demo.idle")
+        self.assertEqual(0, rc)
+        self.assertEqual(1, clr["deleted_files"])
+        self.assertFalse(ns_shard.exists())
+
+    def test_tools_registry_scan_and_safe_delete(self) -> None:
+        draft_v1 = {
+            "schema_version": "protohub.contract.draft.v1",
+            "apps": [
+                {
+                    "package_name": "com.example.shop",
+                    "draft_tools": [{"name": "shop_get_feed", "method": "GET"}],
+                }
+            ],
+        }
+        simple_doc = {
+            "package": "com.demo.idle",
+            "tools": [{"name": "idle_ping", "method": "GET"}],
+        }
+        (self.tools_dir / "com.example.shop.json").write_text(json.dumps(draft_v1), encoding="utf-8")
+        (self.sdcard_tools_dir / "com.demo.idle.json").write_text(json.dumps(simple_doc), encoding="utf-8")
+        # Oversized file (> 512 KiB) and symlink must be skipped safely
+        (self.tools_dir / "huge.json").write_bytes(b"{" + b" " * 530000 + b"}")
+        (self.tools_dir / "link.json").symlink_to(self.tools_dir / "com.example.shop.json")
+
+        rc, res = self._run_webui("tools")
+        self.assertEqual(0, rc)
+        self.assertTrue(res["ok"])
+        self.assertEqual([str(self.tools_dir), str(self.sdcard_tools_dir)], res["storage_dirs"])
+        self.assertIn("webui.sh tools", res["agent_command"])
+
+        files_by_name = {f["name"]: f for f in res["files"]}
+        self.assertEqual({"com.example.shop.json", "com.demo.idle.json"}, set(files_by_name.keys()))
+        self.assertEqual("module", files_by_name["com.example.shop.json"]["source"])
+        self.assertEqual("download", files_by_name["com.demo.idle.json"]["source"])
+        decoded_shop = json.loads(base64.b64decode(files_by_name["com.example.shop.json"]["content_b64"]).decode("utf-8"))
+        self.assertEqual("protohub.contract.draft.v1", decoded_shop["schema_version"])
+
+        # Reject invalid source, path traversal, dotfiles, non-json
+        for src, name in (
+            ("other", "com.demo.idle.json"),
+            ("module", "../scope.conf"),
+            ("module", ".hidden.json"),
+            ("module", "bad.txt"),
+            ("module", "link.json"),
+        ):
+            rc, bad = self._run_webui("tool-delete", src, name)
+            self.assertNotEqual(0, rc, f"Expected rejection for ({src}, {name})")
+            self.assertFalse(bad["ok"])
+
+        # Valid deletion succeeds
+        rc, deleted = self._run_webui("tool-delete", "download", "com.demo.idle.json")
+        self.assertEqual(0, rc)
+        self.assertTrue(deleted["deleted"])
+        self.assertFalse((self.sdcard_tools_dir / "com.demo.idle.json").exists())
 
 
 if __name__ == "__main__":

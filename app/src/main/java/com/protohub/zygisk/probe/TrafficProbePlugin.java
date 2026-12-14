@@ -1,5 +1,8 @@
 package com.protohub.zygisk.probe;
 
+import android.app.Activity;
+import android.app.Application;
+
 import com.protohub.zygisk.bridge.CompositeProtocolExecutor;
 import com.protohub.zygisk.bridge.HostClientRegistry;
 import com.protohub.zygisk.capture.CapturePipeline;
@@ -11,11 +14,15 @@ import com.protohub.zygisk.capture.RotatingNdjsonWriter;
 import com.protohub.zygisk.capture.TrafficNoiseFilter;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
 import com.protohub.zygisk.runtime.HostPlugin;
+import com.protohub.zygisk.runtime.ObjectGraphScanner;
 import com.protohub.zygisk.runtime.PluginRegistry;
 import com.protohub.zygisk.runtime.RuntimeLogger;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -27,13 +34,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * registration, and lightweight protocol execution.
  *
  * <p>Performs one immediate bounded scan upon attach plus a strictly finite low-frequency
- * deferred rescan schedule to catch lazily constructed host network clients, then exits the
+ * deferred rescan schedule to catch lazily constructed host network clients (from Application,
+ * live foreground Activities, and bounded host-package static singletons), then exits the
  * rescan thread completely so steady-state polling overhead is zero.
  */
 public final class TrafficProbePlugin implements HostPlugin {
 
     public static final String PLUGIN_ID = "protohub.traffic.probe";
     private static final long[] DEFAULT_RESCAN_DELAYS_MS = {1500L, 3000L, 6000L, 10000L};
+    private static final int MAX_STATIC_ROOTS_PER_SCAN = 24;
 
     private final Set<String> targets;
     private final HostClientRegistry clientRegistry;
@@ -81,10 +90,110 @@ public final class TrafficProbePlugin implements HostPlugin {
         this.recordProcessor = processor != null ? processor : CaptureRecordProcessor.PASSTHROUGH;
         this.rescanDelaysMs = rescanDelaysMs != null ? rescanDelaysMs.clone() : new long[0];
 
+        ObjectGraphScanner.RootProvider runtimeRootsProvider = this::collectRuntimeDiscoveryRoots;
+        this.retrofitProbe.addRootProvider(runtimeRootsProvider);
+        this.okHttpProbe.addRootProvider(runtimeRootsProvider);
+
         // Order matters: Retrofit first so extracted OkHttp clients register before OkHttp scan.
         this.probes.add(retrofitProbe);
         this.probes.add(okHttpProbe);
         this.probes.add(mtopProbe);
+    }
+
+    /**
+     * Supplies bounded additional BFS roots beyond {@code Application} instance fields:
+     * live tracked foreground Activities and host-package static fields on Application/Activity
+     * class hierarchies.
+     */
+    private List<ObjectGraphScanner.NamedRoot> collectRuntimeDiscoveryRoots(AppRuntimeContext context) {
+        List<ObjectGraphScanner.NamedRoot> roots = new ArrayList<>();
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        List<Activity> activities = pageTracker.getLiveActivities();
+        for (int i = 0; i < activities.size(); i++) {
+            Activity act = activities.get(i);
+            if (act != null && seen.add(act)) {
+                roots.add(new ObjectGraphScanner.NamedRoot("activity:" + act.getClass().getSimpleName(), act));
+            }
+        }
+
+        if (context == null) {
+            return roots;
+        }
+        Application app = context.getApplication();
+        String appClsName = app != null ? app.getClass().getName() : "";
+        List<String> prefixes = ObjectGraphScanner.deriveHostPackagePrefixes(context.getPackageName(), appClsName);
+        if (prefixes.isEmpty()) {
+            return roots;
+        }
+
+        int staticAdded = 0;
+        if (app != null) {
+            staticAdded = collectHostStaticRoots(app.getClass(), prefixes, roots, seen, staticAdded);
+        }
+        for (Activity act : activities) {
+            if (staticAdded >= MAX_STATIC_ROOTS_PER_SCAN) {
+                break;
+            }
+            if (act != null) {
+                staticAdded = collectHostStaticRoots(act.getClass(), prefixes, roots, seen, staticAdded);
+            }
+        }
+        return roots;
+    }
+
+    private static int collectHostStaticRoots(
+            Class<?> startClass,
+            List<String> prefixes,
+            List<ObjectGraphScanner.NamedRoot> out,
+            Set<Object> seen,
+            int currentCount
+    ) {
+        int count = currentCount;
+        for (Class<?> c = startClass; c != null && c != Object.class && count < MAX_STATIC_ROOTS_PER_SCAN; c = c.getSuperclass()) {
+            if (!matchesAnyPrefix(c.getName(), prefixes)) {
+                continue;
+            }
+            Field[] fields;
+            try {
+                fields = c.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                if (count >= MAX_STATIC_ROOTS_PER_SCAN) {
+                    break;
+                }
+                if (!Modifier.isStatic(f.getModifiers()) || f.isSynthetic() || f.getType().isPrimitive()) {
+                    continue;
+                }
+                Class<?> ft = f.getType();
+                if (ft == String.class || ft == Class.class || ft.isEnum()) {
+                    continue;
+                }
+                try {
+                    f.setAccessible(true);
+                    Object val = f.get(null);
+                    if (val != null && seen.add(val)) {
+                        out.add(new ObjectGraphScanner.NamedRoot(
+                                "static:" + c.getSimpleName() + "." + f.getName(), val));
+                        count++;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return count;
+    }
+
+    private static boolean matchesAnyPrefix(String className, List<String> prefixes) {
+        if (className == null || prefixes == null) return false;
+        for (int i = 0; i < prefixes.size(); i++) {
+            if (className.startsWith(prefixes.get(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public void registerProbe(NetworkProbe probe) {

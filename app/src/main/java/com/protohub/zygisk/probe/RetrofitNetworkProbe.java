@@ -3,14 +3,17 @@ package com.protohub.zygisk.probe;
 import com.protohub.zygisk.bridge.HostClientRegistry;
 import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
+import com.protohub.zygisk.runtime.ChainProxySupport;
 import com.protohub.zygisk.runtime.ObjectGraphScanner;
 import com.protohub.zygisk.runtime.RuntimeLogger;
 import com.protohub.zygisk.runtime.WeakIdentitySet;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -21,10 +24,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *
  * <p>Identifies Retrofit instances by class name or structural field combination
  * ({@code baseUrl} + {@code callFactory} + {@code serviceMethodCache} {@link Map}), registers
- * them in {@link HostClientRegistry}, extracts their underlying {@code callFactory}, and links
- * directly into {@link OkHttpNetworkProbe}.
+ * them in {@link HostClientRegistry}, extracts and unwraps their underlying {@code callFactory},
+ * and links directly into {@link OkHttpNetworkProbe}.
  */
 public final class RetrofitNetworkProbe implements NetworkProbe {
+
+    private static final int MAX_UNWRAP_DEPTH = 3;
 
     private final OkHttpNetworkProbe okHttpProbe;
     private final WeakIdentitySet<Object> discoveredRetrofits = new WeakIdentitySet<>();
@@ -76,7 +81,7 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
         ObjectGraphScanner.ScanResult scan = ObjectGraphScanner.scanRoots(
                 roots,
                 RetrofitNetworkProbe::isRetrofitLike,
-                ObjectGraphScanner.ScanBudget.defaults()
+                OkHttpNetworkProbe.buildProbeScanBudget(context)
         );
 
         int discovered = 0;
@@ -116,7 +121,7 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
         if (callFactory == null) {
             return false;
         }
-        Object okHttpClient = unwrapOkHttpClient(callFactory, 0);
+        Object okHttpClient = unwrapOkHttpClient(callFactory, 0, new IdentityHashMap<>());
         if (okHttpClient != null) {
             return okHttpProbe.attachClient(okHttpClient, context, pipeline, registry);
         }
@@ -137,7 +142,9 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
         }
         // Reject common JDK/collection/Android framework types early
         String pkg = cls.getName();
-        if (pkg.startsWith("java.") || pkg.startsWith("javax.") || pkg.startsWith("android.")) {
+        if (pkg.startsWith("java.") || pkg.startsWith("javax.")
+                || pkg.startsWith("android.") || pkg.startsWith("androidx.")
+                || pkg.startsWith("kotlin.") || pkg.startsWith("kotlinx.")) {
             return false;
         }
         if (OkHttpNetworkProbe.isOkHttpClient(candidate)) {
@@ -149,7 +156,13 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
         boolean hasCallFactory = false;
 
         for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
-            for (Field f : c.getDeclaredFields()) {
+            Field[] fields;
+            try {
+                fields = c.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
                 if (Modifier.isStatic(f.getModifiers())) continue;
                 try {
                     f.setAccessible(true);
@@ -177,20 +190,36 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
             String s = (String) val;
             return s.startsWith("http://") || s.startsWith("https://");
         }
+        if (val instanceof Map || val instanceof List || val instanceof Throwable) {
+            return false;
+        }
         String typeName = val.getClass().getName();
         if (typeName.endsWith("HttpUrl")) {
             return true;
         }
-        // Duck-type obfuscated HttpUrl: toString() yields http(s)://... and has host()/encodedPath() or scheme()
-        String str = val.toString();
-        if (str != null && (str.startsWith("http://") || str.startsWith("https://"))) {
-            return AppRuntimeContext.findMethodOrNull(val.getClass(), "host") != null
-                    || AppRuntimeContext.findMethodOrNull(val.getClass(), "url") != null;
+        // Duck-type obfuscated HttpUrl: toString() yields http(s)://... and holds String URL/host fields
+        try {
+            String str = val.toString();
+            if (str != null && (str.startsWith("http://") || str.startsWith("https://"))) {
+                if (AppRuntimeContext.findMethodOrNull(val.getClass(), "host") != null
+                        || AppRuntimeContext.findMethodOrNull(val.getClass(), "url") != null) {
+                    return true;
+                }
+                for (Field f : val.getClass().getDeclaredFields()) {
+                    if (!Modifier.isStatic(f.getModifiers()) && f.getType() == String.class) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
         }
         return false;
     }
 
     private static boolean isCallFactoryLike(Object val) {
+        if (val == null) {
+            return false;
+        }
         if (OkHttpNetworkProbe.isOkHttpClient(val)) {
             return true;
         }
@@ -198,8 +227,38 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
             return true;
         }
         for (Class<?> c = val.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
-            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
-                if ("newCall".equals(m.getName()) && m.getParameterTypes().length == 1) {
+            try {
+                for (Method m : c.getDeclaredMethods()) {
+                    if ("newCall".equals(m.getName()) && m.getParameterTypes().length == 1) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        // Obfuscated Call.Factory wrapper/lambda implementing a single-method interface (Req) -> Call
+        for (Class<?> iface : ChainProxySupport.collectAllInterfaces(val.getClass())) {
+            String iname = iface.getName();
+            if (iname.startsWith("java.") || iname.startsWith("javax.")
+                    || iname.startsWith("android.") || iname.startsWith("kotlin.")) {
+                continue;
+            }
+            Method sam = null;
+            boolean multi = false;
+            for (Method m : iface.getMethods()) {
+                if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic() || m.isBridge()) continue;
+                if (Modifier.isAbstract(m.getModifiers())) {
+                    if (sam != null) {
+                        multi = true;
+                        break;
+                    }
+                    sam = m;
+                }
+            }
+            if (!multi && sam != null && sam.getParameterTypes().length == 1
+                    && !sam.getParameterTypes()[0].isPrimitive()
+                    && sam.getReturnType() != void.class && !sam.getReturnType().isPrimitive()) {
+                if (unwrapOkHttpClient(val, 0, new IdentityHashMap<>()) != null) {
                     return true;
                 }
             }
@@ -213,7 +272,13 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
             return named.toString();
         }
         for (Class<?> c = retrofit.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
-            for (Field f : c.getDeclaredFields()) {
+            Field[] fields;
+            try {
+                fields = c.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
                 if (Modifier.isStatic(f.getModifiers())) continue;
                 try {
                     f.setAccessible(true);
@@ -230,40 +295,65 @@ public final class RetrofitNetworkProbe implements NetworkProbe {
 
     private static Object extractCallFactory(Object retrofit) {
         Object named = AppRuntimeContext.getFieldValue(retrofit, "callFactory");
-        if (named != null && isCallFactoryLike(named)) {
+        if (named != null && (isCallFactoryLike(named)
+                || unwrapOkHttpClient(named, 0, new IdentityHashMap<>()) != null)) {
             return named;
         }
+        Object fallback = null;
         for (Class<?> c = retrofit.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
-            for (Field f : c.getDeclaredFields()) {
+            Field[] fields;
+            try {
+                fields = c.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
                 if (Modifier.isStatic(f.getModifiers())) continue;
                 try {
                     f.setAccessible(true);
                     Object val = f.get(retrofit);
-                    if (val != null && isCallFactoryLike(val)) {
+                    if (val == null || val instanceof Map || val instanceof List || val instanceof String) {
+                        continue;
+                    }
+                    if (OkHttpNetworkProbe.isOkHttpClient(val)) {
                         return val;
+                    }
+                    if (fallback == null && (isCallFactoryLike(val)
+                            || unwrapOkHttpClient(val, 0, new IdentityHashMap<>()) != null)) {
+                        fallback = val;
                     }
                 } catch (Throwable ignored) {
                 }
             }
         }
-        return null;
+        return fallback;
     }
 
-    private static Object unwrapOkHttpClient(Object callFactory, int depth) {
-        if (callFactory == null || depth > 2) {
+    private static Object unwrapOkHttpClient(
+            Object callFactory,
+            int depth,
+            IdentityHashMap<Object, Boolean> visited
+    ) {
+        if (callFactory == null || depth > MAX_UNWRAP_DEPTH || visited.put(callFactory, Boolean.TRUE) != null) {
             return null;
         }
         if (OkHttpNetworkProbe.isOkHttpClient(callFactory)) {
             return callFactory;
         }
         for (Class<?> c = callFactory.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
-            for (Field f : c.getDeclaredFields()) {
-                if (Modifier.isStatic(f.getModifiers())) continue;
+            Field[] fields;
+            try {
+                fields = c.getDeclaredFields();
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (Field f : fields) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
                 try {
                     f.setAccessible(true);
                     Object val = f.get(callFactory);
                     if (val != null) {
-                        Object found = unwrapOkHttpClient(val, depth + 1);
+                        Object found = unwrapOkHttpClient(val, depth + 1, visited);
                         if (found != null) {
                             return found;
                         }

@@ -3,22 +3,27 @@ package com.protohub.zygisk.runtime;
 import java.lang.ref.Reference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /**
  * Lightweight, strictly budgeted breadth-first object graph scanner for pure-Java runtime
  * object discovery.
  *
- * <p>Enforces hard ceilings on traversal depth, visited node count, matched results, and
- * wall-clock budget to prevent CPU spikes or memory pressure inside host processes.
+ * <p>Enforces hard ceilings on traversal depth, visited node count, matched results, optional
+ * host-package static class inspection, and wall-clock budget to prevent CPU spikes or memory
+ * pressure inside host processes.
  */
 public final class ObjectGraphScanner {
 
@@ -27,13 +32,27 @@ public final class ObjectGraphScanner {
         public static final int DEFAULT_MAX_NODES = 256;
         public static final int DEFAULT_MAX_MATCHES = 16;
         public static final long DEFAULT_MAX_TIME_MS = 50L;
+        public static final int DEFAULT_MAX_STATIC_CLASSES = 64;
 
         private final int maxDepth;
         private final int maxNodes;
         private final int maxMatches;
         private final long maxTimeMs;
+        private final List<String> staticClassPrefixes;
+        private final int maxStaticClasses;
 
         public ScanBudget(int maxDepth, int maxNodes, int maxMatches, long maxTimeMs) {
+            this(maxDepth, maxNodes, maxMatches, maxTimeMs, Collections.emptyList(), 0);
+        }
+
+        public ScanBudget(
+                int maxDepth,
+                int maxNodes,
+                int maxMatches,
+                long maxTimeMs,
+                List<String> staticClassPrefixes,
+                int maxStaticClasses
+        ) {
             if (maxDepth < 0) {
                 throw new IllegalArgumentException("maxDepth must be >= 0: " + maxDepth);
             }
@@ -47,6 +66,19 @@ public final class ObjectGraphScanner {
             this.maxNodes = maxNodes;
             this.maxMatches = maxMatches;
             this.maxTimeMs = Math.max(0L, maxTimeMs);
+            if (staticClassPrefixes != null && !staticClassPrefixes.isEmpty() && maxStaticClasses > 0) {
+                List<String> cleaned = new ArrayList<>();
+                for (String prefix : staticClassPrefixes) {
+                    if (prefix != null && !prefix.isEmpty()) {
+                        cleaned.add(prefix);
+                    }
+                }
+                this.staticClassPrefixes = Collections.unmodifiableList(cleaned);
+                this.maxStaticClasses = cleaned.isEmpty() ? 0 : maxStaticClasses;
+            } else {
+                this.staticClassPrefixes = Collections.emptyList();
+                this.maxStaticClasses = 0;
+            }
         }
 
         public static ScanBudget defaults() {
@@ -56,6 +88,10 @@ public final class ObjectGraphScanner {
                     DEFAULT_MAX_MATCHES,
                     DEFAULT_MAX_TIME_MS
             );
+        }
+
+        public ScanBudget withStaticClassPrefixes(List<String> prefixes, int maxStaticClasses) {
+            return new ScanBudget(maxDepth, maxNodes, maxMatches, maxTimeMs, prefixes, maxStaticClasses);
         }
 
         public int getMaxDepth() {
@@ -72,6 +108,14 @@ public final class ObjectGraphScanner {
 
         public long getMaxTimeMs() {
             return maxTimeMs;
+        }
+
+        public List<String> getStaticClassPrefixes() {
+            return staticClassPrefixes;
+        }
+
+        public int getMaxStaticClasses() {
+            return maxStaticClasses;
         }
     }
 
@@ -142,6 +186,63 @@ public final class ObjectGraphScanner {
 
     private ObjectGraphScanner() {}
 
+    /**
+     * Derives safe host-application class prefixes (exact package and first two segments when
+     * non-framework) for bounded static-singleton inspection.
+     */
+    public static List<String> deriveHostPackagePrefixes(String packageName, String appClassName) {
+        Set<String> prefixes = new LinkedHashSet<>();
+        addDerivedPrefixes(prefixes, packageName);
+        if (appClassName != null && !appClassName.isEmpty()) {
+            int lastDot = appClassName.lastIndexOf('.');
+            if (lastDot > 0) {
+                String clsPkg = appClassName.substring(0, lastDot);
+                if (!isFrameworkPrefix(clsPkg + ".")) {
+                    addDerivedPrefixes(prefixes, clsPkg);
+                }
+            }
+        }
+        return new ArrayList<>(prefixes);
+    }
+
+    private static void addDerivedPrefixes(Set<String> out, String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return;
+        }
+        String exact = pkg.endsWith(".") ? pkg : (pkg + ".");
+        if (!isFrameworkPrefix(exact)) {
+            out.add(exact);
+        }
+        int firstDot = pkg.indexOf('.');
+        if (firstDot > 0) {
+            int secondDot = pkg.indexOf('.', firstDot + 1);
+            if (secondDot > firstDot + 1) {
+                String twoSeg = pkg.substring(0, secondDot + 1);
+                if (!isGenericTwoSegmentPrefix(twoSeg) && !isFrameworkPrefix(twoSeg)) {
+                    out.add(twoSeg);
+                }
+            }
+        }
+    }
+
+    private static boolean isFrameworkPrefix(String prefix) {
+        return prefix.startsWith("java.")
+                || prefix.startsWith("javax.")
+                || prefix.startsWith("android.")
+                || prefix.startsWith("androidx.")
+                || prefix.startsWith("kotlin.")
+                || prefix.startsWith("kotlinx.")
+                || prefix.startsWith("dalvik.")
+                || prefix.startsWith("sun.");
+    }
+
+    private static boolean isGenericTwoSegmentPrefix(String twoSeg) {
+        return "com.android.".equals(twoSeg)
+                || "com.google.".equals(twoSeg)
+                || "org.apache.".equals(twoSeg)
+                || "org.json.".equals(twoSeg);
+    }
+
     public static ScanResult scan(
             Object root,
             String rootName,
@@ -170,6 +271,7 @@ public final class ObjectGraphScanner {
 
         ArrayDeque<Frame> queue = new ArrayDeque<>();
         IdentityHashMap<Object, Boolean> visited = new IdentityHashMap<>();
+        IdentityHashMap<Class<?>, Boolean> visitedStaticClasses = new IdentityHashMap<>();
         List<Match> matches = new ArrayList<>();
 
         for (NamedRoot root : roots) {
@@ -220,7 +322,7 @@ public final class ObjectGraphScanner {
                 continue;
             }
 
-            expandChildren(current, queue, visited, effectiveBudget.getMaxNodes());
+            expandChildren(current, queue, visited, visitedStaticClasses, effectiveBudget);
         }
 
         return new ScanResult(matches, visitedNodes, maxDepthReached, budgetExhausted, stopReason);
@@ -230,13 +332,15 @@ public final class ObjectGraphScanner {
             Frame frame,
             ArrayDeque<Frame> queue,
             IdentityHashMap<Object, Boolean> visited,
-            int maxNodes
+            IdentityHashMap<Class<?>, Boolean> visitedStaticClasses,
+            ScanBudget budget
     ) {
         Object node = frame.value;
         if (node == null || isLeafType(node.getClass())) {
             return;
         }
         int nextDepth = frame.depth + 1;
+        int maxNodes = budget.getMaxNodes();
 
         if (node.getClass().isArray()) {
             Class<?> comp = node.getClass().getComponentType();
@@ -279,6 +383,19 @@ public final class ObjectGraphScanner {
             return;
         }
 
+        // Public API traversal of JDK dynamic proxies (e.g. Retrofit service interfaces -> InvocationHandler -> Retrofit)
+        if (Proxy.isProxyClass(node.getClass())) {
+            try {
+                InvocationHandler handler = Proxy.getInvocationHandler(node);
+                enqueueIfUnseen(handler, frame.path + ".<handler>", nextDepth, queue, visited);
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
+
+        int maxStatic = budget.getMaxStaticClasses();
+        List<String> staticPrefixes = budget.getStaticClassPrefixes();
+
         for (Class<?> c = node.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
             Field[] fields;
             try {
@@ -286,21 +403,51 @@ public final class ObjectGraphScanner {
             } catch (Throwable ignored) {
                 continue;
             }
+            boolean scanStaticsOfClass = maxStatic > 0
+                    && visitedStaticClasses.size() < maxStatic
+                    && matchesAnyPrefix(c.getName(), staticPrefixes)
+                    && visitedStaticClasses.put(c, Boolean.TRUE) == null;
+
             for (Field f : fields) {
                 if (visited.size() >= maxNodes * 2) {
                     return;
                 }
-                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
+                if (f.getType().isPrimitive()) {
                     continue;
                 }
-                try {
-                    f.setAccessible(true);
-                    Object child = f.get(node);
-                    enqueueIfUnseen(child, frame.path + "." + f.getName(), nextDepth, queue, visited);
-                } catch (Throwable ignored) {
+                boolean isStatic = Modifier.isStatic(f.getModifiers());
+                if (isStatic) {
+                    if (!scanStaticsOfClass || f.isSynthetic() || isLeafType(f.getType())) {
+                        continue;
+                    }
+                    try {
+                        f.setAccessible(true);
+                        Object staticChild = f.get(null);
+                        enqueueIfUnseen(staticChild, c.getSimpleName() + "." + f.getName(), nextDepth, queue, visited);
+                    } catch (Throwable ignored) {
+                    }
+                } else {
+                    try {
+                        f.setAccessible(true);
+                        Object child = f.get(node);
+                        enqueueIfUnseen(child, frame.path + "." + f.getName(), nextDepth, queue, visited);
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         }
+    }
+
+    private static boolean matchesAnyPrefix(String className, List<String> prefixes) {
+        if (className == null || prefixes == null || prefixes.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < prefixes.size(); i++) {
+            if (className.startsWith(prefixes.get(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void enqueueIfUnseen(

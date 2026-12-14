@@ -2,7 +2,8 @@
  * Zero external dependencies. Supports SukiSU Ultra / KernelSU / APatch WebUI dual-mode bridges:
  *   1) 3-arg async callback: window.ksu.exec(cmd, '{}', callbackName) -> window[callbackName](errno, stdout, stderr)
  *   2) 1-arg Promise or synchronous string bridge: window.ksu.exec(cmd) / window.kernelsu.exec(cmd)
- * All backend responses from webui.sh arrive as single-line UTF-8 Base64 JSON (or compact JSON).
+ * Also integrates SukiSU Nova / KernelSU native package info APIs (getPackagesInfo, listPackages)
+ * and ksu://icon/<packageName> icon loading with deterministic letter-avatar fallback.
  */
 (function () {
   'use strict';
@@ -12,7 +13,14 @@
   const MAX_SCOPE_BYTES = 64 * 1024;
   const MAX_SCOPE_ENTRIES = 256;
   const MAX_PROCESS_NAME_LEN = 255;
+  const PKG_INFO_BATCH_SIZE = 60;
+  const PKG_PAGE_SIZE = 120;
   const PROCESS_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+(:[a-zA-Z0-9_][a-zA-Z0-9_.]*)?$/;
+
+  const AVATAR_PALETTE = [
+    '#2e6f56', '#33658a', '#7c4d96', '#b05d2f',
+    '#2f6e82', '#6b6e2f', '#8e4162', '#3d5a80',
+  ];
 
   let cbCounter = 0;
   let toastTimer = null;
@@ -24,25 +32,34 @@
     scopeMode: 'apps',
     pkgFilter: 'user',
     pkgSearch: '',
+    pkgDisplayLimit: PKG_PAGE_SIZE,
     logLevel: 'ALL',
     logKeyword: '',
     logLines: 120,
     rawScopeText: '',
     scopeEntries: [],
     packagesCache: { user: null, all: null },
+    pkgMetaMap: new Map(),
     pendingAppSelection: new Set(),
     capturesApps: [],
     selectedCapturePkg: '',
     selectedCaptureRecords: [],
     modalRecord: null,
     modalPretty: true,
+    toolsStorageDirs: ['/data/adb/modules/protohub_zygisk/tools', '/sdcard/Download/ProtoHubTools'],
+    toolsAgentCommand: 'PROTOHUB_RAW_JSON=1 sh /data/adb/modules/protohub_zygisk/webui.sh tools',
+    toolsFiles: [],
+    toolsAppGroups: [],
+    toolsFilterApp: 'ALL',
+    toolsSearch: '',
+    modalTool: null,
     confirmCallback: null,
     lastLogcat: '',
     lastDiagnostics: '',
     demoStore: null,
   };
 
-  // ---------------- Encoding / Decoding Helpers ----------------
+  // ---------------- Encoding / Decoding & Utility Helpers ----------------
 
   function utf8ToBase64(text) {
     const str = String(text);
@@ -110,6 +127,51 @@
     return (
       d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
       ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds())
+    );
+  }
+
+  function hashString(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function getAppMeta(pkg) {
+    return state.pkgMetaMap.get(pkg) || null;
+  }
+
+  function getAppDisplayName(pkg, fallbackLabel) {
+    const meta = getAppMeta(pkg);
+    if (meta && meta.appLabel) return meta.appLabel;
+    if (fallbackLabel) return fallbackLabel;
+    return pkg || '';
+  }
+
+  function getAvatarInitial(pkg, label) {
+    const name = (label && label !== pkg) ? label.trim() : '';
+    if (name) {
+      return name.charAt(0).toUpperCase();
+    }
+    const parts = String(pkg || '').split('.').filter(Boolean);
+    const seg = parts.length > 0 ? parts[parts.length - 1] : '?';
+    return seg.charAt(0).toUpperCase();
+  }
+
+  function renderAppIconHtml(pkg, label, small) {
+    const color = AVATAR_PALETTE[hashString(String(pkg || '')) % AVATAR_PALETTE.length];
+    const initial = getAvatarInitial(pkg, label);
+    const sizeCls = small ? ' app-icon-sm' : '';
+    const imgHtml = state.hasBridge && !state.demoMode && pkg
+      ? '<img class="app-icon-img" src="ksu://icon/' + encodeURIComponent(pkg) + '" loading="lazy" decoding="async" alt="">'
+      : '';
+    return (
+      '<div class="app-icon-wrap' + sizeCls + '">' +
+        '<span class="app-icon-fallback" style="background:' + color + '">' + escapeHtml(initial) + '</span>' +
+        imgHtml +
+      '</div>'
     );
   }
 
@@ -187,7 +249,6 @@
       const errDetail = String(stderr || '').trim();
       throw new Error(errDetail || ('命令返回为空 (errno=' + (errno != null ? errno : 'unknown') + ')'));
     }
-    // Single-line compact JSON or single-line UTF-8 Base64 JSON
     const lastLine = text.includes('\n') ? text.split(/\r?\n/).filter(Boolean).pop() : text;
     let jsonText;
     if (lastLine.startsWith('{')) {
@@ -253,7 +314,7 @@
         }
       };
 
-      // Mode 1: Modern 3-arg async callback bridge: bridge.exec(cmd, '{}', callbackName)
+      // Mode 1: Modern 3-arg async callback bridge
       const cbName = '__protohub_ksu_cb_' + (++cbCounter) + '_' + Math.random().toString(36).slice(2, 8);
       let timer = null;
       const cleanup = () => {
@@ -280,24 +341,20 @@
       try {
         const ret = bridge.exec(cmd, '{}', cbName);
         if (ret && typeof ret.then === 'function') {
-          // A 1-arg Promise bridge ignored extra args and returned a Promise directly.
           cleanup();
           ret.then(normalizeResult, (err) => finish(err instanceof Error ? err : new Error(String(err))));
           return;
         }
         if (typeof ret === 'string' && ret.length > 0) {
-          // A 1-arg synchronous string bridge ignored extra args and returned stdout directly.
           cleanup();
           normalizeResult(ret);
           return;
         }
-        // Async callback pending
         timer = setTimeout(() => {
           cleanup();
           finish(new Error('Root 命令执行超时 (' + (EXEC_TIMEOUT_MS / 1000) + 's)'));
         }, EXEC_TIMEOUT_MS);
       } catch (_) {
-        // Strict 1-arg bridge rejected 3 arguments; fall back to 1-arg invocation.
         cleanup();
         runOneArgFallback();
       }
@@ -315,6 +372,114 @@
     const argList = Array.isArray(args) ? args : [String(args)];
     const cmd = 'sh ' + shellQuote(BACKEND_SCRIPT) + ' ' + argList.map(shellQuote).join(' ');
     return runBridgeCommand(bridge, cmd);
+  }
+
+  // ---------------- Native SukiSU Nova / KernelSU Package Info Resolution ----------------
+
+  function getNativeListPackagesProvider() {
+    const roots = [window.ksu, window.kernelsu].filter(Boolean);
+    for (const root of roots) {
+      try {
+        if (typeof root.pm === 'function') {
+          const pmObj = root.pm();
+          if (pmObj && typeof pmObj.listPackages === 'function') {
+            return (type) => pmObj.listPackages(type);
+          }
+        }
+      } catch (_) {
+      }
+      if (typeof root.listPackages === 'function') {
+        return (type) => root.listPackages(type);
+      }
+    }
+    return null;
+  }
+
+  function getNativePackageInfoProvider() {
+    const roots = [window.ksu, window.kernelsu].filter(Boolean);
+    for (const root of roots) {
+      try {
+        if (typeof root.pm === 'function') {
+          const pmObj = root.pm();
+          if (pmObj && typeof pmObj.getPackagesInfo === 'function') {
+            return (arg) => pmObj.getPackagesInfo(arg);
+          }
+        }
+      } catch (_) {
+      }
+      if (typeof root.getPackagesInfo === 'function') {
+        return (arg) => root.getPackagesInfo(arg);
+      }
+    }
+    return null;
+  }
+
+  function parsePackagesInfoResponse(raw) {
+    if (!raw) return [];
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (_) {
+        return [];
+      }
+    }
+    return [];
+  }
+
+  async function resolvePackagesMetadata(pkgNames) {
+    const missing = [];
+    for (const pkg of pkgNames) {
+      if (pkg && !state.pkgMetaMap.has(pkg)) {
+        missing.push(pkg);
+      }
+    }
+    if (missing.length === 0) return false;
+
+    if (state.demoMode && state.demoStore) {
+      for (const pkg of missing) {
+        if (state.demoStore.pkgMeta[pkg]) {
+          state.pkgMetaMap.set(pkg, state.demoStore.pkgMeta[pkg]);
+        }
+      }
+      return true;
+    }
+
+    const provider = getNativePackageInfoProvider();
+    if (!provider) return false;
+
+    let updated = false;
+    for (let i = 0; i < missing.length; i += PKG_INFO_BATCH_SIZE) {
+      const chunk = missing.slice(i, i + PKG_INFO_BATCH_SIZE);
+      let raw = null;
+      try {
+        const ret = provider(JSON.stringify(chunk));
+        raw = (ret && typeof ret.then === 'function') ? await ret : ret;
+      } catch (_) {
+        // Fallback: some builds accept an array directly
+        try {
+          const ret2 = provider(chunk);
+          raw = (ret2 && typeof ret2.then === 'function') ? await ret2 : ret2;
+        } catch (_) {
+          raw = null;
+        }
+      }
+      const list = parsePackagesInfoResponse(raw);
+      for (const info of list) {
+        if (!info || !info.packageName) continue;
+        state.pkgMetaMap.set(info.packageName, {
+          packageName: info.packageName,
+          appLabel: info.appLabel || info.label || '',
+          versionName: info.versionName || '',
+          versionCode: info.versionCode != null ? String(info.versionCode) : '',
+          isSystem: Boolean(info.isSystem),
+          uid: info.uid != null ? Number(info.uid) : 0,
+        });
+        updated = true;
+      }
+    }
+    return updated;
   }
 
   // ---------------- Scope Validation (Isomorphic to scope.hpp) ----------------
@@ -350,7 +515,6 @@
     return { valid: true, bytes, entries, error: '' };
   }
 
-  // Merge app-checklist toggles into existing scope.conf while preserving comments and :suffix entries.
   function buildMergedScopeText(rawText, selectedMainPkgs) {
     const originalLines = String(rawText || '').split(/\r?\n/);
     const keptLines = [];
@@ -367,12 +531,10 @@
         keptLines.push(orig);
         continue;
       }
-      // Preserve explicit :suffix subprocess lines untouched
       if (stripped.indexOf(':') !== -1) {
         keptLines.push(orig);
         continue;
       }
-      // Main package line: keep only if selected
       if (selectedMainPkgs.has(stripped)) {
         if (!seenMain.has(stripped)) {
           keptLines.push(orig);
@@ -394,14 +556,133 @@
       }
     }
 
-    // Trim excessive trailing blank lines while keeping a single newline at EOF
     while (keptLines.length > 0 && keptLines[keptLines.length - 1] === '') {
       keptLines.pop();
     }
     return keptLines.length > 0 ? keptLines.join('\n') + '\n' : '';
   }
 
-  // ---------------- Demo Mode (Regular Browser Preview) ----------------
+  // ---------------- Protocol Tool Contract Parsing (Per-App Grouping) ----------------
+
+  function parseToolFilesIntoAppGroups(files) {
+    const byPkg = new Map();
+
+    const ensureGroup = (pkg, appNameHint) => {
+      const key = pkg || 'unknown.app';
+      if (!byPkg.has(key)) {
+        byPkg.set(key, {
+          packageName: key,
+          appNameHint: appNameHint || '',
+          tools: [],
+          sources: [],
+        });
+      }
+      const g = byPkg.get(key);
+      if (!g.appNameHint && appNameHint) g.appNameHint = appNameHint;
+      return g;
+    };
+
+    const addSourceOnce = (group, fileMeta) => {
+      if (!group.sources.some((s) => s.path === fileMeta.path)) {
+        group.sources.push({
+          source: fileMeta.source,
+          name: fileMeta.name,
+          path: fileMeta.path,
+          bytes: fileMeta.bytes,
+          mtime: fileMeta.mtime,
+        });
+      }
+    };
+
+    for (const file of files) {
+      if (!file || !file.content_b64) continue;
+      let doc;
+      try {
+        doc = JSON.parse(base64ToUtf8(file.content_b64));
+      } catch (_) {
+        continue;
+      }
+      if (!doc || typeof doc !== 'object') continue;
+
+      // Format 1: protohub.contract.draft.v1 output from tools/distill_ndjson.py
+      if (Array.isArray(doc.apps)) {
+        for (const app of doc.apps) {
+          if (!app || typeof app !== 'object') continue;
+          const pkg = app.package_name || app.package || file.name.replace(/\.json$/i, '');
+          const group = ensureGroup(pkg, app.app_name || '');
+          addSourceOnce(group, file);
+
+          const endpointByKey = new Map();
+          if (Array.isArray(app.endpoints)) {
+            for (const ep of app.endpoints) {
+              if (ep && ep.endpoint_key) endpointByKey.set(ep.endpoint_key, ep);
+            }
+          }
+
+          const rawTools = Array.isArray(app.draft_tools)
+            ? app.draft_tools
+            : (Array.isArray(app.tools) ? app.tools : []);
+          for (const t of rawTools) {
+            if (!t || typeof t !== 'object') continue;
+            const ep = t.endpoint_key ? endpointByKey.get(t.endpoint_key) : null;
+            group.tools.push({
+              name: t.name || t.tool_name || 'unnamed_tool',
+              description: t.description || '',
+              packageName: pkg,
+              method: t.method || (ep && ep.method) || '',
+              stack: t.stack || (ep && ep.stack) || '',
+              endpointKey: t.endpoint_key || (ep && ep.endpoint_key) || '',
+              observedPages: (ep && ep.observed_pages) || t.observed_pages || [],
+              parameters: (ep && ep.parameters) || t.parameters || [],
+              inputSchema: t.input_schema || null,
+              outputSchema: t.output_schema || (ep && ep.response_schema) || null,
+              errorVariants: (ep && ep.error_variants) || t.error_variants || [],
+              sourcePath: file.path,
+              sourceName: file.name,
+              rawContract: t,
+            });
+          }
+        }
+        continue;
+      }
+
+      // Format 2: Simplified per-app tool JSON { package/package_name, app_name?, tools/draft_tools: [...] }
+      const pkg = doc.package_name || doc.package || file.name.replace(/\.json$/i, '');
+      const rawTools = Array.isArray(doc.tools)
+        ? doc.tools
+        : (Array.isArray(doc.draft_tools) ? doc.draft_tools : []);
+      if (rawTools.length > 0) {
+        const group = ensureGroup(pkg, doc.app_name || doc.appLabel || '');
+        addSourceOnce(group, file);
+        for (const t of rawTools) {
+          if (!t || typeof t !== 'object') continue;
+          group.tools.push({
+            name: t.name || t.tool_name || 'unnamed_tool',
+            description: t.description || '',
+            packageName: pkg,
+            method: t.method || '',
+            stack: t.stack || '',
+            endpointKey: t.endpoint_key || t.endpoint || '',
+            observedPages: t.observed_pages || [],
+            parameters: t.parameters || [],
+            inputSchema: t.input_schema || null,
+            outputSchema: t.output_schema || t.response_schema || null,
+            errorVariants: t.error_variants || [],
+            sourcePath: file.path,
+            sourceName: file.name,
+            rawContract: t,
+          });
+        }
+      }
+    }
+
+    return Array.from(byPkg.values()).sort((a, b) => {
+      if (b.tools.length !== a.tools.length) return b.tools.length - a.tools.length;
+      return a.packageName.localeCompare(b.packageName);
+    });
+  }
+
+  // ---------------- Demo Mode (Standalone Browser Preview) ----------------
 
   function initDemoStore() {
     const nowSec = Math.floor(Date.now() / 1000);
@@ -466,10 +747,112 @@
       },
     ];
 
+    const demoShopContract = {
+      schema_version: 'protohub.contract.draft.v1',
+      apps: [
+        {
+          package_name: 'com.example.shop',
+          endpoints: [
+            {
+              endpoint_key: 'GET api.shop.example.com/v1/items/{id}',
+              method: 'GET',
+              stack: 'okhttp',
+              observed_pages: ['com.example.shop.ui.ItemDetailActivity'],
+              parameters: [
+                { name: 'page', in: 'query', role: 'required', types: ['integer'], pagination_candidate: true },
+                { name: 'sort', in: 'query', role: 'optional', types: ['string'], enum_candidates: ['hot', 'new'] },
+              ],
+              response_schema: {
+                type: 'object',
+                properties: {
+                  code: { type: 'integer' },
+                  data: { type: 'object', properties: { id: { type: 'integer' }, title: { type: 'string' }, price: { type: 'number' } } },
+                },
+              },
+              error_variants: [],
+            },
+            {
+              endpoint_key: 'MTOP mtop.inner/mtop.shop.cart.query/2.0',
+              method: 'MTOP',
+              stack: 'mtop',
+              observed_pages: ['com.example.shop.ui.CartActivity'],
+              parameters: [
+                { name: 'cartFrom', in: 'body', role: 'required', types: ['string'] },
+                { name: 'pageSize', in: 'body', role: 'optional', types: ['integer'], pagination_candidate: true },
+              ],
+              response_schema: { type: 'object', properties: { ret: { type: 'array' }, data: { type: 'object' } } },
+              error_variants: [{ status_code: 429, response_schema: { type: 'object', properties: { retry_after: { type: 'integer' } } } }],
+            },
+          ],
+          draft_tools: [
+            {
+              name: 'shop_get_v1_items_id',
+              description: '查询商品详情与实时库存价格',
+              method: 'GET',
+              stack: 'okhttp',
+              endpoint_key: 'GET api.shop.example.com/v1/items/{id}',
+              input_schema: {
+                type: 'object',
+                properties: { page: { type: 'integer' }, sort: { type: 'string', enum: ['hot', 'new'] } },
+                required: ['page'],
+              },
+            },
+            {
+              name: 'shop_mtop_cart_query',
+              description: '拉取当前账号购物车条目列表',
+              method: 'MTOP',
+              stack: 'mtop',
+              endpoint_key: 'MTOP mtop.inner/mtop.shop.cart.query/2.0',
+              input_schema: {
+                type: 'object',
+                properties: { cartFrom: { type: 'string' }, pageSize: { type: 'integer' } },
+                required: ['cartFrom'],
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const demoReaderTools = {
+      package: 'com.demo.reader',
+      app_name: '阅读器 Demo',
+      tools: [
+        {
+          name: 'reader_search_books',
+          description: '按关键词搜索书架与公开目录',
+          method: 'GET',
+          stack: 'okhttp',
+          endpoint_key: 'GET api.reader.demo/v1/books/search',
+          observed_pages: ['com.demo.reader.SearchActivity'],
+          input_schema: {
+            type: 'object',
+            properties: { q: { type: 'string' }, limit: { type: 'integer' } },
+            required: ['q'],
+          },
+          output_schema: {
+            type: 'object',
+            properties: { items: { type: 'array' }, total: { type: 'integer' } },
+          },
+        },
+      ],
+    };
+
+    const shopJsonStr = JSON.stringify(demoShopContract);
+    const readerJsonStr = JSON.stringify(demoReaderTools);
+
     state.demoStore = {
       scopeRaw: '# ProtoHub Zygisk Target Process Scope Whitelist\ncom.example.shop\ncom.example.shop:worker\ncom.demo.reader\n',
       userPackages: ['com.example.shop', 'com.demo.reader', 'com.demo.music', 'com.demo.weather'],
       systemPackages: ['com.android.settings', 'com.android.vending'],
+      pkgMeta: {
+        'com.example.shop': { packageName: 'com.example.shop', appLabel: '示例商城', versionName: '9.2.1', isSystem: false },
+        'com.demo.reader': { packageName: 'com.demo.reader', appLabel: '阅读器 Demo', versionName: '4.1.0', isSystem: false },
+        'com.demo.music': { packageName: 'com.demo.music', appLabel: '云音乐 Demo', versionName: '6.8.3', isSystem: false },
+        'com.demo.weather': { packageName: 'com.demo.weather', appLabel: '天气助手', versionName: '2.4.0', isSystem: false },
+        'com.android.settings': { packageName: 'com.android.settings', appLabel: '设置', versionName: '17', isSystem: true },
+        'com.android.vending': { packageName: 'com.android.vending', appLabel: '应用商店', versionName: '44.2', isSystem: true },
+      },
       runningPids: { 'com.example.shop': 14208, 'com.example.shop:worker': 14291, 'com.demo.music': 9821 },
       captures: {
         'com.example.shop': {
@@ -487,6 +870,24 @@
           lines: [],
         },
       },
+      toolFiles: [
+        {
+          source: 'module',
+          name: 'com.example.shop.json',
+          path: '/data/adb/modules/protohub_zygisk/tools/com.example.shop.json',
+          bytes: utf8ByteLength(shopJsonStr),
+          mtime: nowSec - 120,
+          content_b64: utf8ToBase64(shopJsonStr),
+        },
+        {
+          source: 'download',
+          name: 'com.demo.reader.json',
+          path: '/sdcard/Download/ProtoHubTools/com.demo.reader.json',
+          bytes: utf8ByteLength(readerJsonStr),
+          mtime: nowSec - 300,
+          content_b64: utf8ToBase64(readerJsonStr),
+        },
+      ],
     };
   }
 
@@ -518,8 +919,8 @@
           state: 'active',
           staged_update: false,
         },
-        zygisk: { implementation: 'Zygisk Next', version: 'v1.2.8', active: true },
-        dex: { exists: true, bytes: 148256, sha256_12: '9a4f31c8b20e' },
+        zygisk: { implementation: 'Zygisk Next', version: 'v1.5.2', active: true },
+        dex: { exists: true, bytes: 156420, sha256_12: '9a4f31c8b20e' },
         scope: {
           valid: parsed.valid,
           count: parsed.entries.length,
@@ -649,6 +1050,22 @@
       return Promise.resolve({ ok: true, package: pkg, deleted_files: deleted });
     }
 
+    if (cmd === 'tools') {
+      return Promise.resolve({
+        ok: true,
+        storage_dirs: ['/data/adb/modules/protohub_zygisk/tools', '/sdcard/Download/ProtoHubTools'],
+        agent_command: 'PROTOHUB_RAW_JSON=1 sh /data/adb/modules/protohub_zygisk/webui.sh tools',
+        files: store.toolFiles.slice(),
+      });
+    }
+
+    if (cmd === 'tool-delete') {
+      const src = args[1];
+      const fname = args[2];
+      store.toolFiles = store.toolFiles.filter((f) => !(f.source === src && f.name === fname));
+      return Promise.resolve({ ok: true, source: src, name: fname, deleted: true });
+    }
+
     if (cmd === 'logs') {
       return Promise.resolve({
         ok: true,
@@ -656,16 +1073,16 @@
         diagnostics: [
           'ProtoHub Zygisk Runtime',
           'Active version  v0.2.0',
-          'Active DEX  148256 bytes',
+          'Active DEX  156420 bytes',
           'Configured process entries  ' + parsed.entries.length,
           '  com.example.shop  pid=14208  resident_so_maps=0',
         ].join('\n'),
         logcat: [
-          '12-13 16:40:01.102 I/ProtoHubZygisk(14208): Java runtime handed off for com.example.shop (memfd unmapped, dlclose scheduled)',
-          '12-13 16:40:01.415 I/ProtoHubZygisk(14208): TrafficProbePlugin attached (process=com.example.shop, initialProbesAttached=2, liveClients=2)',
-          '12-13 16:40:01.418 D/ProtoHubZygisk(14208): OkHttpNetworkProbe attached to okhttp3.OkHttpClient@3a8f91',
-          '12-13 16:40:01.422 D/ProtoHubZygisk(14208): MtopNetworkProbe attached to mtopsdk.mtop.intf.Mtop@71bc04',
-          '12-13 16:41:12.804 W/ProtoHubZygisk(14208): RotatingNdjsonWriter rotated active shard capture-1735689601200-0001.jsonl',
+          '12-14 02:10:01.102 I/ProtoHubZygisk(14208): preAppSpecialize matched com.example.shop (dex=156420 bytes, transport=sealed-memfd)',
+          '12-14 02:10:01.148 I/ProtoHubZygisk(14208): Java runtime handed off for com.example.shop (memfd unmapped, dlclose scheduled)',
+          '12-14 02:10:01.415 I/ProtoHubZygisk(14208): TrafficProbePlugin attached (process=com.example.shop, initialProbesAttached=2, liveClients=2)',
+          '12-14 02:10:01.418 D/ProtoHubZygisk(14208): OkHttpNetworkProbe attached to okhttp3.OkHttpClient (field=interceptors, totalInterceptors=3)',
+          '12-14 02:11:12.804 W/ProtoHubZygisk(14208): RotatingNdjsonWriter rotated active shard capture-1735689601200-0001.jsonl',
         ].join('\n'),
       });
     }
@@ -723,7 +1140,11 @@
         return;
       }
 
+      await resolvePackagesMetadata(procs.map((p) => p.package));
+
       listEl.innerHTML = procs.map((p) => {
+        const displayName = getAppDisplayName(p.package);
+        const hasDistinctName = displayName && displayName !== p.package;
         const runningBadge = p.running
           ? '<span class="chip chip-ok">PID ' + escapeHtml(p.pid) + '</span>'
           : '<span class="chip chip-muted">未运行</span>';
@@ -734,8 +1155,10 @@
           : '';
         return (
           '<div class="row-card">' +
+            renderAppIconHtml(p.package, displayName, true) +
             '<div class="row-main">' +
-              '<div class="row-title mono">' + escapeHtml(p.process) + '</div>' +
+              '<div class="row-title' + (hasDistinctName ? '' : ' mono') + '">' + escapeHtml(hasDistinctName ? displayName : p.process) + '</div>' +
+              (hasDistinctName ? '<div class="row-sub mono">' + escapeHtml(p.process) + '</div>' : '') +
               '<div class="row-meta">' + runningBadge + mapsBadge + '</div>' +
             '</div>' +
             '<div class="row-actions">' +
@@ -758,7 +1181,7 @@
     if (!pkg) return;
     try {
       await execRoot(['restart', pkg]);
-      showToast('已强停 ' + pkg + '，下次打开应用即刻生效');
+      showToast('已强停 ' + getAppDisplayName(pkg) + '，下次打开应用即刻生效');
       loadStatus();
     } catch (e) {
       showToast('强停失败: ' + e.message);
@@ -773,12 +1196,10 @@
       state.rawScopeText = scopeResp.raw || '';
       state.scopeEntries = Array.isArray(scopeResp.entries) ? scopeResp.entries : [];
 
-      // Update raw editor
       const editor = document.getElementById('rawScopeEditor');
       editor.value = state.rawScopeText;
       updateRawScopeValidation();
 
-      // Sync checklist selection with main package entries
       state.pendingAppSelection = new Set(
         state.scopeEntries.filter((e) => e.indexOf(':') === -1)
       );
@@ -800,7 +1221,37 @@
       listEl.innerHTML = '<div class="empty-state">正在读取已安装应用列表...</div>';
       try {
         const resp = await execRoot(['packages', queryFilter]);
-        state.packagesCache[queryFilter] = Array.isArray(resp.packages) ? resp.packages : [];
+        let pkgs = Array.isArray(resp.packages) ? resp.packages : [];
+        // Fallback to native SukiSU/KernelSU listPackages if pm returned empty
+        if (pkgs.length === 0 && !state.demoMode) {
+          const nativeList = getNativeListPackagesProvider();
+          if (nativeList) {
+            try {
+              const raw = await nativeList(queryFilter);
+              const names = parsePackagesInfoResponse(raw).filter((x) => typeof x === 'string');
+              const exactSet = new Set(state.scopeEntries.filter((e) => e.indexOf(':') === -1));
+              const subSet = new Set(state.scopeEntries.filter((e) => e.indexOf(':') !== -1).map((e) => e.split(':')[0]));
+              pkgs = names.sort().map((pkg) => ({
+                package: pkg,
+                in_scope: exactSet.has(pkg),
+                has_subprocesses: subSet.has(pkg),
+                running: false,
+                pid: 0,
+              }));
+            } catch (_) {
+            }
+          }
+        }
+        state.packagesCache[queryFilter] = pkgs;
+        state.pkgDisplayLimit = PKG_PAGE_SIZE;
+        // Render immediately, then enrich with native app labels asynchronously
+        renderPackagesList();
+        const pkgNames = pkgs.map((p) => p.package);
+        const enriched = await resolvePackagesMetadata(pkgNames);
+        if (enriched && state.activeTab === 'scope' && state.scopeMode === 'apps') {
+          renderPackagesList();
+        }
+        return;
       } catch (e) {
         listEl.innerHTML = '<div class="empty-state">读取应用列表失败: ' + escapeHtml(e.message) + '</div>';
         return;
@@ -814,7 +1265,6 @@
     const allItems = state.packagesCache[queryFilter] || [];
     const kw = state.pkgSearch.trim().toLowerCase();
 
-    // Also include enabled packages not present in current pm filter when viewing "enabled"
     const byPkg = new Map();
     for (const item of allItems) {
       byPkg.set(item.package, item);
@@ -842,8 +1292,12 @@
         if (state.pkgFilter === 'enabled' && !state.pendingAppSelection.has(item.package) && !item.has_subprocesses) {
           return false;
         }
-        if (kw && item.package.toLowerCase().indexOf(kw) === -1) {
-          return false;
+        if (kw) {
+          const label = getAppDisplayName(item.package).toLowerCase();
+          const pkgLower = item.package.toLowerCase();
+          if (pkgLower.indexOf(kw) === -1 && label.indexOf(kw) === -1) {
+            return false;
+          }
         }
         return true;
       })
@@ -851,37 +1305,61 @@
         const aSel = state.pendingAppSelection.has(a.package) ? 1 : 0;
         const bSel = state.pendingAppSelection.has(b.package) ? 1 : 0;
         if (aSel !== bSel) return bSel - aSel;
-        return a.package.localeCompare(b.package);
+        const aName = getAppDisplayName(a.package);
+        const bName = getAppDisplayName(b.package);
+        return aName.localeCompare(bName, 'zh-CN');
       });
 
     const subCount = state.scopeEntries.filter((e) => e.indexOf(':') !== -1).length;
     document.getElementById('scopeAppsSummary').textContent =
-      '已选 ' + state.pendingAppSelection.size + ' 个主进程' + (subCount > 0 ? ' + ' + subCount + ' 个子进程' : '') + ' · 显示 ' + filtered.length + ' 项';
+      '已选 ' + state.pendingAppSelection.size + ' 个主进程' + (subCount > 0 ? ' + ' + subCount + ' 个子进程' : '') + ' · 共 ' + filtered.length + ' 项';
 
     const listEl = document.getElementById('packageList');
+    const loadMoreWrap = document.getElementById('pkgLoadMoreWrap');
+    const loadMoreBtn = document.getElementById('btnPkgLoadMore');
+
     if (filtered.length === 0) {
       listEl.innerHTML = '<div class="empty-state">没有匹配的应用</div>';
+      loadMoreWrap.classList.add('hidden');
       return;
     }
 
-    listEl.innerHTML = filtered.map((item) => {
+    const visible = filtered.slice(0, state.pkgDisplayLimit);
+    listEl.innerHTML = visible.map((item) => {
       const checked = state.pendingAppSelection.has(item.package);
+      const meta = getAppMeta(item.package);
+      const label = (meta && meta.appLabel) ? meta.appLabel : '';
       const chips = [];
       if (item.running) chips.push('<span class="chip chip-ok">运行中 PID ' + escapeHtml(item.pid) + '</span>');
-      if (item.has_subprocesses) chips.push('<span class="chip chip-primary">含 :suffix 配置</span>');
+      if (item.has_subprocesses) chips.push('<span class="chip chip-primary">含 :suffix</span>');
+      if (meta && meta.versionName) chips.push('<span class="chip chip-muted mono">v' + escapeHtml(meta.versionName) + '</span>');
+
+      const titleHtml = label
+        ? '<div class="row-title">' + escapeHtml(label) + '</div><div class="row-sub mono">' + escapeHtml(item.package) + '</div>'
+        : '<div class="row-title mono">' + escapeHtml(item.package) + '</div>';
+
       return (
         '<div class="row-card">' +
+          renderAppIconHtml(item.package, label, false) +
           '<div class="row-main">' +
-            '<div class="row-title mono">' + escapeHtml(item.package) + '</div>' +
+            titleHtml +
             (chips.length ? '<div class="row-meta">' + chips.join('') + '</div>' : '') +
           '</div>' +
-          '<label class="switch" aria-label="启用 ' + escapeHtml(item.package) + '">' +
+          '<label class="switch" aria-label="启用 ' + escapeHtml(label || item.package) + '">' +
             '<input type="checkbox" data-toggle-pkg="' + escapeHtml(item.package) + '"' + (checked ? ' checked' : '') + '>' +
             '<span class="switch-track"></span>' +
           '</label>' +
         '</div>'
       );
     }).join('');
+
+    const remaining = filtered.length - visible.length;
+    if (remaining > 0) {
+      loadMoreWrap.classList.remove('hidden');
+      loadMoreBtn.textContent = '加载更多（剩余 ' + remaining + ' 项）';
+    } else {
+      loadMoreWrap.classList.add('hidden');
+    }
   }
 
   function updateRawScopeValidation() {
@@ -924,7 +1402,6 @@
       state.pendingAppSelection = new Set(state.scopeEntries.filter((e) => e.indexOf(':') === -1));
       document.getElementById('rawScopeEditor').value = newText;
       updateRawScopeValidation();
-      // Invalidate package cache flags
       state.packagesCache.user = null;
       state.packagesCache.all = null;
       if (alertEl) {
@@ -960,7 +1437,11 @@
         return;
       }
 
+      await resolvePackagesMetadata(apps.map((a) => a.package));
+
       listEl.innerHTML = apps.map((app) => {
+        const displayName = getAppDisplayName(app.package);
+        const hasLabel = displayName && displayName !== app.package;
         const hasShards = app.shards > 0;
         const badge = hasShards
           ? '<span class="chip chip-ok">' + app.shards + ' 个分片 · ' + formatBytes(app.total_bytes) + '</span>'
@@ -968,8 +1449,10 @@
         return (
           '<div class="capture-app-card">' +
             '<div class="capture-app-top" data-inspect-pkg="' + escapeHtml(app.package) + '">' +
+              renderAppIconHtml(app.package, displayName, true) +
               '<div class="row-main">' +
-                '<div class="row-title mono">' + escapeHtml(app.package) + '</div>' +
+                '<div class="row-title' + (hasLabel ? '' : ' mono') + '">' + escapeHtml(displayName) + '</div>' +
+                (hasLabel ? '<div class="row-sub mono">' + escapeHtml(app.package) + '</div>' : '') +
                 '<div class="row-meta">' +
                   badge +
                   (app.latest_mtime ? '<span>更新: ' + escapeHtml(formatEpoch(app.latest_mtime)) + '</span>' : '') +
@@ -995,7 +1478,7 @@
     const listEl = document.getElementById('captureRecordsList');
     state.selectedCapturePkg = pkg;
     card.classList.remove('hidden');
-    document.getElementById('captureRecordsPkg').textContent = pkg;
+    document.getElementById('captureRecordsPkg').textContent = getAppDisplayName(pkg) + ' (' + pkg + ')';
     document.getElementById('captureRecordsShard').textContent = '正在读取最新分片...';
     listEl.innerHTML = '<div class="empty-state">加载中...</div>';
 
@@ -1009,7 +1492,6 @@
         return;
       }
 
-      // Show newest records first
       const parsedRecords = lines.slice().reverse().map((rawLine) => {
         try {
           return { ok: true, raw: rawLine, data: JSON.parse(rawLine) };
@@ -1148,26 +1630,226 @@
   }
 
   function promptClearCaptures(pkg) {
-    document.getElementById('confirmModalTitle').textContent = '清空捕获分片';
-    document.getElementById('confirmModalDesc').textContent =
-      '确认删除 ' + pkg + ' 在外部与内部私有目录下的全部 capture-*.jsonl 分片文件？此操作不可恢复。';
-    state.confirmCallback = async () => {
-      try {
-        const resp = await execRoot(['capture-clear', pkg]);
-        showToast('已清空 ' + resp.deleted_files + ' 个分片');
-        if (state.selectedCapturePkg === pkg) {
-          document.getElementById('captureRecordsCard').classList.add('hidden');
-          state.selectedCapturePkg = '';
+    openConfirmDialog(
+      '清空捕获分片',
+      '确认删除 ' + getAppDisplayName(pkg) + ' (' + pkg + ') 在外部与内部私有目录下的全部 capture-*.jsonl 分片文件？此操作不可恢复。',
+      '确认清空',
+      async () => {
+        try {
+          const resp = await execRoot(['capture-clear', pkg]);
+          showToast('已清空 ' + resp.deleted_files + ' 个分片');
+          if (state.selectedCapturePkg === pkg) {
+            document.getElementById('captureRecordsCard').classList.add('hidden');
+            state.selectedCapturePkg = '';
+          }
+          loadCaptures();
+        } catch (e) {
+          showToast('清空失败: ' + e.message);
         }
-        loadCaptures();
-      } catch (e) {
-        showToast('清空失败: ' + e.message);
       }
-    };
-    document.getElementById('confirmModal').classList.remove('hidden');
+    );
   }
 
-  // ---------------- Tab 4: Logs ----------------
+  // ---------------- Tab 4: Tools (Per-App Protocol Tool Registry) ----------------
+
+  async function loadTools() {
+    const listEl = document.getElementById('toolsGroupList');
+    listEl.innerHTML = '<div class="empty-state">正在扫描协议工具契约...</div>';
+    try {
+      const resp = await execRoot(['tools']);
+      state.toolsStorageDirs = Array.isArray(resp.storage_dirs) ? resp.storage_dirs : state.toolsStorageDirs;
+      state.toolsAgentCommand = resp.agent_command || state.toolsAgentCommand;
+      state.toolsFiles = Array.isArray(resp.files) ? resp.files : [];
+      state.toolsAppGroups = parseToolFilesIntoAppGroups(state.toolsFiles);
+
+      document.getElementById('toolsStorageDirs').textContent = state.toolsStorageDirs.join('\n');
+
+      const pkgs = state.toolsAppGroups.map((g) => g.packageName);
+      await resolvePackagesMetadata(pkgs);
+
+      renderToolsView();
+    } catch (e) {
+      listEl.innerHTML = '<div class="empty-state">扫描工具契约失败: ' + escapeHtml(e.message) + '</div>';
+    }
+  }
+
+  function renderToolsView() {
+    const groups = state.toolsAppGroups;
+    const totalTools = groups.reduce((acc, g) => acc + g.tools.length, 0);
+    document.getElementById('tAppCount').textContent = String(groups.length);
+    document.getElementById('tToolCount').textContent = String(totalTools);
+    document.getElementById('tFileCount').textContent = String(state.toolsFiles.length);
+
+    // Ensure selected filter still exists
+    if (state.toolsFilterApp !== 'ALL' && !groups.some((g) => g.packageName === state.toolsFilterApp)) {
+      state.toolsFilterApp = 'ALL';
+    }
+
+    const chipsEl = document.getElementById('toolsAppFilterChips');
+    chipsEl.innerHTML =
+      '<button type="button" class="filter-chip' + (state.toolsFilterApp === 'ALL' ? ' active' : '') + '" data-tool-app="ALL">全部应用 (' + groups.length + ')</button>' +
+      groups.map((g) => {
+        const name = getAppDisplayName(g.packageName, g.appNameHint);
+        const active = state.toolsFilterApp === g.packageName ? ' active' : '';
+        return '<button type="button" class="filter-chip' + active + '" data-tool-app="' + escapeHtml(g.packageName) + '">' + escapeHtml(name) + ' (' + g.tools.length + ')</button>';
+      }).join('');
+
+    const listEl = document.getElementById('toolsGroupList');
+    if (groups.length === 0) {
+      listEl.innerHTML =
+        '<div class="empty-guide">' +
+          '<strong>尚未发现已沉淀的协议工具契约</strong>' +
+          '<div>1. 在「捕获」页将目标应用的 <code>capture-*.jsonl</code> 导出至 Download；</div>' +
+          '<div>2. 运行离线蒸馏脚本：<code>python3 tools/distill_ndjson.py ./captures -o ./&lt;pkg&gt;.json</code>；</div>' +
+          '<div>3. 将生成的契约 JSON 放入 <code>' + escapeHtml(state.toolsStorageDirs[1] || '/sdcard/Download/ProtoHubTools') + '</code> 或 <code>' + escapeHtml(state.toolsStorageDirs[0] || '/data/adb/modules/protohub_zygisk/tools') + '</code>，刷新即可按应用展示并供外部 Agent 读取。</div>' +
+        '</div>';
+      return;
+    }
+
+    const kw = state.toolsSearch.trim().toLowerCase();
+    const renderedCards = [];
+
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi];
+      if (state.toolsFilterApp !== 'ALL' && g.packageName !== state.toolsFilterApp) continue;
+
+      const displayName = getAppDisplayName(g.packageName, g.appNameHint);
+      const hasLabel = displayName && displayName !== g.packageName;
+
+      const matchedTools = [];
+      for (let ti = 0; ti < g.tools.length; ti++) {
+        const t = g.tools[ti];
+        if (kw) {
+          const hay = (
+            t.name + ' ' + t.description + ' ' + t.endpointKey + ' ' +
+            t.method + ' ' + t.stack + ' ' + g.packageName + ' ' + displayName
+          ).toLowerCase();
+          if (hay.indexOf(kw) === -1) continue;
+        }
+        matchedTools.push({ tool: t, ti });
+      }
+      if (matchedTools.length === 0) continue;
+
+      const toolsHtml = matchedTools.map(({ tool, ti }) => {
+        const paramCount = tool.inputSchema && tool.inputSchema.properties
+          ? Object.keys(tool.inputSchema.properties).length
+          : (Array.isArray(tool.parameters) ? tool.parameters.length : 0);
+        return (
+          '<div class="tool-item" data-tool-gi="' + gi + '" data-tool-ti="' + ti + '">' +
+            '<div class="record-top">' +
+              (tool.method ? '<span class="chip chip-primary mono">' + escapeHtml(tool.method) + '</span>' : '') +
+              (tool.stack ? '<span class="chip chip-muted mono">' + escapeHtml(tool.stack) + '</span>' : '') +
+              '<span class="chip chip-ok">' + paramCount + ' 参数</span>' +
+            '</div>' +
+            '<div class="record-path mono">' + escapeHtml(tool.name) + '</div>' +
+            (tool.endpointKey ? '<div class="card-sub mono">' + escapeHtml(tool.endpointKey) + '</div>' : '') +
+            (tool.description ? '<div class="record-meta">' + escapeHtml(tool.description) + '</div>' : '') +
+          '</div>'
+        );
+      }).join('');
+
+      const sourcesHtml = g.sources.map((src) => (
+        '<div class="tool-source-row">' +
+          '<span class="mono" style="word-break:break-all">' + escapeHtml(src.path) + ' (' + formatBytes(src.bytes) + ')</span>' +
+          '<button type="button" class="btn btn-danger-tonal btn-sm" data-del-tool-src="' + escapeHtml(src.source) + '" data-del-tool-name="' + escapeHtml(src.name) + '">移除文件</button>' +
+        '</div>'
+      )).join('');
+
+      renderedCards.push(
+        '<div class="tool-app-card">' +
+          '<div class="tool-app-head">' +
+            renderAppIconHtml(g.packageName, displayName, true) +
+            '<div class="row-main">' +
+              '<div class="row-title' + (hasLabel ? '' : ' mono') + '">' + escapeHtml(displayName) + '</div>' +
+              (hasLabel ? '<div class="row-sub mono">' + escapeHtml(g.packageName) + '</div>' : '') +
+            '</div>' +
+            '<span class="badge badge-primary">' + matchedTools.length + ' 个工具</span>' +
+          '</div>' +
+          '<div class="list-stack">' + toolsHtml + '</div>' +
+          sourcesHtml +
+        '</div>'
+      );
+    }
+
+    listEl.innerHTML = renderedCards.length > 0
+      ? renderedCards.join('')
+      : '<div class="empty-state">当前筛选条件下无匹配的协议工具</div>';
+  }
+
+  function openToolModal(tool) {
+    state.modalTool = tool;
+    const displayName = getAppDisplayName(tool.packageName);
+    document.getElementById('toolModalTitle').textContent = tool.name;
+    document.getElementById('toolModalSub').textContent =
+      displayName + ' (' + tool.packageName + ')' + (tool.endpointKey ? ' · ' + tool.endpointKey : '');
+
+    const sections = [];
+    const summary = [
+      'Tool Name: ' + tool.name,
+      'App: ' + displayName + ' (' + tool.packageName + ')',
+      'Method / Stack: ' + (tool.method || '--') + ' / ' + (tool.stack || '--'),
+      'Endpoint Key: ' + (tool.endpointKey || '--'),
+      'Source File: ' + (tool.sourcePath || '--'),
+    ];
+    if (tool.description) summary.push('Description: ' + tool.description);
+    if (Array.isArray(tool.observedPages) && tool.observedPages.length > 0) {
+      summary.push('Observed Pages: ' + tool.observedPages.join(', '));
+    }
+    sections.push({ title: '工具元信息', content: summary.join('\n') });
+
+    if (Array.isArray(tool.parameters) && tool.parameters.length > 0) {
+      const paramLines = tool.parameters.map((p) => {
+        const flags = [];
+        if (p.in) flags.push('in=' + p.in);
+        if (p.role) flags.push(p.role);
+        if (Array.isArray(p.types) && p.types.length) flags.push(p.types.join('|'));
+        if (p.pagination_candidate) flags.push('pagination');
+        if (Array.isArray(p.enum_candidates) && p.enum_candidates.length) {
+          flags.push('enum=[' + p.enum_candidates.join(',') + ']');
+        }
+        return '- ' + p.name + ' (' + flags.join(', ') + ')';
+      });
+      sections.push({ title: '参数明细', content: paramLines.join('\n') });
+    }
+
+    if (tool.inputSchema) {
+      sections.push({ title: '输入 Schema (input_schema)', content: JSON.stringify(tool.inputSchema, null, 2) });
+    }
+    if (tool.outputSchema) {
+      sections.push({ title: '响应 Schema (output_schema)', content: JSON.stringify(tool.outputSchema, null, 2) });
+    }
+    if (Array.isArray(tool.errorVariants) && tool.errorVariants.length > 0) {
+      sections.push({ title: '错误响应变体 (error_variants)', content: JSON.stringify(tool.errorVariants, null, 2) });
+    }
+
+    document.getElementById('toolModalBody').innerHTML = sections.map((sec) => (
+      '<div>' +
+        '<div class="detail-section-title">' + escapeHtml(sec.title) + '</div>' +
+        '<pre class="detail-pre">' + escapeHtml(sec.content) + '</pre>' +
+      '</div>'
+    )).join('');
+
+    document.getElementById('toolModal').classList.remove('hidden');
+  }
+
+  function promptDeleteToolFile(source, name) {
+    openConfirmDialog(
+      '移除协议工具文件',
+      '确认删除 ' + name + '？删除后外部 Agent 将不再读取该契约文件。',
+      '确认删除',
+      async () => {
+        try {
+          await execRoot(['tool-delete', source, name]);
+          showToast('已移除 ' + name);
+          loadTools();
+        } catch (e) {
+          showToast('移除失败: ' + e.message);
+        }
+      }
+    );
+  }
+
+  // ---------------- Tab 5: Logs ----------------
 
   async function loadLogs() {
     const diagEl = document.getElementById('diagOutput');
@@ -1188,7 +1870,6 @@
 
   function matchesLogLevel(line, level) {
     if (level === 'ALL') return true;
-    // Matches Android logcat brief/threadtime formats: "I/ProtoHubZygisk", " 1234 5678 I ProtoHubZygisk"
     const re = new RegExp('(?:^|\\s)' + level + '(?:/|\\s+)ProtoHubZygisk|\\s' + level + '\\s');
     return re.test(line);
   }
@@ -1210,7 +1891,15 @@
     logEl.textContent = lines.length > 0 ? lines.join('\n') : '(当前筛选条件下无匹配日志)';
   }
 
-  // ---------------- Navigation & Event Wiring ----------------
+  // ---------------- Dialog & Navigation Wiring ----------------
+
+  function openConfirmDialog(title, desc, okText, onConfirm) {
+    document.getElementById('confirmModalTitle').textContent = title;
+    document.getElementById('confirmModalDesc').textContent = desc;
+    document.getElementById('btnConfirmOk').textContent = okText || '确认';
+    state.confirmCallback = onConfirm;
+    document.getElementById('confirmModal').classList.remove('hidden');
+  }
 
   function switchTab(tabName) {
     state.activeTab = tabName;
@@ -1220,6 +1909,8 @@
     document.querySelectorAll('.nav-item').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tabTarget === tabName);
     });
+    const main = document.getElementById('mainContent');
+    if (main) main.scrollTop = 0;
     refreshActiveTab(false);
   }
 
@@ -1228,6 +1919,7 @@
     if (state.activeTab === 'status') loadStatus();
     else if (state.activeTab === 'scope') loadScopeData(Boolean(force));
     else if (state.activeTab === 'captures') loadCaptures();
+    else if (state.activeTab === 'tools') loadTools();
     else if (state.activeTab === 'logs') loadLogs();
   }
 
@@ -1254,6 +1946,20 @@
   }
 
   function bindEvents() {
+    // Capture-phase listeners for lazy ksu://icon/<pkg> loading (zero inline handlers)
+    document.addEventListener('load', (ev) => {
+      const target = ev.target;
+      if (target && target.classList && target.classList.contains('app-icon-img')) {
+        target.classList.add('loaded');
+      }
+    }, true);
+    document.addEventListener('error', (ev) => {
+      const target = ev.target;
+      if (target && target.classList && target.classList.contains('app-icon-img')) {
+        target.remove();
+      }
+    }, true);
+
     // Bottom nav tabs
     document.querySelectorAll('.nav-item').forEach((btn) => {
       btn.addEventListener('click', () => switchTab(btn.dataset.tabTarget));
@@ -1268,6 +1974,7 @@
       state.demoMode = !state.demoMode;
       state.packagesCache.user = null;
       state.packagesCache.all = null;
+      state.pkgMetaMap.clear();
       updateEnvBanner();
       if (state.demoMode) {
         initDemoStore();
@@ -1308,9 +2015,10 @@
       });
     });
 
-    // Package search & filter chips
+    // Package search, filter chips & incremental load-more
     document.getElementById('pkgSearchInput').addEventListener('input', (ev) => {
       state.pkgSearch = ev.target.value;
+      state.pkgDisplayLimit = PKG_PAGE_SIZE;
       renderPackagesList();
     });
 
@@ -1318,10 +2026,16 @@
       const chip = ev.target.closest('[data-pkg-filter]');
       if (!chip) return;
       state.pkgFilter = chip.dataset.pkgFilter;
+      state.pkgDisplayLimit = PKG_PAGE_SIZE;
       document.querySelectorAll('#pkgFilterChips .filter-chip').forEach((c) => {
         c.classList.toggle('active', c === chip);
       });
       loadPackagesList(false);
+    });
+
+    document.getElementById('btnPkgLoadMore').addEventListener('click', () => {
+      state.pkgDisplayLimit += PKG_PAGE_SIZE;
+      renderPackagesList();
     });
 
     document.getElementById('packageList').addEventListener('change', (ev) => {
@@ -1382,6 +2096,38 @@
       if (entry) openRecordModal(entry);
     });
 
+    // Tools tab
+    document.getElementById('btnRefreshTools').addEventListener('click', () => loadTools());
+    document.getElementById('btnCopyAgentCmd').addEventListener('click', () => {
+      copyText(state.toolsAgentCommand, '已复制外部 Agent 读取命令');
+    });
+    document.getElementById('toolsSearchInput').addEventListener('input', (ev) => {
+      state.toolsSearch = ev.target.value;
+      renderToolsView();
+    });
+    document.getElementById('toolsAppFilterChips').addEventListener('click', (ev) => {
+      const chip = ev.target.closest('[data-tool-app]');
+      if (!chip) return;
+      state.toolsFilterApp = chip.dataset.toolApp;
+      renderToolsView();
+    });
+    document.getElementById('toolsGroupList').addEventListener('click', (ev) => {
+      const delBtn = ev.target.closest('[data-del-tool-src]');
+      if (delBtn) {
+        promptDeleteToolFile(delBtn.dataset.delToolSrc, delBtn.dataset.delToolName);
+        return;
+      }
+      const item = ev.target.closest('[data-tool-gi]');
+      if (item) {
+        const gi = Number(item.dataset.toolGi);
+        const ti = Number(item.dataset.toolTi);
+        const grp = state.toolsAppGroups[gi];
+        if (grp && grp.tools[ti]) {
+          openToolModal(grp.tools[ti]);
+        }
+      }
+    });
+
     // Record detail modal
     document.getElementById('btnCloseRecordModal').addEventListener('click', () => {
       document.getElementById('recordModal').classList.add('hidden');
@@ -1401,6 +2147,26 @@
         ? JSON.stringify(state.modalRecord.data, null, 2)
         : state.modalRecord.raw;
       copyText(text, '已复制完整记录 JSON');
+    });
+
+    // Tool detail modal
+    document.getElementById('btnCloseToolModal').addEventListener('click', () => {
+      document.getElementById('toolModal').classList.add('hidden');
+    });
+    document.getElementById('toolModal').addEventListener('click', (ev) => {
+      if (ev.target.id === 'toolModal') {
+        document.getElementById('toolModal').classList.add('hidden');
+      }
+    });
+    document.getElementById('btnCopyToolContract').addEventListener('click', () => {
+      if (!state.modalTool) return;
+      const payload = {
+        package_name: state.modalTool.packageName,
+        source_path: state.modalTool.sourcePath,
+        tool: state.modalTool.rawContract,
+        output_schema: state.modalTool.outputSchema,
+      };
+      copyText(JSON.stringify(payload, null, 2), '已复制协议工具契约 JSON');
     });
 
     // Confirm modal

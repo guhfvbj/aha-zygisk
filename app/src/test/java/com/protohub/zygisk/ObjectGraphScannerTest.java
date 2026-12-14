@@ -4,7 +4,9 @@ import com.protohub.zygisk.runtime.ObjectGraphScanner;
 
 import org.junit.Test;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -145,5 +147,62 @@ public class ObjectGraphScannerTest {
         assertEquals("completed", result.stopReason);
         assertEquals(1, result.matches.size());
         assertSame(target, result.matches.get(0).value);
+    }
+
+    private static final class StaticHolderNode {
+        @SuppressWarnings("unused")
+        static TargetService STATIC_TARGET;
+    }
+
+    private interface ServiceApi {
+        void ping();
+    }
+
+    @Test
+    public void scansHostPackageStaticFieldsWithinBudgetAndTraversesJdkProxyHandlers() {
+        TargetService staticSvc = new TargetService("static-singleton");
+        TargetService proxySvc = new TargetService("proxy-retrofit");
+        StaticHolderNode.STATIC_TARGET = staticSvc;
+        try {
+            ServiceApi apiProxy = (ServiceApi) Proxy.newProxyInstance(
+                    getClass().getClassLoader(),
+                    new Class<?>[]{ServiceApi.class},
+                    new java.lang.reflect.InvocationHandler() {
+                        @SuppressWarnings("unused")
+                        final TargetService owner = proxySvc;
+
+                        @Override
+                        public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) {
+                            return null;
+                        }
+                    }
+            );
+
+            Node root = new Node("root");
+            root.children.add(new StaticHolderNode());
+            root.payload = apiProxy;
+
+            // Default budget (no static prefixes) finds proxy target but skips static field
+            ObjectGraphScanner.ScanResult withoutStatic = ObjectGraphScanner.scan(
+                    root,
+                    "root",
+                    obj -> obj instanceof TargetService,
+                    new ObjectGraphScanner.ScanBudget(4, 64, 8, 500L)
+            );
+            assertEquals(1, withoutStatic.matches.size());
+            assertSame(proxySvc, withoutStatic.matches.get(0).value);
+
+            // Host-prefix static budget discovers both static singleton and proxy handler target
+            ObjectGraphScanner.ScanResult withStatic = ObjectGraphScanner.scan(
+                    root,
+                    "root",
+                    obj -> obj instanceof TargetService,
+                    new ObjectGraphScanner.ScanBudget(4, 64, 8, 500L)
+                            .withStaticClassPrefixes(Collections.singletonList("com.protohub.zygisk."), 16)
+            );
+            assertEquals(2, withStatic.matches.size());
+        } finally {
+            StaticHolderNode.STATIC_TARGET = null;
+        }
     }
 }

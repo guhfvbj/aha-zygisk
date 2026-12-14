@@ -94,7 +94,7 @@ def _resolve_parts(cur: Any, parts: Sequence[str], idx: int) -> Any:
     return _resolve_parts(cur, parts, idx + 1)
 
 
-def _matches_filter(item: Any, filt: Dict[str, Any]) -> bool:
+def matches_filter(item: Any, filt: Dict[str, Any]) -> bool:
     if not filt:
         return True
     if not isinstance(item, dict):
@@ -108,6 +108,9 @@ def _matches_filter(item: Any, filt: Dict[str, Any]) -> bool:
             if actual != expected:
                 return False
     return True
+
+
+_matches_filter = matches_filter
 
 
 def _extract_field_value(item: Any, spec: Any) -> Any:
@@ -206,7 +209,7 @@ def project_by_paths(
     return out
 
 
-def _set_nested(target: Dict[str, Any], dotted_path: str, value: Any) -> None:
+def set_nested(target: Dict[str, Any], dotted_path: str, value: Any) -> None:
     parts = [p for p in dotted_path.split(".") if p]
     if not parts:
         return
@@ -221,6 +224,9 @@ def _set_nested(target: Dict[str, Any], dotted_path: str, value: Any) -> None:
     last = parts[-1]
     clean_last = last[:-2] if last.endswith("[]") else last
     cur[clean_last] = value
+
+
+_set_nested = set_nested
 
 
 def _render_markdown(
@@ -323,11 +329,10 @@ def format_response(
             "truncated": False,
         }
 
-    max_items = (
-        int(max_items_override)
-        if max_items_override is not None and int(max_items_override) > 0
-        else int(resp_format.get("max_items") or DEFAULT_MAX_ITEMS)
-    )
+    if max_items_override is not None:
+        max_items = max(0, int(max_items_override))
+    else:
+        max_items = int(resp_format.get("max_items") or DEFAULT_MAX_ITEMS)
     max_field_chars = int(resp_format.get("max_field_chars") or DEFAULT_MAX_FIELD_CHARS)
     truncated = False
     projected: Any
@@ -345,7 +350,7 @@ def format_response(
 
         if isinstance(target, list):
             filtered = [x for x in target if _matches_filter(x, filt)]
-            if len(filtered) > max_items:
+            if max_items > 0 and len(filtered) > max_items:
                 truncated = True
                 filtered = filtered[:max_items]
             projected = [

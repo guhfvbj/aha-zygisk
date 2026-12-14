@@ -79,6 +79,7 @@ META_TOOLS: List[Dict[str, Any]] = [
                 "target": {"type": "string", "enum": ["download", "module"], "default": "download"},
                 "tool_name": {"type": "string", "description": "Patch a single existing tool instead of writing a full file"},
                 "response_format": {"type": "object", "description": "Updated response_format object when patching tool_name"},
+                "pagination": {"type": "object", "description": "Updated pagination spec when patching tool_name"},
                 "description": {"type": "string", "description": "Updated description when patching tool_name"},
                 "sync_settled": {"type": "boolean", "default": True},
             },
@@ -127,6 +128,9 @@ META_TOOLS: List[Dict[str, Any]] = [
                 "params": {"type": "object", "default": {}},
                 "mode": {"type": "string", "enum": ["auto", "snapshot", "replay", "bridge", "headless"], "default": "auto"},
                 "keep_alive": {"type": "boolean", "description": "Keep headless process alive after call if woken", "default": False},
+                "pages": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1, "description": "Number of pages to fetch (1..20)"},
+                "concurrency": {"type": "integer", "minimum": 0, "maximum": 12, "default": 0, "description": "Parallel workers for page_parallel (0=auto, max 12)"},
+                "pagination_strategy": {"type": "string", "enum": ["auto", "page_parallel", "cursor_sequential"], "default": "auto"},
                 "format": {"type": "string", "enum": ["auto", "projected", "markdown", "raw"], "default": "auto"},
                 "max_items": {"type": "integer"},
             },
@@ -179,6 +183,32 @@ class ProtoHubMcpServer:
                 {
                     "type": "boolean",
                     "description": "Keep a freshly woken headless process running after this call",
+                },
+            )
+            props.setdefault(
+                "_pages",
+                {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "Fetch up to N pages automatically (default 1, max 20)",
+                },
+            )
+            props.setdefault(
+                "_concurrency",
+                {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 12,
+                    "description": "Parallel workers for page-number pagination (1..12)",
+                },
+            )
+            props.setdefault(
+                "_pagination_strategy",
+                {
+                    "type": "string",
+                    "enum": ["auto", "page_parallel", "cursor_sequential"],
+                    "description": "Optional pagination strategy override",
                 },
             )
             schema: Dict[str, Any] = {"type": "object", "properties": props}
@@ -254,6 +284,7 @@ class ProtoHubMcpServer:
                     str(args["tool_name"]),
                     response_format=args.get("response_format"),
                     description=args.get("description"),
+                    pagination=args.get("pagination"),
                     do_sync_settled=do_sync,
                     cfg=cfg,
                 )
@@ -297,6 +328,9 @@ class ProtoHubMcpServer:
                 format_mode=str(args.get("format") or "auto"),
                 max_items=args.get("max_items"),
                 keep_alive=bool(args.get("keep_alive", False)),
+                pages=int(args.get("pages") or 1),
+                concurrency=int(args.get("concurrency") or 0),
+                pagination_strategy=str(args.get("pagination_strategy") or "auto"),
                 cfg=cfg,
             )
             return bool(res.get("ok")), res
@@ -307,6 +341,9 @@ class ProtoHubMcpServer:
         max_items_override = call_params.pop("_max_items", None)
         mode_override = str(call_params.pop("_mode", "auto") or "auto")
         keep_alive_override = bool(call_params.pop("_keep_alive", False))
+        pages_override = int(call_params.pop("_pages", 1) or 1)
+        conc_override = int(call_params.pop("_concurrency", 0) or 0)
+        pag_strat_override = str(call_params.pop("_pagination_strategy", "auto") or "auto")
         res = protohub_cli.call_tool(
             name,
             params=call_params,
@@ -314,6 +351,9 @@ class ProtoHubMcpServer:
             format_mode=fmt_override,
             max_items=int(max_items_override) if max_items_override is not None else None,
             keep_alive=keep_alive_override,
+            pages=pages_override,
+            concurrency=conc_override,
+            pagination_strategy=pag_strat_override,
             cfg=cfg,
         )
         return bool(res.get("ok")), res
@@ -352,6 +392,15 @@ class ProtoHubMcpServer:
                 ok, payload = self.call_tool(tool_name, tool_args)
                 if isinstance(payload, dict) and payload.get("format", {}).get("mode") == "markdown":
                     text = payload["format"].get("text", "")
+                    pag = payload.get("pagination")
+                    if isinstance(pag, dict) and pag.get("pages_fetched", 0) > 1:
+                        text = (
+                            f"{text}\n\n---\n"
+                            f"[pages_fetched={pag.get('pages_fetched')}/{pag.get('pages_requested')}, "
+                            f"unique_items={pag.get('unique_items')}, "
+                            f"strategy={pag.get('strategy')}, "
+                            f"elapsed_ms={pag.get('elapsed_ms')}]"
+                        )
                 else:
                     text = json.dumps(payload, ensure_ascii=False, indent=2)
                 return {

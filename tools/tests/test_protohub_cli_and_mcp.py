@@ -10,7 +10,9 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -536,6 +538,391 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
             _MockReplayHttpHandler.mode = "ok"
             httpd.shutdown()
             httpd.server_close()
+            bridge.shutdown()
+            bridge.server_close()
+
+    def test_http_connection_pool_keep_alive_reuse_and_stale_recovery(self) -> None:
+        client_ports = []
+        drop_next = {"flag": False}
+
+        class _KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:  # noqa: N802
+                client_ports.append(self.client_address[1])
+                if self.path == "/close-after":
+                    body = b'{"ok":true,"closed":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.close_connection = True
+                    return
+                if drop_next["flag"]:
+                    drop_next["flag"] = False
+                    # Abruptly drop the idle kept-alive socket before sending any response
+                    self.close_connection = True
+                    return
+                body = gzip.compress(json.dumps({"ok": True, "path": self.path}).encode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        pool = protohub_cli._HttpConnectionPool(max_per_host=4, idle_ttl_s=30.0)
+        try:
+            url = f"http://127.0.0.1:{port}/ping"
+            st1, _, raw1, reused1 = pool.request("GET", url)
+            st2, _, raw2, reused2 = pool.request("GET", url)
+            st3, _, raw3, reused3 = pool.request("GET", url)
+            self.assertEqual((200, 200, 200), (st1, st2, st3))
+            self.assertFalse(reused1)
+            self.assertTrue(reused2)
+            self.assertTrue(reused3)
+            self.assertEqual(len(set(client_ports[:3])), 1, f"Expected single reused TCP socket, saw {client_ports}")
+            self.assertEqual("/ping", json.loads(gzip.decompress(raw3).decode("utf-8"))["path"])
+
+            # Simulate server silently dropping the idle keep-alive socket -> pool transparently retries once
+            drop_next["flag"] = True
+            st4, _, raw4, _ = pool.request("GET", f"http://127.0.0.1:{port}/after-drop")
+            self.assertEqual(200, st4)
+            self.assertEqual("/after-drop", json.loads(gzip.decompress(raw4).decode("utf-8"))["path"])
+            self.assertGreaterEqual(pool.stats()["stale_retries"], 1)
+        finally:
+            pool.close_all()
+            server.shutdown()
+            server.server_close()
+
+    def test_multipage_parallel_cursor_auto_escalation_and_mcp(self) -> None:
+        state_lock = threading.Lock()
+        requested_pages: list[int] = []
+        cursor_queries: list[dict[str, str]] = []
+        auth_state = {"require_fresh": False}
+
+        class _MultiPageHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+
+                if auth_state["require_fresh"] and self.headers.get("X-App-Token") != "fresh-tok":
+                    payload = json.dumps({"error": "unauthorized"}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+
+                if parsed.path == "/v1/parallel":
+                    time.sleep(0.08)
+                    page = int(qs.get("page", "1"))
+                    with state_lock:
+                        requested_pages.append(page)
+                    if page == 1:
+                        data = [
+                            {"entityType": "ad", "id": 999, "title": "ad"},
+                            {"entityType": "feed", "id": 101, "title": "p1-a"},
+                            {"entityType": "feed", "id": 102, "title": "p1-b"},
+                        ]
+                    elif page == 2:
+                        data = [
+                            {"entityType": "feed", "id": 102, "title": "dup-of-p1"},
+                            {"entityType": "feed", "id": 201, "title": "p2-a"},
+                            {"entityType": "feed", "id": 202, "title": "p2-b"},
+                        ]
+                    elif page == 3:
+                        data = [
+                            {"entityType": "feed", "id": 301, "title": "p3-a"},
+                            {"entityType": "feed", "id": 302, "title": "p3-b"},
+                        ]
+                    elif page == 4:
+                        data = [
+                            {"entityType": "feed", "id": 401, "title": "p4-a"},
+                            {"entityType": "feed", "id": 402, "title": "p4-b"},
+                        ]
+                    else:
+                        data = []
+                    body = gzip.compress(json.dumps({"data": data}).encode("utf-8"))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if parsed.path == "/v1/cursor":
+                    with state_lock:
+                        cursor_queries.append(qs)
+                    page = int(qs.get("page", "1"))
+                    if page == 1:
+                        data = [{"entityType": "feed", "id": 10, "title": "c1-a"}, {"entityType": "feed", "id": 11, "title": "c1-b"}]
+                    elif page == 2:
+                        data = [{"entityType": "feed", "id": 12, "title": "c2-a"}, {"entityType": "feed", "id": 13, "title": "c2-b"}]
+                    elif page == 3:
+                        data = [{"entityType": "feed", "id": 14, "title": "c3-a"}, {"entityType": "feed", "id": 15, "title": "c3-b"}]
+                    else:
+                        # Duplicate page triggers early stop
+                        data = [{"entityType": "feed", "id": 14, "title": "c3-a"}, {"entityType": "feed", "id": 15, "title": "c3-b"}]
+                    body = json.dumps({"data": data}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MultiPageHandler)
+        http_port = server.server_address[1]
+        t_http = threading.Thread(target=server.serve_forever, daemon=True)
+        t_http.start()
+
+        bridge = _MockBridgeServer(token="d" * 32)
+        t_bridge = threading.Thread(target=bridge.serve_forever, daemon=True)
+        t_bridge.start()
+
+        try:
+            pkg = "com.example.multi"
+            cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            snap_path = cap_dir / "auth_snapshot.json"
+            now_ms = int(time.time() * 1000)
+            snap_path.write_text(
+                json.dumps({
+                    "schema_version": "protohub.auth_snapshot.v1",
+                    "package_name": pkg,
+                    "app_version_name": "16.7.5",
+                    "app_version_code": 2612081,
+                    "updated_at_ms": now_ms,
+                    "hosts": {
+                        "127.0.0.1": {
+                            "updated_at_ms": now_ms,
+                            "headers": {"X-App-Token": "old-tok"},
+                            "cookies": {},
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            contract = {
+                "package_name": pkg,
+                "tools": [
+                    {
+                        "name": "multi_parallel_feed",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{http_port}/v1/parallel",
+                        "endpoint_key": f"GET 127.0.0.1:{http_port}/v1/parallel",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"page": {"type": "integer", "in": "query", "default": 1}},
+                        },
+                        "pagination": {
+                            "strategy": "page_parallel",
+                            "page_param": "page",
+                            "start_page": 1,
+                            "items_path": "data",
+                            "item_filter": {"entityType": ["feed"]},
+                            "dedup_key": "id",
+                            "max_concurrency": 6,
+                        },
+                        "response_format": {
+                            "mode": "markdown",
+                            "items_path": "data",
+                            "filter": {"entityType": ["feed"]},
+                            "fields": {"id": "id", "title": "title"},
+                            "max_items": 2,
+                            "markdown_template": "- #{id}: {title}",
+                        },
+                    },
+                    {
+                        "name": "multi_cursor_feed",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{http_port}/v1/cursor",
+                        "endpoint_key": f"GET 127.0.0.1:{http_port}/v1/cursor",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "page": {"type": "integer", "in": "query", "default": 1},
+                                "firstItem": {"type": "string", "in": "query"},
+                                "lastItem": {"type": "string", "in": "query"},
+                            },
+                        },
+                        "pagination": {
+                            "strategy": "cursor_sequential",
+                            "page_param": "page",
+                            "start_page": 1,
+                            "items_path": "data",
+                            "dedup_key": "id",
+                            "first_cursor_param": "firstItem",
+                            "next_cursor_param": "lastItem",
+                            "first_cursor_from": "first_item.id",
+                            "next_cursor_from": "last_item.id",
+                        },
+                        "response_projection": ["data[].id", "data[].title"],
+                    },
+                ],
+            }
+            protohub_cli.put_contract(contract, do_sync_settled=False, cfg=self.cfg)
+
+            # 1. Parallel 4 pages: executes concurrently (<< 320ms), preserves page order, dedups #102,
+            #    and does NOT truncate 8 merged items down to contract's per-page max_items=2!
+            t_start = time.monotonic()
+            res_par = protohub_cli.call_tool(
+                "multi_parallel_feed", params={}, pages=4, concurrency=4, mode="auto", cfg=self.cfg
+            )
+            elapsed_s = time.monotonic() - t_start
+            self.assertTrue(res_par["ok"])
+            self.assertEqual("auth_snapshot", res_par["execution_mode"])
+            self.assertLess(elapsed_s, 0.28, f"Expected parallel wave << 320ms, got {elapsed_s:.3f}s")
+            pag = res_par["pagination"]
+            self.assertEqual("page_parallel", pag["strategy"])
+            self.assertEqual(4, pag["pages_fetched"])
+            self.assertEqual(4, pag["concurrency"])
+            self.assertEqual(9, pag["total_items_raw"])
+            self.assertEqual(8, pag["unique_items"])
+            self.assertEqual("reached_requested_pages", pag["stopped_reason"])
+            ids = [row["id"] for row in res_par["format"]["data"]]
+            self.assertEqual([101, 102, 201, 202, 301, 302, 401, 402], ids)
+
+            # 2. Empty page stops subsequent waves (pages 6 and 7 are never fetched!)
+            requested_pages.clear()
+            res_stop = protohub_cli.call_tool(
+                "multi_parallel_feed", params={}, pages=7, concurrency=2, mode="auto", cfg=self.cfg
+            )
+            self.assertTrue(res_stop["ok"])
+            self.assertEqual("empty_page", res_stop["pagination"]["stopped_reason"])
+            self.assertNotIn(7, requested_pages)
+
+            # 3. Cursor-sequential chains firstItem & lastItem accurately and stops early on duplicate page 4
+            res_cur = protohub_cli.call_tool(
+                "multi_cursor_feed", params={}, pages=5, mode="auto", cfg=self.cfg
+            )
+            self.assertTrue(res_cur["ok"])
+            self.assertEqual("cursor_sequential", res_cur["pagination"]["strategy"])
+            self.assertEqual(1, res_cur["pagination"]["concurrency"])
+            self.assertEqual(4, res_cur["pagination"]["pages_fetched"])
+            self.assertEqual(6, res_cur["pagination"]["unique_items"])
+            self.assertEqual("duplicate_page", res_cur["pagination"]["stopped_reason"])
+            self.assertEqual(4, len(cursor_queries))
+            self.assertNotIn("lastItem", cursor_queries[0])
+            self.assertEqual("10", cursor_queries[1].get("firstItem"))
+            self.assertEqual("11", cursor_queries[1].get("lastItem"))
+            self.assertEqual("10", cursor_queries[2].get("firstItem"))
+            self.assertEqual("13", cursor_queries[2].get("lastItem"))
+            self.assertEqual([10, 11, 12, 13, 14, 15], [r["id"] for r in res_cur["format"]["data"]["data"]])
+
+            # 4. Auto-escalation on 401 during multi-page call wakes headless ONCE, refreshes snapshot,
+            #    replays remaining pages cleanly, and stops headless ONCE!
+            auth_state["require_fresh"] = True
+            ep_path = cap_dir / ".bridge_endpoint"
+
+            def fake_wake_and_refresh(p: str, wait_sec: int = 5, cfg=None):
+                # Bridge wake also refreshes auth_snapshot.json with fresh-tok on page 1 execute
+                ep_path.write_text(
+                    json.dumps({"port": bridge.server_address[1], "token": bridge.token, "pid": 5555}),
+                    encoding="utf-8",
+                )
+                snap_path.write_text(
+                    json.dumps({
+                        "schema_version": "protohub.auth_snapshot.v1",
+                        "package_name": p,
+                        "app_version_name": "16.7.5",
+                        "app_version_code": 2612081,
+                        "updated_at_ms": int(time.time() * 1000),
+                        "hosts": {
+                            "127.0.0.1": {
+                                "updated_at_ms": int(time.time() * 1000),
+                                "headers": {"X-App-Token": "fresh-tok"},
+                                "cookies": {},
+                            }
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                return {
+                    "ok": True, "package": p, "woken": True, "method": "provider",
+                    "authority": f"{p}.androidx-startup", "pid": 5555,
+                    "port": bridge.server_address[1], "bridge_ready": True, "path": str(ep_path),
+                }
+
+            def fake_stop_once(p: str, cfg=None):
+                if ep_path.exists():
+                    ep_path.unlink()
+                return {"ok": True, "package": p, "stopped": True}
+
+            with mock.patch.object(protohub_cli, "wake_headless", side_effect=fake_wake_and_refresh) as mw, \
+                    mock.patch.object(protohub_cli, "stop_headless", side_effect=fake_stop_once) as ms:
+                res_esc = protohub_cli.call_tool(
+                    "multi_parallel_feed", params={}, pages=3, concurrency=3, mode="auto", cfg=self.cfg
+                )
+                self.assertTrue(res_esc["ok"])
+                self.assertTrue(res_esc["headless_woken"])
+                self.assertTrue(res_esc["headless_stopped"])
+                self.assertEqual(1, mw.call_count)
+                self.assertEqual(1, ms.call_count)
+                self.assertGreaterEqual(res_esc["pagination"]["unique_items"], 4)
+
+            # 5. MCP tools/list exposes _pages & _concurrency, and tools/call with _pages=3 works
+            auth_state["require_fresh"] = False
+            srv = protohub_mcp.ProtoHubMcpServer(cfg=self.cfg)
+            tools_map = {t["name"]: t for t in srv.build_tools_list()}
+            dyn_props = tools_map["multi_parallel_feed"]["inputSchema"]["properties"]
+            self.assertIn("_pages", dyn_props)
+            self.assertIn("_concurrency", dyn_props)
+
+            mcp_resp = srv.handle_message({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "multi_parallel_feed",
+                    "arguments": {"_pages": 3, "_concurrency": 3},
+                },
+            })
+            self.assertFalse(mcp_resp["result"]["isError"])
+            md_text = mcp_resp["result"]["content"][0]["text"]
+            self.assertIn("- #101: p1-a", md_text)
+            self.assertIn("- #302: p3-b", md_text)
+            self.assertIn("pages_fetched=3/3", md_text)
+
+            # 6. refine_tool_format supports patching pagination spec directly
+            patched = protohub_cli.refine_tool_format(
+                "multi_parallel_feed",
+                pagination={"strategy": "page_parallel", "page_param": "page", "max_concurrency": 4},
+                do_sync_settled=False,
+                cfg=self.cfg,
+            )
+            self.assertTrue(patched["ok"])
+            reloaded = next(t for t in protohub_cli.load_all_tools(cfg=self.cfg) if t["name"] == "multi_parallel_feed")
+            self.assertEqual(4, reloaded["contract"]["pagination"]["max_concurrency"])
+        finally:
+            server.shutdown()
+            server.server_close()
             bridge.shutdown()
             bridge.server_close()
 

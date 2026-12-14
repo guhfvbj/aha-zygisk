@@ -47,7 +47,7 @@
    - **高层框架责任链平面**：结合 `DexStaticHolderIndexer`（APK/DEX 二进制静态持有索引与 `/proc/self/maps`+`/proc/self/mem` 三布局解包 DEX 重构）、`ObjectGraphScanner`、`ChainProxySupport` 与增量多 Activity 补扫，原生适配 OkHttp（含 R8 混淆）、Retrofit、ByteDance TTNet 与 MTOP 过滤链。
 3. **精准冗余与低功耗采集**：热路径零正则剔除静态资源、埋点心跳与超限包；`PreciseRedundancySampler` 合并跨层重复观测，按归一化端点与 FNV-1a JSON 结构指纹保留有限对照样本，并为非 2xx 错误与新结构变体预留独立槽位；单线程阻塞休眠异步落盘 `.jsonl`。
 4. **已沉淀端点抑制与被动鉴权快照**：通过 `<captureDir>/settled_endpoints.txt` 与 `SettledEndpointRegistry` 在 `CapturePipeline.shouldSkipRequest` 热路径跳过已蒸馏端点的正文采集与落盘，同时通过 `AuthSnapshotVault`（`<captureDir>/auth_snapshot.json`）仅基于请求/响应头持续维护最新会话、签名与版本参数；`webui.sh sync-settled` 自动对齐 Android FUSE/SELinux 标签并热重载。
-5. **零 UI 无头唤醒、宿主执行桥与统一 CLI / MCP 服务端**：端侧 `bridge/` 提供弱引用 + Host 亲和客户端注册表、OkHttp/MTOP 反射执行底座与 `127.0.0.1` 鉴权回环桥 `HostBridgeServer`；进程外提供 `tools/distill_ndjson.py`、`tools/response_formatter.py`、统一 CLI `tools/protohub_cli.py`（默认快照优先执行，鉴权失效或强签名接口按需通过 `webui.sh wake-headless`/`stop-headless` 零 UI 唤醒宿主主进程签名刷新，并自动兼容 Linux chroot `nsenter`）及零依赖 stdio MCP 服务端 `tools/protohub_mcp.py`。
+5. **零 UI 无头唤醒、宿主执行桥与统一 CLI / MCP 服务端**：端侧 `bridge/` 提供弱引用 + Host 亲和客户端注册表、OkHttp/MTOP 反射执行底座与 `127.0.0.1` 鉴权回环桥 `HostBridgeServer`；进程外提供 `tools/distill_ndjson.py`、`tools/response_formatter.py`、统一 CLI `tools/protohub_cli.py`（内置 HTTP Keep-Alive 连接池、`page_parallel` 并行分页 + `cursor_sequential` 游标链式分页、默认快照优先执行与按需 `webui.sh wake-headless`/`stop-headless` 零 UI 签名刷新，并自动兼容 Linux chroot `nsenter`）及零依赖 stdio MCP 服务端 `tools/protohub_mcp.py`。
 
 ---
 

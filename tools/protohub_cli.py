@@ -9,15 +9,21 @@ Zero external dependencies (Python 3 standard library only). Every subcommand su
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
+import collections
+import concurrent.futures
 import gzip
+import http.client
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1095,6 +1101,232 @@ def _is_auth_error_response(raw_resp: Optional[Dict[str, Any]], auth_spec: Dict[
     return any(kw in haystack for kw in keywords)
 
 
+# ---------------- Thread-Safe HTTP/HTTPS Keep-Alive Connection Pool ----------------
+
+
+class _HttpConnectionPool:
+    """Stdlib-only thread-safe HTTP/1.1 Keep-Alive connection pool with stale-socket retry."""
+
+    _STALE_ERRORS = (
+        http.client.RemoteDisconnected,
+        http.client.BadStatusLine,
+        http.client.CannotSendRequest,
+        http.client.ResponseNotReady,
+        BrokenPipeError,
+        ConnectionResetError,
+        ConnectionAbortedError,
+        OSError,
+    )
+
+    def __init__(self, max_per_host: int = 8, idle_ttl_s: float = 30.0) -> None:
+        self.max_per_host = max(1, int(max_per_host))
+        self.idle_ttl_s = max(1.0, float(idle_ttl_s))
+        self._lock = threading.Lock()
+        self._pools: Dict[Tuple[str, str, int], collections.deque] = {}
+        self._ssl_ctx: Optional[ssl.SSLContext] = None
+        self._stats = {
+            "requests": 0,
+            "reused_connections": 0,
+            "fresh_connections": 0,
+            "stale_retries": 0,
+        }
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        with self._lock:
+            if self._ssl_ctx is None:
+                self._ssl_ctx = ssl.create_default_context()
+            return self._ssl_ctx
+
+    def _make_connection(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout_s: float,
+    ) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(
+                host, port, timeout=timeout_s, context=self._get_ssl_context()
+            )
+        return http.client.HTTPConnection(host, port, timeout=timeout_s)
+
+    def _acquire(
+        self,
+        key: Tuple[str, str, int],
+        timeout_s: float,
+    ) -> Tuple[http.client.HTTPConnection, bool]:
+        now = time.monotonic()
+        stale: List[http.client.HTTPConnection] = []
+        chosen: Optional[http.client.HTTPConnection] = None
+
+        with self._lock:
+            bucket = self._pools.get(key)
+            if bucket:
+                while bucket:
+                    conn, ts = bucket.pop()  # LIFO: prefer warmest connection
+                    if (now - ts) > self.idle_ttl_s or conn.sock is None:
+                        stale.append(conn)
+                    else:
+                        chosen = conn
+                        break
+            if chosen is not None:
+                self._stats["reused_connections"] += 1
+            else:
+                self._stats["fresh_connections"] += 1
+
+        for old in stale:
+            try:
+                old.close()
+            except Exception:
+                pass
+
+        if chosen is not None:
+            chosen.timeout = timeout_s
+            if chosen.sock is not None:
+                try:
+                    chosen.sock.settimeout(timeout_s)
+                except Exception:
+                    pass
+            return chosen, True
+
+        scheme, host, port = key
+        return self._make_connection(scheme, host, port, timeout_s), False
+
+    def _release(self, key: Tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+        if conn.sock is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        evicted: Optional[http.client.HTTPConnection] = None
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._pools.setdefault(key, collections.deque())
+            while len(bucket) >= self.max_per_host:
+                old_conn, _ = bucket.popleft()
+                evicted = old_conn
+                break
+            bucket.append((conn, now))
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Optional[Dict[str, str]] = None,
+        body: Optional[bytes] = None,
+        timeout_s: float = 15.0,
+        max_redirects: int = 3,
+    ) -> Tuple[int, Dict[str, str], bytes, bool]:
+        cur_method = (method or "GET").upper()
+        cur_url = url
+        cur_body = body
+        reused_any = False
+
+        for _hop in range(max_redirects + 1):
+            parsed = urllib.parse.urlsplit(cur_url)
+            scheme = (parsed.scheme or "https").lower()
+            host = parsed.hostname or ""
+            if not host:
+                raise ValueError(f"Invalid URL (missing host): {cur_url}")
+            port = parsed.port or (443 if scheme == "https" else 80)
+            target_path = parsed.path or "/"
+            if parsed.query:
+                target_path = f"{target_path}?{parsed.query}"
+
+            req_headers: Dict[str, str] = {}
+            for k, v in (headers or {}).items():
+                kl = str(k).lower()
+                if kl == "host":
+                    continue
+                req_headers[str(k)] = str(v)
+            if not any(k.lower() == "connection" for k in req_headers):
+                req_headers["Connection"] = "keep-alive"
+            if not any(k.lower() == "accept-encoding" for k in req_headers):
+                req_headers["Accept-Encoding"] = "gzip, deflate"
+            if cur_body is not None and not any(k.lower() == "content-length" for k in req_headers):
+                req_headers["Content-Length"] = str(len(cur_body))
+
+            key = (scheme, host.lower(), int(port))
+            with self._lock:
+                self._stats["requests"] += 1
+
+            status = 0
+            resp_headers: Dict[str, str] = {}
+            raw_bytes = b""
+
+            for attempt in range(2):
+                conn, reused = self._acquire(key, timeout_s)
+                if reused:
+                    reused_any = True
+                try:
+                    conn.request(cur_method, target_path, body=cur_body, headers=req_headers)
+                    resp = conn.getresponse()
+                    status = int(resp.status)
+                    raw_bytes = resp.read()
+                    resp_headers = _extract_urllib_headers(resp.headers)
+                    conn_hdr = str(resp.getheader("Connection") or "").lower()
+                    reusable = (not resp.will_close) and ("close" not in conn_hdr)
+                    if reusable:
+                        self._release(key, conn)
+                    else:
+                        conn.close()
+                    break
+                except self._STALE_ERRORS:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    if reused and attempt == 0:
+                        with self._lock:
+                            self._stats["stale_retries"] += 1
+                        continue
+                    raise
+
+            if status in (301, 302, 303, 307, 308) and _hop < max_redirects:
+                loc = next((v for k, v in resp_headers.items() if k.lower() == "location"), "")
+                if loc:
+                    cur_url = urllib.parse.urljoin(cur_url, loc)
+                    if status == 303 or (status in (301, 302) and cur_method == "POST"):
+                        cur_method = "GET"
+                        cur_body = None
+                    continue
+
+            return status, resp_headers, raw_bytes, reused_any
+
+        return status, resp_headers, raw_bytes, reused_any
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            idle = sum(len(b) for b in self._pools.values())
+            out = dict(self._stats)
+            out["idle_connections"] = idle
+            return out
+
+    def close_all(self) -> None:
+        conns: List[http.client.HTTPConnection] = []
+        with self._lock:
+            for bucket in self._pools.values():
+                while bucket:
+                    c, _ = bucket.popleft()
+                    conns.append(c)
+            self._pools.clear()
+        for c in conns:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
+_DEFAULT_HTTP_POOL = _HttpConnectionPool(max_per_host=8, idle_ttl_s=30.0)
+atexit.register(_DEFAULT_HTTP_POOL.close_all)
+
+
 def _execute_http_out_of_process(
     pkg: str,
     proto_req: Dict[str, Any],
@@ -1102,6 +1334,7 @@ def _execute_http_out_of_process(
     executed_by: str,
     timeout_s: float,
     cfg: Optional[Dict[str, str]] = None,
+    pool: Optional[_HttpConnectionPool] = None,
 ) -> Dict[str, Any]:
     url = proto_req["url"]
     if proto_req.get("query_params"):
@@ -1113,41 +1346,31 @@ def _execute_http_out_of_process(
     merged_headers = dict(base_headers)
     merged_headers.update(proto_req.get("headers") or {})
     merged_headers.setdefault("Accept-Encoding", "gzip, deflate")
+    merged_headers.setdefault("Connection", "keep-alive")
 
     data_bytes = proto_req["body"].encode("utf-8") if proto_req.get("body") else None
     if data_bytes is not None and not any(k.lower() == "content-type" for k in merged_headers):
         merged_headers["Content-Type"] = proto_req.get("content_type", "application/json; charset=utf-8")
 
-    req = urllib.request.Request(url, data=data_bytes, headers=merged_headers, method=proto_req["method"])
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw_bytes = resp.read()
-            resp_headers = _extract_urllib_headers(resp.headers)
-            body_text = _decode_http_bytes(raw_bytes, resp_headers.get("Content-Encoding", ""))
-            _merge_response_cookies_into_snapshot(pkg, target_host, resp_headers, cfg)
-            return {
-                "success": 200 <= resp.status < 300,
-                "status_code": resp.status,
-                "headers": resp_headers,
-                "body": body_text,
-                "error": "",
-                "executed_by": executed_by,
-            }
-    except urllib.error.HTTPError as he:
-        try:
-            raw_bytes = he.read() if he.fp else b""
-            resp_headers = _extract_urllib_headers(he.headers) if he.headers else {}
-        finally:
-            he.close()
-        body_text = _decode_http_bytes(raw_bytes, resp_headers.get("Content-Encoding", ""))
-        return {
-            "success": False,
-            "status_code": he.code,
-            "headers": resp_headers,
-            "body": body_text,
-            "error": str(he),
-            "executed_by": executed_by,
-        }
+    http_pool = pool or _DEFAULT_HTTP_POOL
+    status, resp_headers, raw_bytes, _reused = http_pool.request(
+        proto_req["method"],
+        url,
+        headers=merged_headers,
+        body=data_bytes,
+        timeout_s=timeout_s,
+    )
+    body_text = _decode_http_bytes(raw_bytes, resp_headers.get("Content-Encoding", ""))
+    if 200 <= status < 300:
+        _merge_response_cookies_into_snapshot(pkg, target_host, resp_headers, cfg)
+    return {
+        "success": 200 <= status < 300,
+        "status_code": status,
+        "headers": resp_headers,
+        "body": body_text,
+        "error": "" if 200 <= status < 300 else f"HTTP Error {status}",
+        "executed_by": executed_by,
+    }
 
 
 def _extract_urllib_headers(hdrs_obj: Any) -> Dict[str, str]:
@@ -1232,6 +1455,673 @@ def _decode_http_bytes(raw: bytes, content_encoding: str) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+# ---------------- Declarative Multi-Page Pagination Engine ----------------
+
+_CURSOR_PARAM_HINTS = (
+    "cursor", "next_cursor", "nextcursor", "next_token", "lastitem", "last_item",
+    "last_id", "since_id", "max_id", "scroll_id",
+)
+_PAGE_PARAM_HINTS = ("page", "pageno", "page_no", "pagenum", "page_num")
+_OFFSET_PARAM_HINTS = ("offset", "start")
+_LIMIT_PARAM_HINTS = ("limit", "pagesize", "page_size", "count", "size")
+
+
+def _infer_items_path(contract: Dict[str, Any]) -> str:
+    rf = contract.get("response_format") if isinstance(contract.get("response_format"), dict) else {}
+    if rf.get("items_path"):
+        return str(rf["items_path"]).strip()
+    proj = contract.get("response_projection")
+    if isinstance(proj, list):
+        for expr in proj:
+            s = str(expr or "").strip()
+            idx = s.find("[]")
+            if idx > 0:
+                return s[:idx]
+            if idx == 0:
+                return ""
+    return "data"
+
+
+def _resolve_pagination_spec(
+    tool_entry: Dict[str, Any],
+    strategy_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    contract = tool_entry.get("contract") if isinstance(tool_entry.get("contract"), dict) else {}
+    raw = contract.get("pagination") if isinstance(contract.get("pagination"), dict) else {}
+    rf = contract.get("response_format") if isinstance(contract.get("response_format"), dict) else {}
+    schema = contract.get("input_schema") if isinstance(contract.get("input_schema"), dict) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+
+    strategy = str(raw.get("strategy") or "").strip().lower()
+    page_param = str(raw.get("page_param") or "").strip()
+    offset_param = str(raw.get("offset_param") or "").strip()
+    limit_param = str(raw.get("limit_param") or "").strip()
+    first_cursor_param = str(raw.get("first_cursor_param") or "").strip()
+    next_cursor_param = str(raw.get("next_cursor_param") or "").strip()
+    first_cursor_from = str(raw.get("first_cursor_from") or "").strip()
+    next_cursor_from = str(raw.get("next_cursor_from") or "").strip()
+
+    # Auto-infer pagination parameters from input_schema when omitted
+    if not (page_param or offset_param or next_cursor_param):
+        flagged_cursor = ""
+        flagged_offset = ""
+        flagged_page = ""
+        for pname, pspec in props.items():
+            low = pname.lower()
+            is_pag = isinstance(pspec, dict) and bool(pspec.get("pagination"))
+            if low in _CURSOR_PARAM_HINTS or (is_pag and ("cursor" in low or "token" in low or "last" in low)):
+                if not flagged_cursor or is_pag:
+                    flagged_cursor = pname
+            elif low in _OFFSET_PARAM_HINTS:
+                if not flagged_offset or is_pag:
+                    flagged_offset = pname
+            elif low in _PAGE_PARAM_HINTS or is_pag:
+                if not flagged_page or is_pag:
+                    flagged_page = pname
+            if not limit_param and low in _LIMIT_PARAM_HINTS:
+                limit_param = pname
+
+        if flagged_cursor:
+            next_cursor_param = flagged_cursor
+            if not strategy:
+                strategy = "cursor_sequential"
+            if not next_cursor_from:
+                if flagged_cursor.lower() in ("lastitem", "last_item", "last_id", "max_id"):
+                    next_cursor_from = "last_item.id"
+                else:
+                    next_cursor_from = f"data.{flagged_cursor}"
+            if flagged_page:
+                page_param = flagged_page
+        elif flagged_offset:
+            offset_param = flagged_offset
+            if not strategy:
+                strategy = "page_parallel"
+        else:
+            page_param = flagged_page or "page"
+            if not strategy:
+                strategy = "page_parallel"
+
+    if not strategy:
+        strategy = "cursor_sequential" if next_cursor_param else "page_parallel"
+    if strategy_override and strategy_override.strip().lower() in ("page_parallel", "cursor_sequential"):
+        strategy = strategy_override.strip().lower()
+
+    start_page = int(raw.get("start_page") if raw.get("start_page") is not None else 1)
+    if raw.get("start_page") is None and page_param and isinstance(props.get(page_param), dict):
+        d = props[page_param].get("default")
+        if isinstance(d, int):
+            start_page = d
+
+    start_offset = int(raw.get("start_offset") if raw.get("start_offset") is not None else 0)
+    page_size = int(raw.get("page_size") or 0)
+    if page_size <= 0 and limit_param and isinstance(props.get(limit_param), dict):
+        d = props[limit_param].get("default")
+        if isinstance(d, int) and d > 0:
+            page_size = d
+    if page_size <= 0:
+        page_size = 20
+
+    items_path = (
+        str(raw["items_path"]).strip()
+        if "items_path" in raw and raw["items_path"] is not None
+        else _infer_items_path(contract)
+    )
+    item_filter = (
+        raw.get("item_filter")
+        if isinstance(raw.get("item_filter"), dict)
+        else (rf.get("filter") if isinstance(rf.get("filter"), dict) else {})
+    )
+    dedup_key = str(raw.get("dedup_key") if raw.get("dedup_key") is not None else "id").strip()
+    max_conc = max(1, min(12, int(raw.get("max_concurrency") or 6)))
+
+    return {
+        "strategy": strategy,
+        "page_param": page_param,
+        "start_page": start_page,
+        "offset_param": offset_param,
+        "start_offset": start_offset,
+        "limit_param": limit_param,
+        "page_size": page_size,
+        "items_path": items_path,
+        "item_filter": item_filter,
+        "dedup_key": dedup_key,
+        "max_concurrency": max_conc,
+        "first_cursor_param": first_cursor_param,
+        "next_cursor_param": next_cursor_param,
+        "first_cursor_from": first_cursor_from,
+        "next_cursor_from": next_cursor_from,
+    }
+
+
+def _extract_page_items(body_text: str, pag_spec: Dict[str, Any]) -> Tuple[List[Any], Any]:
+    if not body_text:
+        return [], None
+    try:
+        parsed = json.loads(body_text)
+    except Exception:
+        return [], None
+    items_path = pag_spec.get("items_path", "")
+    raw_items = response_formatter.resolve_dot_path(parsed, items_path) if items_path else parsed
+    if not isinstance(raw_items, list):
+        return [], parsed
+    filt = pag_spec.get("item_filter") or {}
+    if filt:
+        return [it for it in raw_items if response_formatter.matches_filter(it, filt)], parsed
+    return list(raw_items), parsed
+
+
+def _item_dedup_token(item: Any, dedup_key: str) -> Tuple[str, str]:
+    if dedup_key and isinstance(item, dict):
+        val = response_formatter.resolve_dot_path(item, dedup_key)
+        if val is not None and str(val) != "":
+            return ("k", str(val))
+    try:
+        return ("j", json.dumps(item, sort_keys=True, ensure_ascii=False))
+    except Exception:
+        return ("s", repr(item))
+
+
+def _extract_cursor_value(parsed: Any, filtered_items: List[Any], expr: str) -> Optional[str]:
+    if not expr:
+        return None
+    val: Any = None
+    if expr.startswith("last_item."):
+        if filtered_items:
+            val = response_formatter.resolve_dot_path(filtered_items[-1], expr[len("last_item."):])
+    elif expr.startswith("first_item."):
+        if filtered_items:
+            val = response_formatter.resolve_dot_path(filtered_items[0], expr[len("first_item."):])
+    else:
+        val = response_formatter.resolve_dot_path(parsed, expr)
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
+def _build_merged_synthetic_payload(
+    first_parsed: Any,
+    items_path: str,
+    merged_items: List[Any],
+) -> Any:
+    if not items_path:
+        return merged_items
+    base: Dict[str, Any] = dict(first_parsed) if isinstance(first_parsed, dict) else {}
+    response_formatter.set_nested(base, items_path, merged_items)
+    return base
+
+
+def _call_tool_multipage(
+    match: Dict[str, Any],
+    base_params: Dict[str, Any],
+    pages: int,
+    concurrency: int,
+    pagination_strategy: str,
+    mode: str,
+    format_mode: str,
+    max_items: Optional[int],
+    timeout_s: float,
+    keep_alive: bool,
+    headless_wait_sec: int,
+    conf: Dict[str, str],
+) -> Dict[str, Any]:
+    t0 = time.monotonic()
+    tool_name = match["name"]
+    pkg = match["package_name"]
+    auth_spec = _resolve_auth_spec(match)
+    pag_spec = _resolve_pagination_spec(match, strategy_override=None if pagination_strategy == "auto" else pagination_strategy)
+
+    # Validate base params with first page index injected so required page params validate cleanly
+    def build_page_params(idx: int, first_cursor: Optional[str] = None, next_cursor: Optional[str] = None) -> Dict[str, Any]:
+        p = dict(base_params)
+        if pag_spec["offset_param"]:
+            start_off = int(base_params.get(pag_spec["offset_param"], pag_spec["start_offset"]))
+            p_size = int(base_params.get(pag_spec["limit_param"], pag_spec["page_size"])) if pag_spec["limit_param"] else pag_spec["page_size"]
+            p[pag_spec["offset_param"]] = start_off + idx * p_size
+            if pag_spec["limit_param"] and pag_spec["limit_param"] not in p:
+                p[pag_spec["limit_param"]] = p_size
+        elif pag_spec["page_param"]:
+            start_p = int(base_params.get(pag_spec["page_param"], pag_spec["start_page"]))
+            p[pag_spec["page_param"]] = start_p + idx
+        if idx > 0:
+            if pag_spec["first_cursor_param"] and first_cursor is not None:
+                p[pag_spec["first_cursor_param"]] = first_cursor
+            if pag_spec["next_cursor_param"] and next_cursor is not None:
+                p[pag_spec["next_cursor_param"]] = next_cursor
+        return p
+
+    try:
+        sample_proto = _validate_and_build_call(match, build_page_params(0))
+    except ValueError as ve:
+        return {"ok": False, "error": str(ve), "tool": tool_name, "package": pkg}
+
+    target_host = urllib.parse.urlparse(sample_proto["url"]).hostname or ""
+    norm_mode = (mode or "auto").strip().lower()
+    tier = auth_spec["tier"]
+    strategy = pag_spec["strategy"]
+
+    eff_concurrency = 1 if strategy == "cursor_sequential" else max(
+        1, min(pages, concurrency if concurrency > 0 else pag_spec["max_concurrency"], 12)
+    )
+
+    headless_woken = False
+    headless_stopped = False
+    bridge_active = False
+    escalated_once = False
+    escalation_reason = ""
+    execution_mode = ""
+
+    def ensure_bridge_ready() -> Tuple[bool, str]:
+        nonlocal headless_woken, bridge_active
+        ep = find_bridge_endpoint(pkg, conf)
+        if ep:
+            try:
+                pr = send_bridge_rpc(ep, "ping", timeout_s=1.2, connect_timeout_s=1.0)
+                if pr.get("ok"):
+                    bridge_active = True
+                    return True, ""
+            except Exception:
+                pass
+        if norm_mode == "bridge":
+            return False, "bridge_unavailable"
+        wres = wake_headless(pkg, wait_sec=headless_wait_sec, cfg=conf)
+        if not wres.get("ok") or not wres.get("bridge_ready"):
+            return False, str(wres.get("error") or "bridge_not_ready_after_wake")
+        if bool(wres.get("woken")) and wres.get("method") != "already_running":
+            headless_woken = True
+        bridge_active = True
+        return True, ""
+
+    def resolve_out_of_process_headers() -> Tuple[Dict[str, str], str, bool]:
+        _, snap = load_auth_snapshot(pkg, conf)
+        snap_hdrs, _ = _select_snapshot_headers(snap, target_host)
+        if snap_hdrs:
+            updated_ms = int((snap or {}).get("updated_at_ms") or 0)
+            age_s = max(0, (int(time.time() * 1000) - updated_ms) // 1000) if updated_ms > 0 else 999999
+            return snap_hdrs, "auth_snapshot", (age_s < 1800)
+        legacy = _find_latest_captured_headers(pkg, sample_proto.get("endpoint_key", ""), target_host, conf)
+        return legacy, "replay_fallback", False
+
+    def fetch_single_page(
+        page_params: Dict[str, Any],
+        use_bridge: bool,
+        headers_override: Optional[Dict[str, str]] = None,
+        source_mode: str = "auth_snapshot",
+    ) -> Tuple[Dict[str, Any], str, int]:
+        pt0 = time.monotonic()
+        preq = _validate_and_build_call(match, page_params)
+        if use_bridge:
+            resp, err = _execute_via_live_bridge(pkg, preq, timeout_s=timeout_s, cfg=conf, ping_first=False)
+            ms = int((time.monotonic() - pt0) * 1000)
+            if resp is None:
+                return {"success": False, "status_code": 0, "body": "", "error": err, "executed_by": "host-bridge"}, (
+                    "headless_wake_bridge" if headless_woken else "host_bridge"
+                ), ms
+            return resp, ("headless_wake_bridge" if headless_woken else "host_bridge"), ms
+
+        exec_by = "auth-snapshot" if source_mode == "auth_snapshot" else "replay-fallback"
+        try:
+            resp = _execute_http_out_of_process(
+                pkg, preq, headers_override or {}, exec_by, timeout_s, conf
+            )
+        except Exception as exc:
+            resp = {
+                "success": False,
+                "status_code": 0,
+                "headers": {},
+                "body": "",
+                "error": f"{type(exc).__name__}: {exc}",
+                "executed_by": exec_by,
+            }
+        ms = int((time.monotonic() - pt0) * 1000)
+        return resp, source_mode, ms
+
+    def escalate_auth_once(first_page_params: Dict[str, Any], reason: str) -> Tuple[Optional[Dict[str, Any]], str, int, Dict[str, str], str]:
+        nonlocal escalated_once, escalation_reason
+        escalated_once = True
+        escalation_reason = reason
+
+        # Try out-of-process refresh_tool first when configured
+        if auth_spec["refresh_tool"] and auth_spec["refresh_tool"] != tool_name:
+            ref_res = call_tool(
+                auth_spec["refresh_tool"],
+                params={},
+                mode="snapshot",
+                format_mode="raw",
+                timeout_s=timeout_s,
+                cfg=conf,
+                _is_refresh_attempt=True,
+            )
+            if ref_res.get("ok"):
+                new_hdrs, new_src, _ = resolve_out_of_process_headers()
+                if new_hdrs:
+                    r, em, ms = fetch_single_page(first_page_params, use_bridge=False, headers_override=new_hdrs, source_mode=new_src)
+                    if not _is_auth_error_response(r, auth_spec):
+                        return r, em, ms, new_hdrs, new_src
+
+        if tier == "snapshot_only" or norm_mode in ("snapshot", "replay"):
+            return None, "", 0, {}, ""
+
+        ok_b, b_err = ensure_bridge_ready()
+        if not ok_b:
+            return None, "", 0, {}, b_err
+
+        r, em, ms = fetch_single_page(first_page_params, use_bridge=True)
+        # Re-read auth_snapshot.json refreshed by the bridge call for subsequent fast Keep-Alive pages
+        refreshed_hdrs, refreshed_src, _ = resolve_out_of_process_headers()
+        return r, em, ms, refreshed_hdrs, refreshed_src
+
+    merged_items: List[Any] = []
+    seen_tokens = set()
+    total_items_raw = 0
+    per_page_telemetry: List[Dict[str, Any]] = []
+    first_parsed: Any = None
+    last_resp: Optional[Dict[str, Any]] = None
+    stopped_reason = "reached_requested_pages"
+
+    def record_page_result(
+        page_label: int,
+        resp: Dict[str, Any],
+        page_ms: int,
+    ) -> Tuple[List[Any], Any, int, bool]:
+        nonlocal total_items_raw, first_parsed, last_resp
+        last_resp = resp
+        status = int(resp.get("status_code") or 0)
+        items, parsed = _extract_page_items(str(resp.get("body") or ""), pag_spec)
+        if first_parsed is None and parsed is not None:
+            first_parsed = parsed
+        total_items_raw += len(items)
+        new_count = 0
+        for item in items:
+            tok = _item_dedup_token(item, pag_spec["dedup_key"])
+            if tok not in seen_tokens:
+                seen_tokens.add(tok)
+                merged_items.append(item)
+                new_count += 1
+        per_page_telemetry.append({
+            "page": page_label,
+            "status": status,
+            "items": len(items),
+            "new_items": new_count,
+            "ms": page_ms,
+        })
+        ok_http = bool(resp.get("success")) and not _is_auth_error_response(resp, auth_spec)
+        return items, parsed, new_count, ok_http
+
+    try:
+        use_bridge_only = (
+            norm_mode in ("bridge", "headless")
+            or (norm_mode == "auto" and tier == "bridge_required")
+        )
+        if use_bridge_only:
+            ok_b, b_err = ensure_bridge_ready()
+            if not ok_b:
+                return {
+                    "ok": False,
+                    "error": f"Bridge/headless unavailable for {pkg}: {b_err}",
+                    "tool": tool_name,
+                    "package": pkg,
+                    "execution_mode": "headless_wake_bridge" if norm_mode != "bridge" else "host_bridge",
+                    "headless_woken": headless_woken,
+                    "headless_stopped": False,
+                    "auth_snapshot_version": _format_snapshot_version(load_auth_snapshot(pkg, conf)[1]),
+                }
+            execution_mode = "headless_wake_bridge" if headless_woken else "host_bridge"
+
+        if strategy == "cursor_sequential":
+            cur_hdrs, cur_src, _ = ({}, "", False) if use_bridge_only else resolve_out_of_process_headers()
+            first_cursor_val: Optional[str] = None
+            next_cursor_val: Optional[str] = None
+            seen_cursors = set()
+
+            for idx in range(pages):
+                p_params = build_page_params(idx, first_cursor_val, next_cursor_val)
+                page_label = pag_spec["start_page"] + idx
+
+                if use_bridge_only:
+                    resp, em, p_ms = fetch_single_page(p_params, use_bridge=True)
+                elif cur_hdrs:
+                    resp, em, p_ms = fetch_single_page(p_params, use_bridge=False, headers_override=cur_hdrs, source_mode=cur_src)
+                elif norm_mode in ("snapshot", "replay"):
+                    resp, em, p_ms = fetch_single_page(p_params, use_bridge=False, headers_override={}, source_mode="replay_fallback")
+                else:
+                    # No snapshot headers yet -> escalate once on first page
+                    esc_resp, esc_em, esc_ms, new_hdrs, new_src = escalate_auth_once(p_params, "no_auth_snapshot")
+                    if esc_resp is not None:
+                        resp, em, p_ms = esc_resp, esc_em, esc_ms
+                        if new_hdrs:
+                            cur_hdrs, cur_src = new_hdrs, new_src
+                        else:
+                            use_bridge_only = True
+                    else:
+                        resp, em, p_ms = fetch_single_page(p_params, use_bridge=False, headers_override={}, source_mode="replay_fallback")
+
+                if not use_bridge_only and _is_auth_error_response(resp, auth_spec) and not escalated_once and norm_mode == "auto":
+                    esc_resp, esc_em, esc_ms, new_hdrs, new_src = escalate_auth_once(
+                        p_params, f"auth_error(status={resp.get('status_code', 0)})"
+                    )
+                    if esc_resp is not None:
+                        resp, em, p_ms = esc_resp, esc_em, esc_ms
+                        if new_hdrs:
+                            cur_hdrs, cur_src = new_hdrs, new_src
+                        else:
+                            use_bridge_only = True
+
+                execution_mode = em or execution_mode
+                items, parsed, new_count, ok_http = record_page_result(page_label, resp, p_ms)
+                if not ok_http:
+                    stopped_reason = f"http_error_{resp.get('status_code', 0)}"
+                    break
+                if len(items) == 0:
+                    stopped_reason = "empty_page"
+                    break
+                if new_count == 0:
+                    stopped_reason = "duplicate_page"
+                    break
+
+                if idx + 1 < pages:
+                    if pag_spec["first_cursor_from"] and first_cursor_val is None:
+                        first_cursor_val = _extract_cursor_value(parsed, items, pag_spec["first_cursor_from"])
+                    if pag_spec["next_cursor_from"]:
+                        cand_next = _extract_cursor_value(parsed, items, pag_spec["next_cursor_from"])
+                        if not cand_next:
+                            stopped_reason = "no_next_cursor"
+                            break
+                        if cand_next in seen_cursors:
+                            stopped_reason = "cursor_repeated"
+                            break
+                        seen_cursors.add(cand_next)
+                        next_cursor_val = cand_next
+
+        else:
+            # strategy == "page_parallel"
+            cur_hdrs, cur_src, is_warm = ({}, "", False) if use_bridge_only else resolve_out_of_process_headers()
+            remaining_indices = list(range(pages))
+
+            # If snapshot is missing/cold under auto mode, warm page 0 first so we don't fire
+            # N doomed requests in parallel before escalating auth.
+            if not use_bridge_only and norm_mode == "auto" and not is_warm and remaining_indices:
+                idx0 = remaining_indices.pop(0)
+                p0 = build_page_params(idx0)
+                page_label0 = pag_spec["start_page"] + idx0
+                if cur_hdrs:
+                    r0, em0, ms0 = fetch_single_page(p0, use_bridge=False, headers_override=cur_hdrs, source_mode=cur_src)
+                    if _is_auth_error_response(r0, auth_spec) and not escalated_once:
+                        er, eem, ems, nh, ns = escalate_auth_once(p0, f"auth_error(status={r0.get('status_code', 0)})")
+                        if er is not None:
+                            r0, em0, ms0 = er, eem, ems
+                            if nh:
+                                cur_hdrs, cur_src = nh, ns
+                            else:
+                                use_bridge_only = True
+                else:
+                    er, eem, ems, nh, ns = escalate_auth_once(p0, "no_auth_snapshot")
+                    if er is not None:
+                        r0, em0, ms0 = er, eem, ems
+                        if nh:
+                            cur_hdrs, cur_src = nh, ns
+                        else:
+                            use_bridge_only = True
+                    else:
+                        r0, em0, ms0 = fetch_single_page(p0, use_bridge=False, headers_override={}, source_mode="replay_fallback")
+
+                execution_mode = em0 or execution_mode
+                items0, _p0, new0, ok0 = record_page_result(page_label0, r0, ms0)
+                if not ok0:
+                    stopped_reason = f"http_error_{r0.get('status_code', 0)}"
+                    remaining_indices = []
+                elif len(items0) == 0:
+                    stopped_reason = "empty_page"
+                    remaining_indices = []
+                elif new0 == 0:
+                    stopped_reason = "duplicate_page"
+                    remaining_indices = []
+
+            # Fetch remaining pages in parallel waves of size eff_concurrency
+            pos = 0
+            while pos < len(remaining_indices):
+                wave = remaining_indices[pos : pos + eff_concurrency]
+                pos += len(wave)
+
+                def _run_one(idx: int) -> Tuple[int, Dict[str, Any], str, int]:
+                    pp = build_page_params(idx)
+                    r, em, ms = fetch_single_page(
+                        pp,
+                        use_bridge=use_bridge_only,
+                        headers_override=cur_hdrs,
+                        source_mode=cur_src or "replay_fallback",
+                    )
+                    return idx, r, em, ms
+
+                wave_results: Dict[int, Tuple[Dict[str, Any], str, int]] = {}
+                if len(wave) == 1:
+                    i0, r, em, ms = _run_one(wave[0])
+                    wave_results[i0] = (r, em, ms)
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(wave)) as pool_exec:
+                        futs = [pool_exec.submit(_run_one, idx) for idx in wave]
+                        for fut in futs:
+                            i_res, r, em, ms = fut.result()
+                            wave_results[i_res] = (r, em, ms)
+
+                # If ANY page in this wave hit an auth error (e.g. warm snapshot just expired),
+                # escalate ONCE and retry failed pages concurrently!
+                if not use_bridge_only and norm_mode == "auto" and not escalated_once:
+                    failed_indices = [
+                        idx for idx in wave if _is_auth_error_response(wave_results[idx][0], auth_spec)
+                    ]
+                    if failed_indices:
+                        first_fail = failed_indices[0]
+                        first_status = wave_results[first_fail][0].get("status_code", 0)
+                        er, eem, ems, nh, ns = escalate_auth_once(
+                            build_page_params(first_fail),
+                            f"auth_error(status={first_status})",
+                        )
+                        if er is not None:
+                            wave_results[first_fail] = (er, eem, ems)
+                            if nh:
+                                cur_hdrs, cur_src = nh, ns
+                            else:
+                                use_bridge_only = True
+                            retry_rest = failed_indices[1:]
+                            if retry_rest:
+                                with concurrent.futures.ThreadPoolExecutor(max_workers=len(retry_rest)) as retry_exec:
+                                    rfuts = [
+                                        retry_exec.submit(
+                                            lambda ix: (
+                                                ix,
+                                                *fetch_single_page(
+                                                    build_page_params(ix),
+                                                    use_bridge=use_bridge_only,
+                                                    headers_override=cur_hdrs,
+                                                    source_mode=cur_src or "auth_snapshot",
+                                                ),
+                                            ),
+                                            ix,
+                                        )
+                                        for ix in retry_rest
+                                    ]
+                                    for rf in rfuts:
+                                        ix_r, rr, rem, rms = rf.result()
+                                        if not use_bridge_only and _is_auth_error_response(rr, auth_spec) and bridge_active:
+                                            rr, rem, rms = fetch_single_page(build_page_params(ix_r), use_bridge=True)
+                                        wave_results[ix_r] = (rr, rem, rms)
+
+                # Merge wave in strict page order and check early-stop conditions
+                stop_after_wave = False
+                for idx in wave:
+                    resp, em, p_ms = wave_results[idx]
+                    if em:
+                        execution_mode = em
+                    page_label = pag_spec["start_page"] + idx
+                    items, _parsed, new_count, ok_http = record_page_result(page_label, resp, p_ms)
+                    if not ok_http:
+                        stopped_reason = f"http_error_{resp.get('status_code', 0)}"
+                        stop_after_wave = True
+                    elif len(items) == 0:
+                        stopped_reason = "empty_page"
+                        stop_after_wave = True
+                    elif new_count == 0:
+                        stopped_reason = "duplicate_page"
+                        stop_after_wave = True
+                if stop_after_wave:
+                    break
+    finally:
+        if headless_woken and auth_spec["stop_after_headless"] and not keep_alive:
+            try:
+                sres = stop_headless(pkg, cfg=conf)
+                headless_stopped = bool(sres.get("ok"))
+            except Exception:
+                headless_stopped = False
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    rf = match["contract"].get("response_format") if isinstance(match["contract"].get("response_format"), dict) else {}
+    if max_items is not None:
+        effective_max_items: Optional[int] = max_items
+    else:
+        per_page_cap = int(rf.get("max_items") or response_formatter.DEFAULT_MAX_ITEMS)
+        effective_max_items = max(pages * per_page_cap, 200)
+
+    merged_payload = _build_merged_synthetic_payload(first_parsed, pag_spec["items_path"], merged_items)
+    formatted = response_formatter.format_response(
+        merged_payload,
+        tool_contract=match["contract"],
+        format_mode=format_mode,
+        max_items_override=effective_max_items,
+    )
+
+    any_ok = any(200 <= p["status"] < 300 for p in per_page_telemetry)
+    _, latest_snap = load_auth_snapshot(pkg, conf)
+    out: Dict[str, Any] = {
+        "ok": any_ok and (len(merged_items) > 0 or stopped_reason == "empty_page"),
+        "tool": tool_name,
+        "package": pkg,
+        "execution_mode": execution_mode or ("headless_wake_bridge" if headless_woken else "auth_snapshot"),
+        "headless_woken": headless_woken,
+        "headless_stopped": headless_stopped,
+        "auth_snapshot_version": _format_snapshot_version(latest_snap),
+        "status_code": per_page_telemetry[0]["status"] if per_page_telemetry else 0,
+        "executed_by": (last_resp or {}).get("executed_by", ""),
+        "pagination": {
+            "strategy": strategy,
+            "pages_requested": pages,
+            "pages_fetched": len(per_page_telemetry),
+            "concurrency": eff_concurrency,
+            "total_items_raw": total_items_raw,
+            "unique_items": len(merged_items),
+            "stopped_reason": stopped_reason,
+            "elapsed_ms": elapsed_ms,
+            "per_page": per_page_telemetry,
+        },
+        "format": formatted,
+    }
+    if escalation_reason:
+        out["escalation_reason"] = escalation_reason
+    if not out["ok"] and last_resp and last_resp.get("error"):
+        out["error"] = last_resp["error"]
+    return out
+
+
 def call_tool(
     tool_name: str,
     params: Optional[Dict[str, Any]] = None,
@@ -1241,6 +2131,9 @@ def call_tool(
     timeout_s: float = 15.0,
     keep_alive: bool = False,
     headless_wait_sec: int = 6,
+    pages: int = 1,
+    concurrency: int = 0,
+    pagination_strategy: str = "auto",
     cfg: Optional[Dict[str, str]] = None,
     _is_refresh_attempt: bool = False,
 ) -> Dict[str, Any]:
@@ -1249,6 +2142,23 @@ def call_tool(
     match = next((t for t in all_tools if t["name"] == tool_name), None)
     if match is None:
         return {"ok": False, "error": f"Tool not found: {tool_name}"}
+
+    clamped_pages = max(1, min(20, int(pages or 1)))
+    if clamped_pages > 1:
+        return _call_tool_multipage(
+            match=match,
+            base_params=params or {},
+            pages=clamped_pages,
+            concurrency=max(0, min(12, int(concurrency or 0))),
+            pagination_strategy=pagination_strategy or "auto",
+            mode=mode,
+            format_mode=format_mode,
+            max_items=max_items,
+            timeout_s=timeout_s,
+            keep_alive=keep_alive,
+            headless_wait_sec=headless_wait_sec,
+            conf=conf,
+        )
 
     pkg = match["package_name"]
     try:
@@ -1541,6 +2451,7 @@ def refine_tool_format(
     tool_name: str,
     response_format: Optional[Dict[str, Any]] = None,
     description: Optional[str] = None,
+    pagination: Optional[Dict[str, Any]] = None,
     do_sync_settled: bool = True,
     cfg: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
@@ -1566,6 +2477,8 @@ def refine_tool_format(
                     item["response_format"] = response_format
                 if description is not None:
                     item["description"] = description
+                if pagination is not None:
+                    item["pagination"] = pagination
                 updated = True
 
     if isinstance(doc.get("apps"), list):
@@ -1696,7 +2609,8 @@ def build_parser() -> argparse.ArgumentParser:
     tl_del.add_argument("name")
     tl_ref = tl_sub.add_parser("refine-format")
     tl_ref.add_argument("tool_name")
-    tl_ref.add_argument("--format-json", required=True, help="JSON string for response_format")
+    tl_ref.add_argument("--format-json", default=None, help="JSON string for response_format")
+    tl_ref.add_argument("--pagination-json", default=None, help="JSON string for pagination spec")
     tl_ref.add_argument("--description", help="Optional updated description")
     tl_ref.add_argument("--no-sync-settled", dest="sync_settled", action="store_false", default=True)
 
@@ -1719,6 +2633,14 @@ def build_parser() -> argparse.ArgumentParser:
     call_p.add_argument("--mode", choices=["auto", "snapshot", "replay", "bridge", "headless"], default="auto")
     call_p.add_argument("--keep-alive", action="store_true", help="Do not stop a freshly woken headless process after the call")
     call_p.add_argument("--wait", type=int, default=6, help="Max seconds to wait if headless wake is triggered")
+    call_p.add_argument("--pages", type=int, default=1, help="Number of pages to fetch (1..20)")
+    call_p.add_argument("--concurrency", type=int, default=0, help="Parallel workers for page_parallel (0=auto, max 12)")
+    call_p.add_argument(
+        "--pagination-strategy",
+        choices=["auto", "page_parallel", "cursor_sequential"],
+        default="auto",
+        help="Override pagination strategy for multi-page calls",
+    )
     call_p.add_argument("--format", dest="fmt", choices=["auto", "projected", "markdown", "raw"], default="auto")
     call_p.add_argument("--max-items", type=int, default=None)
     call_p.add_argument("--timeout", type=float, default=15.0)
@@ -1833,11 +2755,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 _print_result(res, args.json)
                 return 0 if res.get("ok") else 1
             if args.tools_cmd == "refine-format":
-                fmt_obj = json.loads(args.format_json)
+                if args.format_json is None and args.pagination_json is None and args.description is None:
+                    raise ValueError("Provide at least one of --format-json, --pagination-json, or --description")
+                fmt_obj = json.loads(args.format_json) if args.format_json is not None else None
+                pag_obj = json.loads(args.pagination_json) if args.pagination_json is not None else None
                 res = refine_tool_format(
                     args.tool_name,
                     response_format=fmt_obj,
                     description=args.description,
+                    pagination=pag_obj,
                     do_sync_settled=args.sync_settled,
                     cfg=cfg,
                 )
@@ -1877,6 +2803,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 timeout_s=args.timeout,
                 keep_alive=args.keep_alive,
                 headless_wait_sec=args.wait,
+                pages=args.pages,
+                concurrency=args.concurrency,
+                pagination_strategy=args.pagination_strategy,
                 cfg=cfg,
             )
             _print_result(res, args.json)

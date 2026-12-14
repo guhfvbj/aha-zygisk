@@ -102,6 +102,12 @@ class ResponseFormatterTest(unittest.TestCase):
         self.assertEqual("raw", raw_out["mode"])
         self.assertEqual(4, len(raw_out["data"]["data"]))
 
+        # max_items_override=0 disables list truncation for merged multi-page outputs
+        unlimited = response_formatter.format_response(raw, contract, format_mode="auto", max_items_override=0)
+        self.assertFalse(unlimited["truncated"])
+        self.assertEqual(3, unlimited["item_count"])
+        self.assertEqual([200, 201, 202], [item["id"] for item in unlimited["data"]])
+
 
 if __name__ == "__main__":
     unittest.main()

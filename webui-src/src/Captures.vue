@@ -1,10 +1,9 @@
 <script setup>
 import { computed, ref } from 'vue'
-import { MiuixButton, MiuixCard, MiuixIconButton, MiuixProgressIndicator, MiuixSmallTitle, MiuixTabRow } from 'miuix-vue'
+import Segments from './Segments.vue'
 import { useSession, onPage, resource } from './session.js'
 import { parsed, pretty, size, time } from './model.js'
 import Icon from './Icon.vue'
-import AppIcon from './AppIcon.vue'
 import Skeleton from './Skeleton.vue'
 import Details from './Details.vue'
 
@@ -78,33 +77,31 @@ const sections = computed(() => {
 })
 </script>
 <template>
-  <MiuixSmallTitle text="捕获" />
   <p v-if="captures.error" class="error">{{ captures.error }}</p>
   <Skeleton v-if="captures.loading && !captures.data" kind="captures" />
-  <MiuixCard v-for="(app, i) in captures.data" :key="app.package" class="padded reveal capture" :style="{ '--i': Math.min(i, 6) }">
+  <div v-for="(app, i) in captures.data" :key="app.package" class="card padded reveal capture" :style="{ '--i': Math.min(i, 6) }">
     <button class="row app-head" :aria-expanded="selected === app.package" @click="inspect(app.package)">
-      <AppIcon :pkg="app.package" />
       <span class="grow">
         <b>{{ label(app.package) }}</b>
         <span v-if="label(app.package) !== app.package" class="sub">{{ app.package }}</span>
       </span>
-      <MiuixProgressIndicator v-if="pending.has(app.package)" type="circular" :size="18" :stroke-width="2" />
+      <span v-if="pending.has(app.package)" role="progressbar" class="spinner"></span>
       <Icon name="down" :class="{ flipped: selected === app.package }" />
     </button>
-    <div class="row stats">
-      <span class="pill">{{ app.shards }} 分片</span>
-      <span class="pill">{{ size(app.total_bytes) }}</span>
-      <span class="pill">{{ app.captured_unique_endpoints || 0 }} 唯一接口</span>
+    <div class="inline-meta stats">
+      <span>{{ app.shards }} 分片</span>
+      <span>{{ size(app.total_bytes) }}</span>
+      <span>{{ app.captured_unique_endpoints || 0 }} 唯一接口</span>
     </div>
-    <MiuixTabRow class="segments modes" contour role="tablist" :aria-label="label(app.package) + ' 捕获模式'"
-                 :inert="pending.has(app.package) ? '' : null"
-                 :model-value="Math.max(0, modes.indexOf(app.capture_mode))" :tabs="['全量', '仅认证', '仅错误']"
-                 @update:model-value="setMode(app.package, $event)" />
-    <div class="actions">
-      <MiuixButton class="tonal" @click="inspect(app.package)"><Icon name="list" :size="16" />记录</MiuixButton>
-      <MiuixButton :disabled="!app.shards || pending.has(app.package)" @click="exportData(app.package)"><Icon name="export" :size="16" />导出</MiuixButton>
-      <MiuixButton class="danger" :disabled="pending.has(app.package) || !(app.shards || app.captured_unique_endpoints || app.captured_partial_endpoints)"
-                   @click="clear(app.package)"><Icon name="trash" :size="16" />清空</MiuixButton>
+    <Segments class="modes" :aria-label="label(app.package) + ' 捕获模式'"
+              :disabled="pending.has(app.package)"
+              :model-value="Math.max(0, modes.indexOf(app.capture_mode))" :tabs="['全量', '仅认证', '仅错误']"
+              @update:model-value="setMode(app.package, $event)" />
+    <div class="actions capture-actions">
+      <button class="button" @click="inspect(app.package)"><Icon name="list" :size="16" />记录</button>
+      <button class="button" :disabled="!app.shards || pending.has(app.package)" @click="exportData(app.package)"><Icon name="export" :size="16" />导出</button>
+      <button class="button" :disabled="pending.has(app.package) || !(app.shards || app.captured_unique_endpoints || app.captured_partial_endpoints)"
+              @click="clear(app.package)"><Icon name="trash" :size="16" />清空</button>
     </div>
     <div class="accordion" :class="{ open: selected === app.package }" :inert="selected !== app.package ? '' : null">
       <div>
@@ -115,18 +112,21 @@ const sections = computed(() => {
               <select v-model="limit" aria-label="记录条数" @change="tail.load()">
                 <option v-for="n in [20, 35, 50]" :key="n" :value="n">{{ n }} 条</option>
               </select>
-              <MiuixIconButton aria-label="关闭记录" @click="selected = ''"><Icon name="close" /></MiuixIconButton>
+              <button class="icon-button" aria-label="关闭记录" @click="selected = ''"><Icon name="close" /></button>
             </div>
             <div class="sub">{{ time(app.latest_mtime) }}</div>
             <Skeleton v-if="tail.loading && tail.data?.pkg !== app.package" kind="text" :count="2" />
             <p v-else-if="tail.error" class="error">{{ tail.error }}</p>
             <template v-else>
-              <div class="sub mono">{{ tail.data?.path || app.path }}</div>
+              <details class="file-path sub">
+                <summary>{{ (tail.data?.path || app.path || '').split('/').pop() }}</summary>
+                {{ tail.data?.path || app.path }}
+              </details>
               <button v-for="(item, j) in tail.data?.records" :key="j" class="record reveal" @click="inspectRecord(item)">
                 <template v-if="item.data">
-                  <span class="row badges">
-                    <span class="pill accent">{{ item.data.method }}</span>
-                    <span class="pill" :class="item.data.status_code >= 200 && item.data.status_code < 300 ? 'good' : 'bad'">{{ item.data.status_code || 0 }}</span>
+                  <span class="inline-meta">
+                    <span class="method">{{ item.data.method }}</span>
+                    <span :class="item.data.status_code >= 200 && item.data.status_code < 300 ? 'good' : 'bad'">{{ item.data.status_code || 0 }}</span>
                     <span>{{ item.data.stack }}</span><span>{{ item.data.duration_ms ?? '—' }} ms</span>
                   </span>
                   <b class="mono">{{ item.data.host }}{{ item.data.normalized_path || item.data.path || item.data.url }}</b>
@@ -140,11 +140,11 @@ const sections = computed(() => {
         </Transition>
       </div>
     </div>
-  </MiuixCard>
+  </div>
   <div v-if="!captures.loading && !captures.error && !captures.data?.length" class="empty">暂无数据</div>
   <Details v-model="opened" :title="record ? record.method + ' · ' + record.status_code : '原始记录'"
            :subtitle="record && [record.endpoint_key || record.url, time(record.timestamp_ms)].join(' · ')"
            :sections="sections" :json="record && !rawMode ? pretty(record) : entry?.raw">
-    <MiuixTabRow v-if="record" v-model="rawMode" role="tablist" class="segments mt" :tabs="['格式化', '原始']" contour />
+    <Segments v-if="record" v-model="rawMode" class="mt" :tabs="['格式化', '原始']" />
   </Details>
 </template>

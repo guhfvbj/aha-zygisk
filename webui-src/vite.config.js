@@ -7,20 +7,6 @@ export default defineConfig({
   plugins: [
     vue(),
     {
-      // These Miuix components only need motion-v's domAnimation feature set.
-      // Use the public LazyMotion entry to leave out layout projection and drag.
-      name: 'miuix-motion',
-      enforce: 'pre',
-      resolveId(id, importer) {
-        if (id === 'motion-v' && importer?.includes('/miuix-vue/')) return '\0miuix-motion'
-      },
-      load(id) {
-        if (id === '\0miuix-motion') {
-          return "export { M as Motion, AnimatePresence, animate, motionValue } from 'motion-v'"
-        }
-      },
-    },
-    {
       name: 'offline-vue-errors',
       renderChunk(code) {
         // Retain Vue's error code without the online documentation link.

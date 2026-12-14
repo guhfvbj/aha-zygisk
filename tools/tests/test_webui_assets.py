@@ -86,17 +86,20 @@ class WebUiStaticAssetsTest(unittest.TestCase):
         self.assertIn("data-tab-target", app_js)
         for label in ('["运行","日志"]', '["应用","配置文件"]', "运行诊断", "Logcat", "加载演示数据"):
             self.assertIn(label, app_js)
-        for component in ("Card", "Switch", "Button", "IconButton", "SearchBar", "TabRow", "SmallTitle",
-                          "Divider", "BottomSheet", "Dialog", "ProgressIndicator", "Input"):
-            self.assertIn("Miuix" + component, app_js)
+        # Native controls and local Vue components remain in the offline bundle.
+        for control in ('role:"switch"', 'role:"tablist"', 'role:"dialog"', 'type:"search"',
+                        "aria-modal", "aria-checked", "aria-selected", "aria-expanded",
+                        "复制 JSON", "同步去重", "复制命令", "全部展开", "全部折叠"):
+            self.assertIn(control, app_js)
         for token in ("--primary", "--onPrimary", "--surface", "--surfaceContainer", "--onSurface",
-                      "--outlineVariant", "--error", "--m-color-primary", ".m-theme-dark",
+                      "--outlineVariant", "--error", "--accent", "--card", ".segments", ".switch",
                       "--window-inset-top", "--window-inset-bottom", "env(safe-area-inset-top",
                       "env(safe-area-inset-bottom", ".app-icon", "prefers-color-scheme:dark",
                       "prefers-reduced-motion:reduce", "@keyframes shimmer", "grid-template-rows:0fr",
                       "grid-template-rows:1fr", ".forward-enter-from", ".back-enter-from"):
             self.assertIn(token, style_css)
-        def declarations(selector):
+
+        def declarations(selector: str) -> str:
             match = re.search(re.escape(selector) + r'\{([^}]+)\}', style_css)
             self.assertIsNotNone(match, f"Missing CSS for {selector}")
             return match.group(1)
@@ -104,15 +107,23 @@ class WebUiStaticAssetsTest(unittest.TestCase):
         bar = declarations(".floating-bar")
         for rule in ("position:fixed", "left:20px", "right:20px", "max-width:400px", "height:64px",
                      "bottom:calc(var(--inset-bottom) + 12px)", "padding:4px", "border-radius:9999px",
-                     "backdrop-filter:blur(24px) saturate(190%) brightness(1.04)", "-webkit-backdrop-filter:",
-                     "radial-gradient", "box-shadow:inset", "var(--nudge"):
+                     "touch-action:none", "box-shadow:inset", "var(--nudge"):
             self.assertIn(rule, bar)
-        self.assertIn("grid-template-columns:repeat(4,", style_css)
+        # The blurred base, moving refraction layer and text render separately.
+        glass = declarations(".floating-bar:before")
+        for rule in ("backdrop-filter:blur(", "-webkit-backdrop-filter:blur(", "saturate(190%)",
+                     "var(--glass-tint)", "radial-gradient", "var(--shine", "var(--rim)", "var(--reflection)"):
+            self.assertIn(rule, glass)
+        self.assertIn("grid-template-columns:repeat(4,", declarations(".bar-track"))
+        self.assertIn("pointer-events:none", declarations(".bar-scrim"))
         lens = declarations(".liquid-lens")
-        for rule in ("width:25%", "height:56px", "border-radius:9999px", "translate3d", "scale("):
+        for rule in ("width:25%", "height:56px", "border-radius:9999px", "translate3d",
+                     "scale(var(--sx", "var(--sy", "pointer-events:none"):
             self.assertIn(rule, lens)
-        self.assertIn(".pressed .liquid-lens", style_css)
-        for event in ("onPointerdown", "onPointermove", "onPointerup", "onPointercancel", "setPointerCapture"):
+        self.assertIn("url(#glass-optics)", declarations(".refract.pressed .liquid-lens"))
+        self.assertIn("feDisplacementMap", app_js)
+        for event in ("onPointerdown", "onPointermove", "onPointerup", "onPointercancel",
+                      "onLostpointercapture", "setPointerCapture", "requestAnimationFrame"):
             self.assertIn(event, app_js)
 
         # Check both bridge call signatures without depending on minified local variable names.
@@ -123,7 +134,7 @@ class WebUiStaticAssetsTest(unittest.TestCase):
             self.assertIn(marker, app_js)
         for command in ("status", "scope-get", "scope-set", "packages", "restart", "captures",
                         "capture-mode", "capture-tail", "capture-export", "capture-clear", "tools",
-                        "tool-delete", "sync-settled", "logs"):
+                        "tool-delete", "sync-settled", "logs", "full", "auth_only", "errors_only"):
             self.assertIn(f'"{command}"', app_js)
 
         # action.sh must not use the grep -c ... || echo 0 double-zero pattern

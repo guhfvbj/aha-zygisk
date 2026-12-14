@@ -1,8 +1,9 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { MiuixButton, MiuixIconButton, MiuixDialog, MiuixTabRow } from 'miuix-vue'
 import { provideSession } from './session.js'
 import Icon from './Icon.vue'
+import Segments from './Segments.vue'
+import Overlay from './Overlay.vue'
 import FloatingBar from './FloatingBar.vue'
 import Overview from './Overview.vue'
 import Logs from './Logs.vue'
@@ -19,10 +20,10 @@ const tabs = [
   { id: 'tools', label: '工具' },
 ]
 const pages = { status: Overview, logs: Logs, scope: Scope, captures: Captures, tools: Tools }
-const { tab, overview, active, refreshId, refreshing, connected, status, toast, dialog, confirming } =
+const { tab, overview, active, refreshId, refreshing, connected, toast, dialog, confirming } =
   provideSession(props.bridge, props.demo)
 const index = computed(() => tabs.findIndex(t => t.id === tab.value))
-const mod = computed(() => status.data?.module)
+const scopePane = ref(0)
 const visited = ref(new Set(['status']))
 const direction = ref('forward')
 watch(active, (next, old) => {
@@ -31,7 +32,7 @@ watch(active, (next, old) => {
   visited.value.add(next)
 })
 function navigate(i) {
-  if (i === 0 && tab.value === 'status') overview.value = 0
+  if (i === 0) overview.value = 0
   tab.value = tabs[i].id
 }
 function openLogs() {
@@ -40,46 +41,45 @@ function openLogs() {
 }
 </script>
 <template>
-  <div class="shell" :inert="confirming ? '' : null">
-    <header class="row topbar">
-      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
-        <path fill="currentColor" d="M14 2q2-1 4 0l12 6q2 1 0 2L18 16q-2 1-4 0L2 10Q0 9 2 8Z"/>
-        <path fill="currentColor" d="M2 15l3-1.5 9 4.5q2 1 4 0l9-4.5 3 1.5q2 1 0 2l-12 6q-2 1-4 0L2 17q-2-1 0-2Z" opacity=".78"/>
-        <path fill="currentColor" d="M2 22l3-1.5 9 4.5q2 1 4 0l9-4.5 3 1.5q2 1 0 2l-12 6q-2 1-4 0L2 24q-2-1 0-2Z" opacity=".5"/>
-      </svg>
-      <h1>ProtoHub</h1>
-      <span class="pill version">{{ mod?.version || 'v0.2.0' }}</span>
-      <i class="dot" :class="{ live: mod?.enabled, off: status.error || mod && !mod.enabled }"></i>
+  <div class="shell">
+    <div class="page-start row">
+      <Segments v-if="tab === 'status'" v-model="overview" :tabs="['运行', '日志']" heading aria-label="概览" />
+      <Segments v-else-if="tab === 'scope'" v-model="scopePane" :tabs="['应用', '配置文件']" heading aria-label="作用域" />
+      <h1 v-else>{{ tab === 'tools' ? '协议工具' : '捕获' }}</h1>
       <div class="grow"></div>
-      <MiuixIconButton aria-label="日志" :class="{ accent: active === 'logs' }" @click="openLogs"><Icon name="terminal" :size="22" /></MiuixIconButton>
-      <MiuixIconButton aria-label="刷新" :disabled="refreshing || !connected" @click="refreshId++">
-        <Icon :class="{ spinning: refreshing }" name="refresh" :size="23" />
-      </MiuixIconButton>
-    </header>
-    <div v-if="!bridge" class="row banner">
-      <Icon name="monitor" :size="17" />
-      <span class="grow">{{ demo ? '本地演示' : '浏览器预览 · 未连接 WebUI' }}</span>
-      <MiuixButton @click="$emit('toggle')">{{ demo ? '退出演示' : '加载演示数据' }}<Icon name="next" :size="13" /></MiuixButton>
+      <button v-if="demo" class="exit-demo" @click="$emit('toggle')">退出演示</button>
+      <button v-if="tab !== 'status'" class="icon-button" aria-label="日志" @click="openLogs">
+        <Icon name="terminal" :size="21" />
+      </button>
+      <button class="icon-button" :aria-label="tab === 'scope' ? '重载' : '刷新'"
+              :disabled="refreshing || !connected" @click="refreshId++">
+        <Icon :class="{ spinning: refreshing }" name="refresh" :size="22" />
+      </button>
+    </div>
+    <div v-if="!connected" class="preview row">
+      <span class="grow">浏览器预览 · 未连接 WebUI</span>
+      <button class="button text-action" @click="$emit('toggle')">加载演示数据</button>
     </div>
     <main>
-      <Transition :name="direction">
-        <MiuixTabRow v-show="tab === 'status'" v-model="overview" role="tablist" class="segments" :tabs="['运行', '日志']" contour />
-      </Transition>
-      <!-- Each visited pane owns its scroll container, including the two overview views. -->
       <Transition v-for="(page, key) in pages" :key="key" :name="direction">
         <section v-if="visited.has(key)" v-show="active === key" :id="'tab-' + key" class="page"
                  :inert="active !== key ? '' : null">
-          <component :is="page" />
+          <component :is="page" v-bind="key === 'scope' ? { pane: scopePane } : {}" />
         </section>
       </Transition>
     </main>
     <FloatingBar :tabs="tabs" :index="index" @select="navigate" />
   </div>
-  <MiuixDialog v-model="confirming" :title="dialog?.title" :summary="dialog?.summary">
-    <div class="actions">
-      <MiuixButton @click="confirming = false">取消</MiuixButton>
-      <MiuixButton class="destructive" @click="confirming = false; dialog.accept()">{{ dialog?.button }}</MiuixButton>
+  <Overlay v-model="confirming" :title="dialog?.title">
+    <h2>{{ dialog?.title }}</h2>
+    <div v-if="dialog?.path" class="confirm-path mono">
+      <template v-for="(part, i) in dialog.path.split('/')" :key="i"><template v-if="i">/<wbr></template>{{ part }}</template>
     </div>
-  </MiuixDialog>
+    <p>{{ dialog?.summary }}</p>
+    <div class="actions">
+      <button class="button" @click="confirming = false">取消</button>
+      <button class="button destructive" @click="confirming = false; dialog.accept()">{{ dialog?.button }}</button>
+    </div>
+  </Overlay>
   <Transition name="toast"><div v-if="toast" role="status" class="toast">{{ toast }}</div></Transition>
 </template>

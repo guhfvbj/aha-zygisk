@@ -80,8 +80,8 @@ export function provideSession(bridge, demo) {
   }
   const dialog = ref(null)
   const confirming = ref(false)
-  function confirm(title, summary, button, accept) {
-    dialog.value = { title, summary, button, accept }
+  function confirm(title, summary, button, accept, path) {
+    dialog.value = { title, summary, button, accept, path }
     confirming.value = true
   }
   const tab = ref('status')

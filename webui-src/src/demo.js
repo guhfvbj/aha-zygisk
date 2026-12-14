@@ -37,12 +37,12 @@ function record(pkg, path, status, duration, data) {
 
 export function createDemo(metadata) {
   const apps = [
-    [shop, '示例商城', '9.2.1', 'bag'], [reader, '云端阅读', '4.1.0', 'book'],
-    [music, '星河音乐', '6.8.3', 'music'], ['com.demo.weather', '天气助手', '2.4.0', 'sun'],
+    [shop, '示例商城', '9.2.1'], [reader, '云端阅读', '4.1.0'],
+    [music, '星河音乐', '6.8.3'], ['com.demo.weather', '天气助手', '2.4.0'],
     ['com.demo.travel', '漫游地图', '3.8.0'], ['com.demo.notes', '随手记', '1.3.1'],
     ['com.android.settings', '设置', '17'], ['com.android.vending', '应用商店', '44.2'],
   ]
-  for (const [pkg, appLabel, versionName, icon] of apps) metadata.set(pkg, { appLabel, versionName, icon })
+  for (const [pkg, appLabel, versionName] of apps) metadata.set(pkg, { appLabel, versionName })
   const pids = new Map([[shop, 14208], [reader, 16754], [shop + ':worker', 14291]])
   let raw = ['# ProtoHub', shop + '  # 主进程', reader, music, shop + ':worker', ''].join('\n')
   const records = new Map([

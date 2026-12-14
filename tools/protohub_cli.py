@@ -45,10 +45,9 @@ DEFAULT_WEBUI_SH = os.environ.get("PROTOHUB_WEBUI_SH", f"{DEFAULT_ACTIVE_DIR}/we
 DEFAULT_SDCARD_ROOT = os.environ.get("PROTOHUB_SDCARD_ROOT", "/sdcard")
 DEFAULT_DATA_ROOT = os.environ.get("PROTOHUB_DATA_ROOT", "/data/data")
 DEFAULT_PROC1_DATA_ROOT = os.environ.get("PROTOHUB_PROC1_DATA_ROOT", "/proc/1/root/data/user/0")
+DEFAULT_ADB_TOOLS_DIR = os.environ.get("PROTOHUB_ADB_TOOLS_DIR", "/data/adb/protohub/tools")
 DEFAULT_TOOLS_DIR = os.environ.get("PROTOHUB_TOOLS_DIR", f"{DEFAULT_ACTIVE_DIR}/tools")
-DEFAULT_SDCARD_TOOLS_DIR = os.environ.get(
-    "PROTOHUB_SDCARD_TOOLS_DIR", f"{DEFAULT_SDCARD_ROOT}/Download/ProtoHubTools"
-)
+DEFAULT_SDCARD_TOOLS_DIR = os.environ.get("PROTOHUB_SDCARD_TOOLS_DIR", DEFAULT_ADB_TOOLS_DIR)
 
 _PKG_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 _PATH_PARAM_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
@@ -96,6 +95,16 @@ def get_config() -> Dict[str, str]:
     modules_root = os.environ.get("PROTOHUB_MODULES_ROOT")
     if not modules_root:
         modules_root = str(Path(active_dir).parent)
+    adb_tools_dir = os.environ.get("PROTOHUB_ADB_TOOLS_DIR") or os.environ.get("PROTOHUB_SDCARD_TOOLS_DIR")
+    if not adb_tools_dir:
+        if active_dir.startswith("/proc/1/root/"):
+            adb_tools_dir = "/proc/1/root/data/adb/protohub/tools"
+        elif os.path.isdir("/data/adb"):
+            adb_tools_dir = "/data/adb/protohub/tools"
+        elif os.path.isdir("/proc/1/root/data/adb"):
+            adb_tools_dir = "/proc/1/root/data/adb/protohub/tools"
+        else:
+            adb_tools_dir = "/data/adb/protohub/tools"
     return {
         "active_dir": active_dir,
         "modules_root": modules_root,
@@ -104,9 +113,8 @@ def get_config() -> Dict[str, str]:
         "data_root": os.environ.get("PROTOHUB_DATA_ROOT", DEFAULT_DATA_ROOT),
         "proc1_data_root": os.environ.get("PROTOHUB_PROC1_DATA_ROOT", DEFAULT_PROC1_DATA_ROOT),
         "tools_dir": os.environ.get("PROTOHUB_TOOLS_DIR", f"{active_dir}/tools"),
-        "sdcard_tools_dir": os.environ.get(
-            "PROTOHUB_SDCARD_TOOLS_DIR", f"{sdcard_root}/Download/ProtoHubTools"
-        ),
+        "adb_tools_dir": adb_tools_dir,
+        "sdcard_tools_dir": adb_tools_dir,
     }
 
 
@@ -212,7 +220,9 @@ def run_webui(args: Sequence[str], cfg: Optional[Dict[str, str]] = None) -> Dict
         env.setdefault("PROTOHUB_MODULES_ROOT", conf.get("modules_root", str(Path(conf["active_dir"]).parent)))
         env.setdefault("PROTOHUB_SDCARD_ROOT", conf["sdcard_root"])
         env.setdefault("PROTOHUB_TOOLS_DIR", conf["tools_dir"])
-        env.setdefault("PROTOHUB_SDCARD_TOOLS_DIR", conf["sdcard_tools_dir"])
+        adb_dir = conf.get("adb_tools_dir") or conf.get("sdcard_tools_dir") or ""
+        env.setdefault("PROTOHUB_ADB_TOOLS_DIR", adb_dir)
+        env.setdefault("PROTOHUB_SDCARD_TOOLS_DIR", adb_dir)
         cmd = ["sh", webui_sh] + list(args)
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=45)
 
@@ -330,7 +340,10 @@ def ping_bridge(pkg: str, cfg: Optional[Dict[str, str]] = None, timeout_s: float
 def list_contract_files(cfg: Optional[Dict[str, str]] = None) -> List[Tuple[str, Path]]:
     conf = cfg or get_config()
     found: List[Tuple[str, Path]] = []
-    for source, raw_dir in (("module", conf["tools_dir"]), ("download", conf["sdcard_tools_dir"])):
+    adb_dir = conf.get("adb_tools_dir") or conf.get("sdcard_tools_dir") or ""
+    for source, raw_dir in (("module", conf["tools_dir"]), ("adb", adb_dir)):
+        if not raw_dir:
+            continue
         d = Path(raw_dir)
         if not d.is_dir():
             continue
@@ -447,11 +460,13 @@ def extract_settled_endpoints_by_pkg(
                     continue
                 for item in items:
                     if isinstance(item, str):
-                        ek = item.strip()
+                        parts = item.strip().split()
+                        ek = f"{parts[0]} {parts[1]}" if len(parts) >= 2 else ""
                         if ek and _ENDPOINT_LINE_RE.match(ek) and ek not in rules:
                             rules.append(ek)
                     elif isinstance(item, dict):
-                        ek = str(item.get("endpoint_key") or "").strip()
+                        parts = str(item.get("endpoint_key") or "").strip().split()
+                        ek = f"{parts[0]} {parts[1]}" if len(parts) >= 2 else ""
                         if ek and _ENDPOINT_LINE_RE.match(ek) and ek not in rules:
                             rules.append(ek)
 
@@ -3014,7 +3029,7 @@ def probe_tool_pagination(
 def put_contract(
     doc: Dict[str, Any],
     filename: Optional[str] = None,
-    target: str = "download",
+    target: str = "adb",
     do_sync_settled: bool = True,
     cfg: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
@@ -3022,7 +3037,9 @@ def put_contract(
     if not isinstance(doc, dict):
         raise ValueError("Contract payload must be a JSON object")
 
-    dst_dir = Path(conf["tools_dir"] if target == "module" else conf["sdcard_tools_dir"])
+    norm_target = "module" if target == "module" else "adb"
+    adb_dir = conf.get("adb_tools_dir") or conf.get("sdcard_tools_dir") or DEFAULT_ADB_TOOLS_DIR
+    dst_dir = Path(conf["tools_dir"] if norm_target == "module" else adb_dir)
     dst_dir.mkdir(parents=True, exist_ok=True)
 
     fname = filename
@@ -3042,7 +3059,7 @@ def put_contract(
     tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, dst)
 
-    result: Dict[str, Any] = {"ok": True, "path": str(dst), "source": target, "name": fname}
+    result: Dict[str, Any] = {"ok": True, "path": str(dst), "source": norm_target, "name": fname}
     if do_sync_settled:
         result["settled_sync"] = sync_settled_endpoints(cfg=conf)
     return result
@@ -3139,7 +3156,7 @@ def distill_package(
     }
     if install:
         result["installed"] = put_contract(
-            draft, filename=f"{pkg}.json", target="download", do_sync_settled=do_sync_settled, cfg=conf
+            draft, filename=f"{pkg}.json", target="adb", do_sync_settled=do_sync_settled, cfg=conf
         )
     elif do_sync_settled:
         result["settled_sync"] = sync_settled_endpoints(target_pkg=pkg, cfg=conf)
@@ -3147,6 +3164,21 @@ def distill_package(
 
 
 # ---------------- CLI Entrypoint ----------------
+
+
+def _parse_json_arg(raw_value: Optional[str], arg_name: str) -> Any:
+    """Parses inline JSON text or '@file.json' path (or '@-' for stdin)."""
+    if raw_value is None:
+        return None
+    text = raw_value.strip()
+    if text == "@-":
+        text = sys.stdin.read()
+    elif text.startswith("@") and len(text) > 1:
+        text = Path(text[1:]).read_text(encoding="utf-8")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON for {arg_name}: {exc}") from exc
 
 
 def _print_result(obj: Any, as_json: bool) -> None:
@@ -3157,6 +3189,19 @@ def _print_result(obj: Any, as_json: bool) -> None:
         print(obj["format"].get("text", ""))
         return
     print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def _normalize_global_json_flag(argv: Optional[Sequence[str]]) -> Optional[List[str]]:
+    """Allow '--json' anywhere on the command line (before or after subcommands)."""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if "--json" not in raw:
+        return raw
+    out: List[str] = ["--json"]
+    for tok in raw:
+        if tok == "--json":
+            continue
+        out.append(tok)
+    return out
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3193,29 +3238,32 @@ def build_parser() -> argparse.ArgumentParser:
     dist = sub.add_parser("distill", help="Distill a package's captured traffic into a contract draft")
     dist.add_argument("package")
     dist.add_argument("--out", help="Optional output file path")
-    dist.add_argument("--install", action="store_true", help="Install draft into ProtoHubTools")
+    dist.add_argument("--install", action="store_true", help="Install draft into /data/adb/protohub/tools")
     dist.add_argument("--sync-settled", action="store_true", help="Sync settled_endpoints.txt")
 
     tl = sub.add_parser("tools", help="Inspect or manage settled tool contracts")
     tl_sub = tl.add_subparsers(dest="tools_cmd", required=True)
+    tl_apps = tl_sub.add_parser("apps", help="List settled apps with tool counts and contract paths")
+    tl_apps.add_argument("--app", help="Optional package filter")
     tl_list = tl_sub.add_parser("list")
     tl_list.add_argument("--app", help="Filter by package name")
+    tl_list.add_argument("--search", "-q", help="Case-insensitive keyword filter on name, description, or endpoint")
     tl_show = tl_sub.add_parser("show")
     tl_show.add_argument("tool_name")
     tl_put = tl_sub.add_parser("put")
     tl_put.add_argument("json_file")
-    tl_put.add_argument("--target", choices=["download", "module"], default="download")
+    tl_put.add_argument("--target", choices=["adb", "module", "download"], default="adb")
     tl_put.add_argument("--filename", help="Optional override filename")
     tl_put.add_argument("--sync-settled", action="store_true", default=True)
     tl_put.add_argument("--no-sync-settled", dest="sync_settled", action="store_false")
     tl_del = tl_sub.add_parser("delete")
-    tl_del.add_argument("source", choices=["module", "download"])
+    tl_del.add_argument("source", choices=["adb", "module", "download"])
     tl_del.add_argument("name")
     tl_ref = tl_sub.add_parser("refine-format")
     tl_ref.add_argument("tool_name")
-    tl_ref.add_argument("--format-json", default=None, help="JSON string for response_format")
-    tl_ref.add_argument("--pagination-json", default=None, help="JSON string for pagination spec")
-    tl_ref.add_argument("--transport-json", default=None, help="JSON string for transport spec")
+    tl_ref.add_argument("--format-json", default=None, help="JSON string or @file for response_format")
+    tl_ref.add_argument("--pagination-json", default=None, help="JSON string or @file for pagination spec")
+    tl_ref.add_argument("--transport-json", default=None, help="JSON string or @file for transport spec")
     tl_ref.add_argument("--description", help="Optional updated description")
     tl_ref.add_argument("--no-sync-settled", dest="sync_settled", action="store_false", default=True)
 
@@ -3268,7 +3316,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_normalize_global_json_flag(argv))
     cfg = get_config()
 
     try:
@@ -3330,8 +3378,51 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0 if res.get("ok") else 1
 
         if args.cmd == "tools":
+            if args.tools_cmd == "apps":
+                items = load_all_tools(app_filter=args.app, cfg=cfg)
+                grouped: Dict[str, Dict[str, Any]] = {}
+                for t in items:
+                    pkg = t["package_name"]
+                    rec = grouped.get(pkg)
+                    if rec is None:
+                        rec = {
+                            "package_name": pkg,
+                            "app_name": t["app_name"],
+                            "tool_count": 0,
+                            "sources": [],
+                            "contract_paths": [],
+                            "tools": [],
+                        }
+                        grouped[pkg] = rec
+                    rec["tool_count"] += 1
+                    if t["source"] not in rec["sources"]:
+                        rec["sources"].append(t["source"])
+                    if t["source_path"] not in rec["contract_paths"]:
+                        rec["contract_paths"].append(t["source_path"])
+                    rec["tools"].append(t["name"])
+                apps_list = list(grouped.values())
+                _print_result(
+                    {
+                        "ok": True,
+                        "count": len(apps_list),
+                        "storage_dirs": [cfg["tools_dir"], cfg["adb_tools_dir"]],
+                        "apps": apps_list,
+                    },
+                    args.json,
+                )
+                return 0
             if args.tools_cmd == "list":
                 items = load_all_tools(app_filter=args.app, cfg=cfg)
+                kw = (args.search or "").strip().lower()
+                if kw:
+                    items = [
+                        t
+                        for t in items
+                        if kw in t["name"].lower()
+                        or kw in t["package_name"].lower()
+                        or kw in str(t["contract"].get("description", "")).lower()
+                        or kw in str(t["contract"].get("endpoint_key", "")).lower()
+                    ]
                 summary = [
                     {
                         "name": t["name"],
@@ -3340,6 +3431,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "method": t["contract"].get("method", ""),
                         "endpoint_key": t["contract"].get("endpoint_key", ""),
                         "description": t["contract"].get("description", ""),
+                        "pagination_strategy": (
+                            t["contract"].get("pagination", {}).get("strategy", "")
+                            if isinstance(t["contract"].get("pagination"), dict)
+                            else ""
+                        ),
                         "source": t["source"],
                     }
                     for t in items
@@ -3377,9 +3473,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     and args.description is None
                 ):
                     raise ValueError("Provide at least one of --format-json, --pagination-json, --transport-json, or --description")
-                fmt_obj = json.loads(args.format_json) if args.format_json is not None else None
-                pag_obj = json.loads(args.pagination_json) if args.pagination_json is not None else None
-                trans_obj = json.loads(args.transport_json) if args.transport_json is not None else None
+                fmt_obj = _parse_json_arg(args.format_json, "--format-json")
+                pag_obj = _parse_json_arg(args.pagination_json, "--pagination-json")
+                trans_obj = _parse_json_arg(args.transport_json, "--transport-json")
                 res = refine_tool_format(
                     args.tool_name,
                     response_format=fmt_obj,
@@ -3413,7 +3509,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0 if res.get("ok") else 1
 
         if args.cmd == "call":
-            params = json.loads(args.params) if args.params else {}
+            params = _parse_json_arg(args.params, "--params") if args.params else {}
             if not isinstance(params, dict):
                 raise ValueError("--params must be a JSON object")
             res = call_tool(
@@ -3434,7 +3530,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0 if res.get("ok") else 1
 
         if args.cmd == "probe-pagination":
-            params = json.loads(args.params) if args.params else {}
+            params = _parse_json_arg(args.params, "--params") if args.params else {}
             if not isinstance(params, dict):
                 raise ValueError("--params must be a JSON object")
             res = probe_tool_pagination(

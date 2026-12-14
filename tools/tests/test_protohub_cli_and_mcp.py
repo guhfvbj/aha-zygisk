@@ -7,6 +7,7 @@ import io
 import json
 import os
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
@@ -143,11 +144,12 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
         self.active_dir = self.root / "active"
         self.tools_dir = self.active_dir / "tools"
         self.sdcard_root = self.root / "sdcard"
-        self.sdcard_tools_dir = self.sdcard_root / "Download" / "ProtoHubTools"
+        self.adb_tools_dir = self.root / "adb" / "protohub" / "tools"
+        self.sdcard_tools_dir = self.adb_tools_dir
         self.data_root = self.root / "data"
         self.proc1_root = self.root / "proc1"
         self.tools_dir.mkdir(parents=True)
-        self.sdcard_tools_dir.mkdir(parents=True)
+        self.adb_tools_dir.mkdir(parents=True)
 
         self.cfg = {
             "active_dir": str(self.active_dir),
@@ -156,7 +158,8 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
             "data_root": str(self.data_root),
             "proc1_data_root": str(self.proc1_root),
             "tools_dir": str(self.tools_dir),
-            "sdcard_tools_dir": str(self.sdcard_tools_dir),
+            "adb_tools_dir": str(self.adb_tools_dir),
+            "sdcard_tools_dir": str(self.adb_tools_dir),
         }
 
         self.contract = {
@@ -1120,6 +1123,59 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_cli_ergonomics_trailing_json_apps_search_at_file_and_noise_strip(self) -> None:
+        # Add noise endpoints with trailing annotations to verify strict METHOD host/path extraction
+        doc = dict(self.contract)
+        doc["noise_endpoints_excluded"] = [
+            "GET 119.29.29.87/d (HTTPDNS)",
+            "POST guid.tpns.tencent.com/guid/v4/register_device (push)",
+        ]
+        (self.adb_tools_dir / "com.example.shop.json").write_text(
+            json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        # Verify _normalize_global_json_flag allows --json after subcommands
+        norm = protohub_cli._normalize_global_json_flag(["tools", "apps", "--json"])
+        self.assertEqual(["--json", "tools", "apps"], norm)
+
+        # Verify @file.json loading
+        pf = self.root / "params.json"
+        pf.write_text('{"page": 2}', encoding="utf-8")
+        self.assertEqual({"page": 2}, protohub_cli._parse_json_arg(f"@{pf}", "--params"))
+
+        # Verify strict endpoint extraction strips trailing annotations
+        by_pkg = protohub_cli.extract_settled_endpoints_by_pkg("com.example.shop", cfg=self.cfg)
+        rules = by_pkg["com.example.shop"]
+        self.assertIn("GET 119.29.29.87/d", rules)
+        self.assertIn("POST guid.tpns.tencent.com/guid/v4/register_device", rules)
+        self.assertFalse(any("(" in r for r in rules))
+
+        # Verify CLI subprocess with trailing --json for `tools apps` and `tools list --search`
+        env = os.environ.copy()
+        env["PROTOHUB_ACTIVE_DIR"] = str(self.active_dir)
+        env["PROTOHUB_TOOLS_DIR"] = str(self.tools_dir)
+        env["PROTOHUB_ADB_TOOLS_DIR"] = str(self.adb_tools_dir)
+        env["PROTOHUB_SDCARD_ROOT"] = str(self.sdcard_root)
+        env["PROTOHUB_DISABLE_NSENTER"] = "1"
+        cli_py = str(TOOLS_DIR / "protohub_cli.py")
+
+        p_apps = subprocess.run(
+            [sys.executable, cli_py, "tools", "apps", "--json"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        apps_res = json.loads(p_apps.stdout)
+        self.assertTrue(apps_res["ok"])
+        self.assertEqual(1, apps_res["count"])
+        self.assertEqual("com.example.shop", apps_res["apps"][0]["package_name"])
+
+        p_search = subprocess.run(
+            [sys.executable, cli_py, "tools", "list", "--search", "feed", "--json"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        search_res = json.loads(p_search.stdout)
+        self.assertEqual(1, search_res["count"])
+        self.assertEqual("shop_get_feed", search_res["tools"][0]["name"])
 
 
 if __name__ == "__main__":

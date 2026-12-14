@@ -46,7 +46,7 @@
     selectedCaptureRecords: [],
     modalRecord: null,
     modalPretty: true,
-    toolsStorageDirs: ['/data/adb/modules/protohub_zygisk/tools', '/sdcard/Download/ProtoHubTools'],
+    toolsStorageDirs: ['/data/adb/modules/protohub_zygisk/tools', '/data/adb/protohub/tools'],
     toolsAgentCommand: 'python3 tools/protohub_cli.py tools list --json\n# MCP stdio server: python3 tools/protohub_mcp.py',
     toolsFiles: [],
     toolsAppGroups: [],
@@ -881,9 +881,9 @@
           content_b64: utf8ToBase64(shopJsonStr),
         },
         {
-          source: 'download',
+          source: 'adb',
           name: 'com.demo.reader.json',
-          path: '/sdcard/Download/ProtoHubTools/com.demo.reader.json',
+          path: '/data/adb/protohub/tools/com.demo.reader.json',
           bytes: utf8ByteLength(readerJsonStr),
           mtime: nowSec - 300,
           content_b64: utf8ToBase64(readerJsonStr),
@@ -1054,7 +1054,7 @@
     if (cmd === 'tools') {
       return Promise.resolve({
         ok: true,
-        storage_dirs: ['/data/adb/modules/protohub_zygisk/tools', '/sdcard/Download/ProtoHubTools'],
+        storage_dirs: ['/data/adb/modules/protohub_zygisk/tools', '/data/adb/protohub/tools'],
         agent_command: 'PROTOHUB_RAW_JSON=1 sh /data/adb/modules/protohub_zygisk/webui.sh tools',
         files: store.toolFiles.slice(),
       });
@@ -1728,7 +1728,7 @@
           '<strong>尚未发现已沉淀的协议工具契约</strong>' +
           '<div>1. 在「捕获」页将目标应用的 <code>capture-*.jsonl</code> 导出至 Download；</div>' +
           '<div>2. 运行离线蒸馏脚本：<code>python3 tools/distill_ndjson.py ./captures -o ./&lt;pkg&gt;.json</code>；</div>' +
-          '<div>3. 将生成的契约 JSON 放入 <code>' + escapeHtml(state.toolsStorageDirs[1] || '/sdcard/Download/ProtoHubTools') + '</code> 或 <code>' + escapeHtml(state.toolsStorageDirs[0] || '/data/adb/modules/protohub_zygisk/tools') + '</code>，刷新即可按应用展示并供外部 Agent 读取。</div>' +
+          '<div>3. 将生成的契约 JSON 放入 <code>' + escapeHtml(state.toolsStorageDirs[1] || '/data/adb/protohub/tools') + '</code> 或 <code>' + escapeHtml(state.toolsStorageDirs[0] || '/data/adb/modules/protohub_zygisk/tools') + '</code>，刷新即可按应用展示并供外部 Agent 读取。</div>' +
         '</div>';
       return;
     }

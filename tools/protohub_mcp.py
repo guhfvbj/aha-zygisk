@@ -62,7 +62,7 @@ META_TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "package": {"type": "string", "description": "Target Android package name"},
-                "install": {"type": "boolean", "description": "Install draft JSON into ProtoHubTools", "default": False},
+                "install": {"type": "boolean", "description": "Install draft JSON into /data/adb/protohub/tools", "default": False},
                 "sync_settled": {"type": "boolean", "description": "Sync settled_endpoints.txt after install", "default": False},
             },
             "required": ["package"],
@@ -76,7 +76,7 @@ META_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "contract": {"type": "object", "description": "Full contract JSON object to write"},
                 "filename": {"type": "string", "description": "Optional filename such as com.coolapk.market.json"},
-                "target": {"type": "string", "enum": ["download", "module"], "default": "download"},
+                "target": {"type": "string", "enum": ["adb", "module", "download"], "default": "adb"},
                 "tool_name": {"type": "string", "description": "Patch a single existing tool instead of writing a full file"},
                 "response_format": {"type": "object", "description": "Updated response_format object when patching tool_name"},
                 "pagination": {"type": "object", "description": "Updated pagination spec when patching tool_name"},
@@ -312,7 +312,7 @@ class ProtoHubMcpServer:
                 res = protohub_cli.put_contract(
                     args["contract"],
                     filename=args.get("filename"),
-                    target=str(args.get("target") or "download"),
+                    target=str(args.get("target") or "adb"),
                     do_sync_settled=do_sync,
                     cfg=cfg,
                 )

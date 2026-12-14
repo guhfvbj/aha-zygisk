@@ -12,8 +12,9 @@ DATA_MEDIA_ROOT="${PROTOHUB_DATA_MEDIA_ROOT:-/data/media/0}"
 DATA_ROOT="${PROTOHUB_DATA_ROOT:-/data/data}"
 PROC1_DATA_ROOT="${PROTOHUB_PROC1_DATA_ROOT:-/proc/1/root/data/user/0}"
 PROC_ROOT="${PROTOHUB_PROC_ROOT:-/proc}"
+ADB_TOOLS_DIR="${PROTOHUB_ADB_TOOLS_DIR:-/data/adb/protohub/tools}"
 TOOLS_DIR="${PROTOHUB_TOOLS_DIR:-$ACTIVE_DIR/tools}"
-SDCARD_TOOLS_DIR="${PROTOHUB_SDCARD_TOOLS_DIR:-$SDCARD_ROOT/Download/ProtoHubTools}"
+SDCARD_TOOLS_DIR="${PROTOHUB_SDCARD_TOOLS_DIR:-$ADB_TOOLS_DIR}"
 
 SCOPE_FILE="$ACTIVE_DIR/scope.conf"
 DEX_FILE="$ACTIVE_DIR/dex/classes.dex"
@@ -945,7 +946,7 @@ cmd_tools() {
       "$_tdir_json" "$_sdir_json" "$_acmd_json"
     _first="1"
     _count="0"
-    for _src_tag in module download; do
+    for _src_tag in module adb; do
       if [ "$_src_tag" = "module" ]; then
         _tdir="$TOOLS_DIR"
       else
@@ -984,8 +985,8 @@ cmd_tool_delete() {
   _fname="$2"
   case "$_src_tag" in
     module) _tdir="$TOOLS_DIR" ;;
-    download) _tdir="$SDCARD_TOOLS_DIR" ;;
-    *) emit_error "Invalid tool source: must be module or download" ;;
+    adb|download) _tdir="$SDCARD_TOOLS_DIR" ;;
+    *) emit_error "Invalid tool source: must be adb or module" ;;
   esac
   is_valid_tool_filename "$_fname" || emit_error "Invalid tool filename"
   [ -d "$_tdir" ] && [ ! -L "$_tdir" ] || emit_error "Tool directory unavailable"
@@ -1052,8 +1053,9 @@ extract_settled_rules_from_json() {
             arr = substr(s, RSTART, RLENGTH)
             s = substr(s, RSTART + RLENGTH)
             while (match(arr, /"[A-Z*]+ [a-zA-Z0-9._-]+\/[^"\\]*"/)) {
-              val = substr(arr, RSTART + 1, RLENGTH - 2)
-              if (pkg != "") print pkg "\t" val
+              raw_item = substr(arr, RSTART + 1, RLENGTH - 2)
+              nparts = split(raw_item, parts, /[ \t]+/)
+              if (pkg != "" && nparts >= 2) print pkg "\t" parts[1] " " parts[2]
               arr = substr(arr, RSTART + RLENGTH)
             }
           }

@@ -540,7 +540,7 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         files_by_name = {f["name"]: f for f in res["files"]}
         self.assertEqual({"com.example.shop.json", "com.demo.idle.json"}, set(files_by_name.keys()))
         self.assertEqual("module", files_by_name["com.example.shop.json"]["source"])
-        self.assertEqual("download", files_by_name["com.demo.idle.json"]["source"])
+        self.assertEqual("adb", files_by_name["com.demo.idle.json"]["source"])
         decoded_shop = json.loads(base64.b64decode(files_by_name["com.example.shop.json"]["content_b64"]).decode("utf-8"))
         self.assertEqual("protohub.contract.draft.v1", decoded_shop["schema_version"])
 
@@ -556,8 +556,8 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
             self.assertNotEqual(0, rc, f"Expected rejection for ({src}, {name})")
             self.assertFalse(bad["ok"])
 
-        # Valid deletion succeeds
-        rc, deleted = self._run_webui("tool-delete", "download", "com.demo.idle.json")
+        # Valid deletion succeeds (both canonical "adb" and backwards-compat alias "download")
+        rc, deleted = self._run_webui("tool-delete", "adb", "com.demo.idle.json")
         self.assertEqual(0, rc)
         self.assertTrue(deleted["deleted"])
         self.assertFalse((self.sdcard_tools_dir / "com.demo.idle.json").exists())

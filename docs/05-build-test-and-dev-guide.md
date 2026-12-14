@@ -88,7 +88,7 @@ node --check zygisk-module/webroot/app.js
 1. **概览（Status）**：查看模块版本、启用态、Zygisk 实现与版本、活跃 DEX 体积与 SHA-256 前 12 位、白名单计数，监控运行中托管进程的 PID 与 `resident_so_maps=0` 卸载状态，并支持一键强停目标应用。
 2. **作用域（Scope）**：支持**应用勾选模式**（优先调用 SukiSU / KernelSU 原生 `getPackagesInfo` 与 `ksu://icon/<pkg>` 展示应用图标、中文/本地化应用名称与版本号，支持按应用名或包名搜索、按「仅第三方 / 仅已启用 / 全部应用」筛选、增量加载与保留现有 `:suffix` 子进程与注释批量保存）与**原始 `scope.conf` 文本模式**（实时执行与 `scope.hpp` 同构校验并原子替换），免重启并在应用下次冷启动生效。
 3. **捕获（Captures）**：展示白名单各应用的 `capture-*.jsonl` 分片统计（自动兼容 `/proc/1/root/data/user/0/<pkg>` 挂载命名空间回退），展开预览最近捕获记录（方法、状态码、协议栈、归一化路径、采样原因、重复抑制数、耗时、页面 Activity），点击单条可在抽屉弹窗查看完整原始请求/响应头与正文，并支持一键**导出到 `/sdcard/Download/ProtoHubCaptures/<pkg>/`** 与带二次确认的**清空分片**。
-4. **工具（Tools）**：按应用分组展示已蒸馏沉淀的结构化协议工具契约（同时扫描 `/data/adb/modules/protohub_zygisk/tools/` 与 `/sdcard/Download/ProtoHubTools/`，兼容 `tools/distill_ndjson.py` 的 `protohub.contract.draft.v1` 输出及单应用工具注册表 JSON），支持查看参数与输入/输出 Schema、复制单个工具契约 JSON 以及复制外部 Agent 读取命令（`PROTOHUB_RAW_JSON=1 sh /data/adb/modules/protohub_zygisk/webui.sh tools`）。
+4. **工具（Tools）**：按应用分组展示已蒸馏沉淀的结构化协议工具契约（同时扫描 `/data/adb/modules/protohub_zygisk/tools/` 与 `/data/adb/protohub/tools/`，兼容 `tools/distill_ndjson.py` 的 `protohub.contract.draft.v1` 输出及单应用工具注册表 JSON），支持查看参数与输入/输出 Schema、复制单个工具契约 JSON 以及复制外部 Agent 读取命令（`PROTOHUB_RAW_JSON=1 sh /data/adb/modules/protohub_zygisk/webui.sh tools`）。
 5. **日志（Logs）**：查看 `action.sh` 只读诊断摘要与 `ProtoHubZygisk` 近期 Logcat，支持按等级与关键词筛选及一键复制。
 
 > 若在普通桌面/手机浏览器直接打开 `zygisk-module/webroot/index.html`，页面会提示需在 SukiSU Ultra / KernelSU / APatch WebUI 中使用，并提供可选「加载演示数据预览」便于离线验收界面交互。

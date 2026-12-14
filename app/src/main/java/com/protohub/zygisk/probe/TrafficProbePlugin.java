@@ -257,6 +257,9 @@ public final class TrafficProbePlugin implements HostPlugin {
         if (sink == null && context.getApplicationContext() != null) {
             sink = RotatingNdjsonWriter.createForContext(context.getApplicationContext());
         }
+        String captureDirLabel = (sink instanceof RotatingNdjsonWriter)
+                ? ((RotatingNdjsonWriter) sink).getOutputDir().getAbsolutePath()
+                : (sink != null ? sink.getClass().getSimpleName() : "none");
         pipeline = new CapturePipeline(
                 new TrafficNoiseFilter(),
                 new PreciseRedundancySampler(),
@@ -268,7 +271,11 @@ public final class TrafficProbePlugin implements HostPlugin {
         int attached = runProbesOnce(context);
         RuntimeLogger.i("TrafficProbePlugin attached (process=" + context.getProcessName()
                 + ", initialProbesAttached=" + attached
-                + ", liveClients=" + clientRegistry.totalAliveCount() + ")");
+                + ", retrofit=" + clientRegistry.countAlive(HostClientRegistry.ClientType.RETROFIT)
+                + ", okhttp=" + clientRegistry.countAlive(HostClientRegistry.ClientType.OKHTTP)
+                + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP)
+                + ", liveClients=" + clientRegistry.totalAliveCount()
+                + ", captureDir=" + captureDirLabel + ")");
 
         startBoundedRescan();
     }
@@ -281,7 +288,10 @@ public final class TrafficProbePlugin implements HostPlugin {
         currentContext = context;
         pageTracker.attach(context.getApplication());
         int attached = runProbesOnce(context);
-        RuntimeLogger.i("TrafficProbePlugin rebound after Application swap (newlyAttached=" + attached + ")");
+        RuntimeLogger.i("TrafficProbePlugin rebound after Application swap (newlyAttached=" + attached
+                + ", retrofit=" + clientRegistry.countAlive(HostClientRegistry.ClientType.RETROFIT)
+                + ", okhttp=" + clientRegistry.countAlive(HostClientRegistry.ClientType.OKHTTP)
+                + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP) + ")");
     }
 
     @Override
@@ -351,9 +361,17 @@ public final class TrafficProbePlugin implements HostPlugin {
                     int newlyAttached = runProbesOnce(ctx);
                     if (newlyAttached > 0) {
                         RuntimeLogger.i("TrafficProbePlugin deferred rescan attached "
-                                + newlyAttached + " client(s)");
+                                + newlyAttached + " client(s) (retrofit="
+                                + clientRegistry.countAlive(HostClientRegistry.ClientType.RETROFIT)
+                                + ", okhttp=" + clientRegistry.countAlive(HostClientRegistry.ClientType.OKHTTP)
+                                + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP) + ")");
                     }
                 }
+            }
+            AppRuntimeContext finalCtx = currentContext;
+            if (!detached.get() && finalCtx != null && clientRegistry.totalAliveCount() == 0) {
+                RuntimeLogger.i("TrafficProbePlugin deferred rescans completed with 0 live clients (process="
+                        + finalCtx.getProcessName() + ")");
             }
         }, "protohub-probe-rescan");
         worker.setDaemon(true);

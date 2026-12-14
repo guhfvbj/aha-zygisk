@@ -30,13 +30,15 @@ constexpr const char *kDisablePath = "/data/adb/modules/protohub_zygisk/disable"
 constexpr const char *kRemovePath = "/data/adb/modules/protohub_zygisk/remove";
 constexpr const char *kScopePath = "/data/adb/modules/protohub_zygisk/scope.conf";
 constexpr const char *kDexPath = "/data/adb/modules/protohub_zygisk/dex/classes.dex";
+constexpr const char *kDexRelPath = "dex/classes.dex";
 constexpr const char *kEntryClassName = "com.protohub.zygisk.ZygiskEntry";
 constexpr const char *kEntryMethodName = "onZygiskLoad";
 constexpr const char *kEntryMethodSig = "(Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/reflect/Method;)V";
 
-constexpr uint32_t kCompanionMagic = 0x50485A53u; // "PHZS"
+constexpr uint32_t kCompanionMagic = 0x50485A53u;       // "PHZS" (memfd preferred, inline fallback)
+constexpr uint32_t kCompanionMagicInline = 0x50485A49u; // "PHZI" (explicit inline Unix stream)
 constexpr size_t kMaxDexBytes = 16u * 1024u * 1024u;
-constexpr int kCompanionSocketTimeoutMs = 1000;
+constexpr int kCompanionSocketTimeoutMs = 1500;
 
 constexpr uint32_t kReplyModeError = 0u;
 constexpr uint32_t kReplyModeNotScoped = 1u;
@@ -214,6 +216,29 @@ uint8_t *readSnapshot(const char *path, const struct stat &expected) {
     return buf;
 }
 
+uint8_t *readRegularDexAlloc(int fd, size_t &outSize) {
+    outSize = 0;
+    if (fd < 0) return nullptr;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return nullptr;
+    }
+    if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > kMaxDexBytes) {
+        return nullptr;
+    }
+    const auto sz = static_cast<size_t>(st.st_size);
+    auto *buf = static_cast<uint8_t *>(malloc(sz));
+    if (buf == nullptr) {
+        return nullptr;
+    }
+    if (!readFileExact(fd, buf, sz) || !isValidDexMagic(buf, sz)) {
+        free(buf);
+        return nullptr;
+    }
+    outSize = sz;
+    return buf;
+}
+
 int createSealedMemfdFromBuffer(const uint8_t *data, size_t size) {
 #ifdef __NR_memfd_create
     int mfd = static_cast<int>(syscall(__NR_memfd_create, "", MFD_CLOEXEC | MFD_ALLOW_SEALING));
@@ -314,7 +339,7 @@ bool recvReplyWithFd(int sock, CompanionReply &reply, int &outFd, RecvDiag *diag
         return false;
     }
 
-    // Always drain SCM_RIGHTS descriptors so no fd leaks even on partial/truncated replies.
+    // Drain SCM_RIGHTS descriptors so no fd leaks even on partial/truncated replies.
     // Non-SCM_RIGHTS ancillary headers (e.g. SCM_CREDENTIALS / SCM_SECURITY) are ignored safely.
     int extraFds = 0;
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
@@ -348,10 +373,6 @@ bool recvReplyWithFd(int sock, CompanionReply &reply, int &outFd, RecvDiag *diag
         return false;
     }
 
-    if ((msg.msg_flags & MSG_CTRUNC) != 0) {
-        LOGW("recvReplyWithFd observed MSG_CTRUNC (flags=0x%x, mode=%u, fd=%d)",
-                msg.msg_flags, reply.mode, outFd);
-    }
     if (extraFds > 0) {
         LOGW("recvReplyWithFd closed %d unexpected extra SCM_RIGHTS fd(s)", extraFds);
     }
@@ -401,15 +422,27 @@ struct CompanionScopeCache {
     size_t count = 0;
 };
 
-struct CompanionMemfdCache {
+struct CompanionDexCache {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     struct stat stamp {};
     int mfd = -1;
+    uint8_t *raw = nullptr;
     size_t size = 0;
 };
 
 CompanionScopeCache g_scope_cache;
-CompanionMemfdCache g_dex_cache;
+CompanionDexCache g_dex_cache;
+
+void clearDexCacheLocked(CompanionDexCache &cache) {
+    if (cache.mfd >= 0) {
+        close(cache.mfd);
+        cache.mfd = -1;
+    }
+    free(cache.raw);
+    cache.raw = nullptr;
+    cache.size = 0;
+    memset(&cache.stamp, 0, sizeof(cache.stamp));
+}
 
 bool isProcessScopedInCompanion(const char *procName) {
     auto &cache = g_scope_cache;
@@ -443,9 +476,7 @@ bool isProcessScopedInCompanion(const char *procName) {
     pthread_mutex_unlock(&cache.mu);
     if (retired) {
         pthread_mutex_lock(&g_dex_cache.mu);
-        if (g_dex_cache.mfd >= 0) close(g_dex_cache.mfd);
-        g_dex_cache.mfd = -1;
-        g_dex_cache.size = 0;
+        clearDexCacheLocked(g_dex_cache);
         pthread_mutex_unlock(&g_dex_cache.mu);
     }
     return matched;
@@ -558,7 +589,7 @@ public:
 
         is_target_ = true;
         LOGI("preAppSpecialize matched %s (dex=%zu bytes, transport=%s)",
-                process_name_, dex_size_, dex_is_mmap_ ? "sealed-memfd" : "inline-buffer");
+                process_name_, dex_size_, dex_transport_);
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
@@ -582,6 +613,7 @@ private:
     void *dex_ptr_ = nullptr;
     size_t dex_size_ = 0;
     bool dex_is_mmap_ = false;
+    const char *dex_transport_ = "none";
 
     void releaseDexMapping() {
         if (dex_ptr_ != nullptr) {
@@ -594,6 +626,145 @@ private:
         dex_ptr_ = nullptr;
         dex_size_ = 0;
         dex_is_mmap_ = false;
+        dex_transport_ = "none";
+    }
+
+    bool mapValidatedMemfd(int recvFd, uint32_t expectedSize, const char *procName) {
+        int seals = fcntl(recvFd, F_GET_SEALS);
+        if (seals < 0) {
+            int sealErr = errno;
+            if (sealErr == EINVAL || sealErr == ENOSYS || sealErr == EPERM) {
+                LOGW("F_GET_SEALS unavailable for %s (errno=%d); proceeding with fstat and DEX header verification",
+                        procName, sealErr);
+            } else {
+                LOGW("F_GET_SEALS failed for %s (errno=%d)", procName, sealErr);
+                close(recvFd);
+                return false;
+            }
+        } else if ((seals & kRequiredSeals) != kRequiredSeals) {
+            LOGW("memfd seals mismatch for %s (seals=0x%x, required=0x%x)",
+                    procName, seals, kRequiredSeals);
+            close(recvFd);
+            return false;
+        }
+
+        struct stat st {};
+        if (fstat(recvFd, &st) != 0 || !S_ISREG(st.st_mode)
+                || static_cast<uint64_t>(st.st_size) != expectedSize) {
+            LOGW("memfd fstat mismatch for %s (errno=%d, mode=0%o, st_size=%lld, reply=%u)",
+                    procName, errno, static_cast<unsigned>(st.st_mode),
+                    static_cast<long long>(st.st_size), expectedSize);
+            close(recvFd);
+            return false;
+        }
+
+        void *mapped = mmap(nullptr, expectedSize, PROT_READ, MAP_PRIVATE, recvFd, 0);
+        int mmapErr = (mapped == MAP_FAILED) ? errno : 0;
+        // Always close memfd before returning from preAppSpecialize so zero FDs remain open.
+        close(recvFd);
+        if (mapped == MAP_FAILED) {
+            LOGW("mmap on companion memfd failed for %s (size=%u, errno=%d)",
+                    procName, expectedSize, mmapErr);
+            return false;
+        }
+        if (!isValidDexMagic(mapped, expectedSize)) {
+            LOGW("invalid DEX header in companion memfd for %s (size=%u)", procName, expectedSize);
+            munmap(mapped, expectedSize);
+            return false;
+        }
+        dex_ptr_ = mapped;
+        dex_size_ = expectedSize;
+        dex_is_mmap_ = true;
+        dex_transport_ = "sealed-memfd";
+        return true;
+    }
+
+    bool readInlineDexFromSocket(int cfd, uint32_t expectedSize, const char *procName) {
+        auto *buf = static_cast<uint8_t *>(malloc(expectedSize));
+        bool ok = (buf != nullptr) && recvSocketExact(cfd, buf, expectedSize);
+        int readErr = ok ? 0 : errno;
+        if (!ok) {
+            LOGW("companion inline DEX read failed for %s (size=%u, errno=%d)",
+                    procName, expectedSize, readErr);
+            free(buf);
+            return false;
+        }
+        if (!isValidDexMagic(buf, expectedSize)) {
+            LOGW("invalid DEX header in inline reply for %s (size=%u)", procName, expectedSize);
+            free(buf);
+            return false;
+        }
+        dex_ptr_ = buf;
+        dex_size_ = expectedSize;
+        dex_is_mmap_ = false;
+        dex_transport_ = "companion-inline";
+        return true;
+    }
+
+    bool loadDexViaCompanionInline(const char *procName, size_t nameLen) {
+        int cfd = api_->connectCompanion();
+        if (cfd < 0) {
+            LOGW("companion inline reconnect failed for %s (errno=%d)", procName, errno);
+            return false;
+        }
+        setSocketTimeoutMsBestEffort(cfd, kCompanionSocketTimeoutMs);
+
+        CompanionRequestHeader req {kCompanionMagicInline, static_cast<uint32_t>(nameLen)};
+        if (!sendSocketExact(cfd, &req, sizeof(req)) || !sendSocketExact(cfd, procName, nameLen)) {
+            LOGW("companion inline request send failed for %s (errno=%d)", procName, errno);
+            close(cfd);
+            return false;
+        }
+
+        CompanionReply reply {};
+        if (!recvSocketExact(cfd, &reply, sizeof(reply))) {
+            LOGW("companion inline reply header failed for %s (errno=%d)", procName, errno);
+            close(cfd);
+            return false;
+        }
+        if (reply.mode != kReplyModeInline || reply.size == 0 || reply.size > kMaxDexBytes) {
+            LOGW("companion inline reply rejected for %s (mode=%u, size=%u)",
+                    procName, reply.mode, reply.size);
+            close(cfd);
+            return false;
+        }
+
+        bool ok = readInlineDexFromSocket(cfd, reply.size, procName);
+        close(cfd);
+        return ok;
+    }
+
+    // Secondary safety net invoked ONLY after Companion confirmed the process is scoped.
+    bool loadDexViaModuleDir(const char *procName) {
+        int dirFd = api_->getModuleDir();
+        if (dirFd < 0) {
+            LOGW("getModuleDir fallback failed for %s (errno=%d)", procName, errno);
+            return false;
+        }
+        int dexFd;
+        do {
+            dexFd = openat(dirFd, kDexRelPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        } while (dexFd < 0 && errno == EINTR);
+        int openErr = (dexFd < 0) ? errno : 0;
+        close(dirFd);
+        if (dexFd < 0) {
+            LOGW("openat(%s) fallback failed for %s (errno=%d)", kDexRelPath, procName, openErr);
+            return false;
+        }
+
+        size_t sz = 0;
+        uint8_t *buf = readRegularDexAlloc(dexFd, sz);
+        close(dexFd);
+        if (buf == nullptr) {
+            LOGW("readRegularDexAlloc fallback failed for %s", procName);
+            return false;
+        }
+
+        dex_ptr_ = buf;
+        dex_size_ = sz;
+        dex_is_mmap_ = false;
+        dex_transport_ = "module-dir";
+        return true;
     }
 
     bool queryScopeAndLoadDexViaCompanion(const char *procName, size_t nameLen) {
@@ -639,81 +810,29 @@ private:
 
         if (reply.mode == kReplyModeMemfd) {
             close(cfd);
-            if (recvFd < 0) {
-                LOGW("companion memfd reply missing fd for %s (flags=0x%x)", procName, diag.msgFlags);
-                return false;
+            if (recvFd >= 0 && mapValidatedMemfd(recvFd, reply.size, procName)) {
+                return true;
             }
-
-            int seals = fcntl(recvFd, F_GET_SEALS);
-            if (seals < 0) {
-                int sealErr = errno;
-                if (sealErr == EINVAL || sealErr == ENOSYS || sealErr == EPERM) {
-                    LOGW("F_GET_SEALS unavailable for %s (errno=%d); proceeding with fstat and DEX header verification",
-                            procName, sealErr);
-                } else {
-                    LOGW("F_GET_SEALS failed for %s (errno=%d)", procName, sealErr);
-                    close(recvFd);
-                    return false;
-                }
-            } else if ((seals & kRequiredSeals) != kRequiredSeals) {
-                LOGW("memfd seals mismatch for %s (seals=0x%x, required=0x%x)",
-                        procName, seals, kRequiredSeals);
-                close(recvFd);
-                return false;
+            // Kernel/SELinux stripped SCM_RIGHTS fd (e.g. MSG_CTRUNC) or memfd mmap was rejected;
+            // process is confirmed scoped, so fall back immediately to companion inline socket stream
+            // and then module-dir read.
+            LOGI("memfd fd unavailable for %s (flags=0x%x); falling back to companion inline stream",
+                    procName, diag.msgFlags);
+            if (loadDexViaCompanionInline(procName, nameLen)) {
+                return true;
             }
-
-            struct stat st {};
-            if (fstat(recvFd, &st) != 0 || !S_ISREG(st.st_mode)
-                    || static_cast<uint64_t>(st.st_size) != reply.size) {
-                LOGW("memfd fstat mismatch for %s (errno=%d, mode=0%o, st_size=%lld, reply=%u)",
-                        procName, errno, static_cast<unsigned>(st.st_mode),
-                        static_cast<long long>(st.st_size), reply.size);
-                close(recvFd);
-                return false;
-            }
-
-            void *mapped = mmap(nullptr, reply.size, PROT_READ, MAP_PRIVATE, recvFd, 0);
-            int mmapErr = (mapped == MAP_FAILED) ? errno : 0;
-            // Always close memfd before returning from preAppSpecialize so zero FDs remain open.
-            close(recvFd);
-            if (mapped == MAP_FAILED) {
-                LOGW("mmap on companion memfd failed for %s (size=%u, errno=%d)",
-                        procName, reply.size, mmapErr);
-                return false;
-            }
-            if (!isValidDexMagic(mapped, reply.size)) {
-                LOGW("invalid DEX header in companion memfd for %s (size=%u)", procName, reply.size);
-                munmap(mapped, reply.size);
-                return false;
-            }
-            dex_ptr_ = mapped;
-            dex_size_ = reply.size;
-            dex_is_mmap_ = true;
-            return true;
+            return loadDexViaModuleDir(procName);
         }
 
         if (recvFd >= 0) close(recvFd);
 
         if (reply.mode == kReplyModeInline) {
-            auto *buf = static_cast<uint8_t *>(malloc(reply.size));
-            bool ok = (buf != nullptr) && recvSocketExact(cfd, buf, reply.size);
-            int readErr = ok ? 0 : errno;
+            bool ok = readInlineDexFromSocket(cfd, reply.size, procName);
             close(cfd);
-            if (!ok) {
-                LOGW("companion inline DEX read failed for %s (size=%u, errno=%d)",
-                        procName, reply.size, readErr);
-                free(buf);
-                return false;
+            if (ok) {
+                return true;
             }
-            if (!isValidDexMagic(buf, reply.size)) {
-                LOGW("invalid DEX header in inline reply for %s (size=%u)", procName, reply.size);
-                free(buf);
-                return false;
-            }
-            dex_ptr_ = buf;
-            dex_size_ = reply.size;
-            dex_is_mmap_ = false;
-            return true;
+            return loadDexViaModuleDir(procName);
         }
 
         close(cfd);
@@ -804,7 +923,7 @@ private:
             return;
         }
 
-        LOGI("Java runtime handed off for %s (memfd unmapped, dlclose scheduled)", process_name_);
+        LOGI("Java runtime handed off for %s (dex buffer released, dlclose scheduled)", process_name_);
     }
 };
 
@@ -812,10 +931,11 @@ void companionHandler(int clientFd) {
     setSocketTimeoutMsBestEffort(clientFd, kCompanionSocketTimeoutMs);
 
     CompanionRequestHeader req {};
-    if (!recvSocketExact(clientFd, &req, sizeof(req))
-            || req.magic != kCompanionMagic
-            || req.nameLen == 0
-            || req.nameLen > kMaxProcessNameLen) {
+    bool validMagic = recvSocketExact(clientFd, &req, sizeof(req))
+            && (req.magic == kCompanionMagic || req.magic == kCompanionMagicInline)
+            && req.nameLen > 0
+            && req.nameLen <= kMaxProcessNameLen;
+    if (!validMagic) {
         CompanionReply err {0u, kReplyModeError};
         sendReplyWithFd(clientFd, err, -1);
         return;
@@ -835,41 +955,45 @@ void companionHandler(int clientFd) {
         return;
     }
 
+    const bool wantInline = (req.magic == kCompanionMagicInline);
     int dupMemfd = -1;
+    uint8_t *inlineCopy = nullptr;
     size_t dexSize = 0;
-    uint8_t *inlineFallback = nullptr;
+
     auto &cache = g_dex_cache;
     pthread_mutex_lock(&cache.mu);
     struct stat st {};
     bool valid = lstat(kDexPath, &st) == 0 && S_ISREG(st.st_mode)
             && st.st_size > 0 && static_cast<uint64_t>(st.st_size) <= kMaxDexBytes;
-    if (!valid || cache.mfd < 0 || !sameFile(cache.stamp, st)) {
-        if (cache.mfd >= 0) close(cache.mfd);
-        cache.mfd = -1;
-        cache.size = 0;
+    if (!valid || cache.raw == nullptr || !sameFile(cache.stamp, st)) {
+        clearDexCacheLocked(cache);
         if (valid) {
             size_t size = static_cast<size_t>(st.st_size);
             uint8_t *raw = readSnapshot(kDexPath, st);
             if (isValidDexMagic(raw, size)) {
-                int mfd = createSealedMemfdFromBuffer(raw, size);
-                if (mfd >= 0) {
-                    cache.mfd = mfd;
-                    cache.size = size;
-                    cache.stamp = st;
-                    free(raw);
-                } else {
-                    // Sealed memfd creation unavailable; transfer the validated snapshot inline.
-                    inlineFallback = raw;
-                    dexSize = size;
-                }
+                cache.raw = raw;
+                cache.size = size;
+                cache.stamp = st;
+                cache.mfd = createSealedMemfdFromBuffer(raw, size);
             } else {
                 free(raw);
             }
         }
     }
-    if (cache.mfd >= 0) {
-        dupMemfd = fcntl(cache.mfd, F_DUPFD_CLOEXEC, 0);
+
+    if (cache.raw != nullptr && cache.size > 0) {
         dexSize = cache.size;
+        if (!wantInline && cache.mfd >= 0) {
+            dupMemfd = fcntl(cache.mfd, F_DUPFD_CLOEXEC, 0);
+        }
+        if (dupMemfd < 0) {
+            // Either caller explicitly requested inline stream (PHZI), memfd creation failed,
+            // or F_DUPFD_CLOEXEC failed; snapshot cached bytes before releasing mutex.
+            inlineCopy = static_cast<uint8_t *>(malloc(dexSize));
+            if (inlineCopy != nullptr) {
+                memcpy(inlineCopy, cache.raw, dexSize);
+            }
+        }
     }
     pthread_mutex_unlock(&cache.mu);
 
@@ -878,11 +1002,15 @@ void companionHandler(int clientFd) {
         close(dupMemfd);
         return;
     }
-    if (inlineFallback != nullptr && dexSize > 0) {
-        if (sendReplyWithFd(clientFd, {static_cast<uint32_t>(dexSize), kReplyModeInline}, -1)) {
-            (void) sendSocketExact(clientFd, inlineFallback, dexSize);
+    if (inlineCopy != nullptr && dexSize > 0) {
+        CompanionReply inlineReply {static_cast<uint32_t>(dexSize), kReplyModeInline};
+        bool hdrOk = wantInline
+                ? sendSocketExact(clientFd, &inlineReply, sizeof(inlineReply))
+                : sendReplyWithFd(clientFd, inlineReply, -1);
+        if (hdrOk) {
+            (void) sendSocketExact(clientFd, inlineCopy, dexSize);
         }
-        free(inlineFallback);
+        free(inlineCopy);
         return;
     }
     sendReplyWithFd(clientFd, {0u, kReplyModeError}, -1);

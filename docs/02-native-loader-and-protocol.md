@@ -82,20 +82,21 @@ Companion 仅读取已发布的活跃模块目录，**绝不读取**未生效的
 ### 3.3 空作用域自动回收 DEX 缓存
 在 `isProcessScopedInCompanion(procName)` 中：
 - 记录刷新前 `previouslyActive = (cache.count > 0)`；
-- 若刷新后 `cache.count == 0`（用户清空了 `scope.conf` 或禁用了模块），在释放 `g_scope_cache.mu` 后再加锁 `g_dex_cache.mu`，主动 `close(g_dex_cache.mfd)` 并将 `g_dex_cache.mfd` 置 `-1`，立即释放 Companion 中封存的匿名内存页。
+- 若刷新后 `cache.count == 0`（用户清空了 `scope.conf` 或禁用了模块），在释放 `g_scope_cache.mu` 后再加锁 `g_dex_cache.mu`，调用 `clearDexCacheLocked(g_dex_cache)` 同时释放封存 `mfd` 与已校验的原始字节缓存 `raw`。
 
 ---
 
 ## 4. Companion 二进制通信协议
 
-通信通道为 Zygisk 提供的 ABI 感知 Unix Domain Socket（`api_->connectCompanion()`），客户端与服务端均通过 `setSocketTimeoutMs(fd, 1000)` 设置 `SO_RCVTIMEO` 与 `SO_SNDTIMEO` 为 `1000 ms`，所有写操作均带 `MSG_NOSIGNAL` 防止 `SIGPIPE`。
+通信通道为 Zygisk 提供的 ABI 感知 Unix Domain Socket（`api_->connectCompanion()`），客户端与服务端均通过 `setSocketTimeoutMsBestEffort(fd, 1500)` 设置尽力而为的 `SO_RCVTIMEO` / `SO_SNDTIMEO`，所有写操作均带 `MSG_NOSIGNAL` 防止 `SIGPIPE`。
 
 ### 4.1 请求帧（Client -> Companion）
 
 ```text
 Offset  Size (bytes)  Field                 Value / Constraint
 ------  ------------  --------------------  ------------------------------------------
-0       4             magic (uint32_t)      0x50485A53u ("PHZS", host endianness)
+0       4             magic (uint32_t)      0x50485A53u ("PHZS") 主请求（优先 sealed memfd）
+                                            0x50485A49u ("PHZI") 内联流请求（无 SCM_RIGHTS FD 传递）
 4       4             nameLen (uint32_t)    1 .. 255 (字节长度，不含 NUL 终止符)
 8       nameLen       procName (UTF-8)      严格通过 protohub::validProcessName 校验
 ```
@@ -111,21 +112,25 @@ Offset  Size (bytes)  Field                 Value
 4       4             mode (uint32_t)       0 = kReplyModeError
                                             1 = kReplyModeNotScoped
                                             2 = kReplyModeMemfd（主路径，附带 1 个 SCM_RIGHTS fd）
-                                            3 = kReplyModeInline（回退路径，memfd 创建受限时紧随 size 字节原始 DEX）
+                                            3 = kReplyModeInline（内联路径，紧随 size 字节原始 DEX）
 ```
 
-### 4.3 `SCM_RIGHTS` 描述符校验、容错与泄漏防护
-- 接收侧 `recvReplyWithFd` 使用 `recvmsg(sock, &msg, MSG_CMSG_CLOEXEC)` 并预留充足的辅助消息缓冲区（`CMSG_SPACE(sizeof(int)) + 256`），防止内核附带 `SCM_CREDENTIALS` / `SCM_SECURITY` 等控制消息时发生 `MSG_CTRUNC`：
+### 4.3 `SCM_RIGHTS` 描述符校验、多层回退与泄漏防护
+- 接收侧 `recvReplyWithFd` 使用 `recvmsg(sock, &msg, MSG_CMSG_CLOEXEC)` 并预留充足的辅助消息缓冲区（`CMSG_SPACE(sizeof(int)) + 256`），避免内核附带 `SCM_CREDENTIALS` / `SCM_SECURITY` 造成控制消息截断：
   - 验证 `recvd == sizeof(CompanionReply)` 且 `(msg.msg_flags & MSG_TRUNC) == 0`；
-  - 遍历 `CMSG_NXTHDR` 时安全忽略非 `SCM_RIGHTS` 辅助头；若出现多余 `SCM_RIGHTS` FD 立即 `close(fd)` 防止描述符泄漏；若观测到 `MSG_CTRUNC` 则输出告警日志并仍以是否成功提取有效 FD 判定。
-- 校验收到的 `recvFd`（`mode == kReplyModeMemfd`）：
+  - 遍历 `CMSG_NXTHDR` 时安全忽略非 `SCM_RIGHTS` 辅助头；若出现多余 `SCM_RIGHTS` FD 立即 `close(fd)` 防止描述符泄漏。
+- **主路径（`mode == kReplyModeMemfd` 且 `recvFd >= 0`）**：
   1. `0 < reply.size <= 16 MiB`；
   2. `fcntl(recvFd, F_GET_SEALS)` 成功时验证包含全部 `kRequiredSeals`（`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL`）；若在受限内核/策略下返回 `EINVAL`/`ENOSYS`/`EPERM`，输出 `LOGW` 并继续通过 `fstat` + DEX 魔数校验；
   3. `fstat(recvFd, &st)` 为常规文件且 `st.st_size == reply.size`；
   4. `mmap(nullptr, reply.size, PROT_READ, MAP_PRIVATE, recvFd, 0)` 后**立即无条件 `close(recvFd)`**，保证跨越 `preAppSpecialize` 返回时进程 FD 表零新增；
   5. 校验 DEX 头部 8 字节 `isValidDexMagic`：`dex\n` + 3 位 ASCII 数字（如 `035`/`039`/`041`）+ `\0`。
-- 若 Companion 侧 `createSealedMemfdFromBuffer` 失败，自动回退为 `kReplyModeInline` 经 Unix Socket 直接传输并校验相同 DEX 魔数，客户端释放时根据 `dex_is_mmap_` 分别调用 `munmap` 或 `free`。
-- `setSocketTimeoutMsBestEffort` 将 `SO_RCVTIMEO`/`SO_SNDTIMEO` 设为尽力而为配置（失败仅记录 `LOGW`，不中断握手）；非作用域进程（`kReplyModeNotScoped`）保持完全静默，仅作用域命中或错误路径记录简洁诊断日志。
+- **SELinux/内核剥离 `SCM_RIGHTS` 时的自动内联回退（`kCompanionMagicInline` / `"PHZI"`）**：
+  - 在严格 SELinux Enforcing 策略（例如 Android 17 `zygote` 与 `ksu` 域间拒绝 `selinux_file_receive`）下，内核会剥离 `SCM_RIGHTS` 描述符并置 `MSG_CTRUNC`（客户端收到 `mode == kReplyModeMemfd` 但 `recvFd == -1`）；
+  - 此时 Companion 已确认该进程属于活跃 `scope.conf`，客户端立即通过 `kCompanionMagicInline`（`"PHZI"`）发起二次轻量连接，直接从 Companion 内存缓存 `CompanionDexCache.raw` 经纯 Unix Socket 数据流（零 `SCM_RIGHTS` 传递）读取 `kReplyModeInline` 字节并校验 `isValidDexMagic`，无需修改任何 SELinux 策略且完整保留免重启 DEX 热更新能力。
+- **二级兜底（`loadDexViaModuleDir`）**：
+  - 仅在 Companion 已确认进程命中作用域且内联流读取也异常失败时，调用 `api_->getModuleDir()` + `openat(dirFd, "dex/classes.dex", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)` 读取并校验常规 DEX 文件，读完立即关闭全部 FD；未命中作用域的进程绝不会触发此路径，保持 Fail-Closed 语义。
+- 客户端在 `postAppSpecialize` 完成 `ByteBuffer` 拷贝后，根据 `dex_is_mmap_` 分别执行 `munmap` 或 `free` 立即释放映射/缓冲；非作用域进程（`kReplyModeNotScoped`）保持完全静默。
 
 ---
 

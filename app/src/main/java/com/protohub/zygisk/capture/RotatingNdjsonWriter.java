@@ -106,8 +106,10 @@ public final class RotatingNdjsonWriter implements CaptureSink {
     public static RotatingNdjsonWriter createForContext(Context appContext) {
         File dir = resolveDefaultCaptureDir(appContext);
         if (dir == null) {
+            RuntimeLogger.w("RotatingNdjsonWriter could not resolve capture directory");
             return null;
         }
+        RuntimeLogger.i("RotatingNdjsonWriter output dir: " + dir.getAbsolutePath());
         return new RotatingNdjsonWriter(
                 dir,
                 DEFAULT_QUEUE_CAPACITY,

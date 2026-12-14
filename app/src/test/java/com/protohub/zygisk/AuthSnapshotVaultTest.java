@@ -227,6 +227,116 @@ public class AuthSnapshotVaultTest {
                 .getJSONObject("api.cool.test").getJSONObject("headers").getString("X-App-Token"));
     }
 
+    @Test
+    public void capturesWhitelistedAuthQueryParamsFiltersEphemeralAndHandlesReloadAndUpgrade() throws Exception {
+        File capDir = tempFolder.newFolder("auth_query");
+        File snapFile = new File(capDir, AuthSnapshotVault.FILENAME);
+        AtomicLong clockMs = new AtomicLong(3_000_000L);
+
+        AuthSnapshotVault vault = new AuthSnapshotVault(
+                snapFile,
+                "tv.danmaku.bili",
+                "9.22.0",
+                9220000L,
+                1797200000000L,
+                60_000L,
+                2_000L,
+                clockMs::get
+        );
+
+        Map<String, String> reqHeaders = new LinkedHashMap<>();
+        reqHeaders.put("User-Agent", "Mozilla/5.0 BiliDroid/9.22.0");
+
+        String url1 = "https://app.bilibili.com/x/v2/feed/index?access_key=ak_live_111&appkey=1d8b6e7d45233436&mid=42001&sign=ephemeral_sig&ts=1797200001&nonce=abc&page=1";
+        vault.observe(url1, reqHeaders, null);
+        assertEquals(1L, vault.getFlushCount());
+
+        JSONObject doc1 = new JSONObject(readUtf8(snapFile));
+        JSONObject hostObj = doc1.getJSONObject("hosts").getJSONObject("app.bilibili.com");
+        JSONObject qps = hostObj.getJSONObject("query_params");
+        assertEquals("ak_live_111", qps.getString("access_key"));
+        assertEquals("1d8b6e7d45233436", qps.getString("appkey"));
+        assertEquals("42001", qps.getString("mid"));
+        assertFalse(qps.has("sign"));
+        assertFalse(qps.has("ts"));
+        assertFalse(qps.has("nonce"));
+        assertFalse(qps.has("page"));
+
+        // Identical auth query params within flush interval must not trigger another write
+        clockMs.addAndGet(5_000L);
+        String urlSame = "https://app.bilibili.com/x/v2/feed/index?access_key=ak_live_111&appkey=1d8b6e7d45233436&mid=42001&sign=new_sig&ts=1797200006&page=2";
+        vault.observe(urlSame, reqHeaders, null);
+        assertEquals(1L, vault.getFlushCount());
+
+        // Rotating access_key changes fingerprint and flushes immediately (even with null headers)
+        clockMs.addAndGet(3_000L);
+        String urlRotated = "https://app.bilibili.com/x/v2/feed/index?ACCESS_KEY=ak_live_222&sign=sig3";
+        vault.observe(urlRotated, null, null);
+        assertEquals(2L, vault.getFlushCount());
+
+        JSONObject doc2 = new JSONObject(readUtf8(snapFile));
+        JSONObject qps2 = doc2.getJSONObject("hosts").getJSONObject("app.bilibili.com").getJSONObject("query_params");
+        assertEquals("ak_live_222", qps2.getString("ACCESS_KEY"));
+        assertFalse(qps2.has("access_key"));
+        assertEquals("1d8b6e7d45233436", qps2.getString("appkey"));
+
+        // Long query param value is capped at MAX_HEADER_VALUE_LEN
+        StringBuilder longVal = new StringBuilder(AuthSnapshotVault.MAX_HEADER_VALUE_LEN + 64);
+        for (int i = 0; i < AuthSnapshotVault.MAX_HEADER_VALUE_LEN + 64; i++) {
+            longVal.append('a');
+        }
+        clockMs.addAndGet(3_000L);
+        vault.observe("https://api.bilibili.com/x/web-interface/nav?token=" + longVal, null, null);
+        JSONObject apiQps = vault.toSnapshotJson().getJSONObject("hosts")
+                .getJSONObject("api.bilibili.com").getJSONObject("query_params");
+        assertEquals(AuthSnapshotVault.MAX_HEADER_VALUE_LEN, apiQps.getString("token").length());
+
+        // Reloading under same version preserves query_params
+        AuthSnapshotVault reloaded = new AuthSnapshotVault(
+                snapFile, "tv.danmaku.bili", "9.22.0", 9220000L, 1797200000000L, 60_000L, 0L, clockMs::get);
+        assertFalse(reloaded.isVersionChanged());
+        assertEquals("ak_live_222", reloaded.toSnapshotJson().getJSONObject("hosts")
+                .getJSONObject("app.bilibili.com").getJSONObject("query_params").getString("ACCESS_KEY"));
+
+        // App upgrade clears stale query_params on first fresh request
+        clockMs.addAndGet(5_000L);
+        AuthSnapshotVault upgraded = new AuthSnapshotVault(
+                snapFile, "tv.danmaku.bili", "9.23.0", 9230000L, 1797300000000L, 60_000L, 0L, clockMs::get);
+        assertTrue(upgraded.isVersionChanged());
+        upgraded.observe("https://app.bilibili.com/x/v2/feed/index?access_key=ak_v923", reqHeaders, null);
+        JSONObject upgradedQps = upgraded.toSnapshotJson().getJSONObject("hosts")
+                .getJSONObject("app.bilibili.com").getJSONObject("query_params");
+        assertEquals("ak_v923", upgradedQps.getString("access_key"));
+        assertFalse(upgradedQps.has("appkey"));
+
+        // Legacy snapshot JSON without query_params loads cleanly
+        File legacySnap = new File(tempFolder.newFolder("legacy_snap"), AuthSnapshotVault.FILENAME);
+        String legacyJson = "{\n"
+                + "  \"schema_version\": \"protohub.auth_snapshot.v1\",\n"
+                + "  \"package_name\": \"tv.danmaku.bili\",\n"
+                + "  \"app_version_name\": \"9.20.0\",\n"
+                + "  \"app_version_code\": 9200000,\n"
+                + "  \"apk_mtime_ms\": 1000,\n"
+                + "  \"updated_at_ms\": 2000,\n"
+                + "  \"hosts\": {\n"
+                + "    \"api.bilibili.com\": {\n"
+                + "      \"updated_at_ms\": 2000,\n"
+                + "      \"headers\": {\"User-Agent\": \"BiliDroid/9.20.0\"},\n"
+                + "      \"cookies\": {\"SESSDATA\": \"legacy-sess\"}\n"
+                + "    }\n"
+                + "  }\n"
+                + "}\n";
+        try (FileOutputStream fos = new FileOutputStream(legacySnap)) {
+            fos.write(legacyJson.getBytes(StandardCharsets.UTF_8));
+        }
+        AuthSnapshotVault fromLegacy = new AuthSnapshotVault(
+                legacySnap, "tv.danmaku.bili", "9.20.0", 9200000L, 1000L, 60_000L, 0L, clockMs::get);
+        assertEquals(1, fromLegacy.getHostCount());
+        JSONObject legacyHost = fromLegacy.toSnapshotJson().getJSONObject("hosts").getJSONObject("api.bilibili.com");
+        assertEquals("BiliDroid/9.20.0", legacyHost.getJSONObject("headers").getString("User-Agent"));
+        assertEquals(0, legacyHost.getJSONObject("query_params").length());
+    }
+
     private static String readUtf8(File file) throws Exception {
         byte[] buf = new byte[(int) file.length()];
         try (FileInputStream fis = new FileInputStream(file)) {

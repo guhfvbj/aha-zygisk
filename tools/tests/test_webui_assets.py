@@ -910,6 +910,125 @@ exit 0
         self.assertNotEqual(0, rc)
         self.assertFalse(bad_m["ok"])
 
+    def test_discover_main_provider_authority_posix_awk_and_unfreeze_ping(self) -> None:
+        # Static regression guard: discover_main_provider_authority must use POSIX bracket
+        # expressions compatible with BusyBox awk, one-true-awk, mawk, and gawk.
+        webui_text = WEBUI_SH.read_text(encoding="utf-8")
+        fn_start = webui_text.index("discover_main_provider_authority()")
+        fn_end = webui_text.index("probe_live_bridge_endpoint()")
+        fn_body = webui_text[fn_start:fn_end]
+        self.assertIn("/\\[[^][]+\\]:/", fn_body)
+        self.assertIn("/^  [^ \\t[]/", fn_body)
+        self.assertNotIn("[^\\[\\]]", fn_body)
+        self.assertNotIn("[^ \\t\\[]", fn_body)
+
+        # Verify against real dumpsys-shaped output (with 2-space & 4-space indented [authority]:)
+        # across every awk implementation available in the test environment (gawk, mawk, busybox awk).
+        pkg = "tv.danmaku.bili"
+        dumpsys_fixture = (
+            "Activity Resolver Table:\n"
+            "  ContentProvider Authorities:\n"
+            "  [tv.danmaku.bili.provider.modimage]:\n"
+            "    Provider{101 tv.danmaku.bili/com.bilibili.modimage.ModImageProvider}\n"
+            "      applicationInfo=ApplicationInfo{901 tv.danmaku.bili}\n"
+            "  [tv.danmaku.bili.fileprovider]:\n"
+            "    Provider{102 tv.danmaku.bili/androidx.core.content.FileProvider}\n"
+            "      applicationInfo=ApplicationInfo{901 tv.danmaku.bili}\n"
+            "  [tv.danmaku.bili.push.provider]:\n"
+            "    Provider{103 tv.danmaku.bili/com.bilibili.push.PushProvider}\n"
+            "      processName=tv.danmaku.bili:push\n"
+            "      applicationInfo=ApplicationInfo{901 tv.danmaku.bili}\n"
+            "  [tv.danmaku.bili.androidx-startup]:\n"
+            "    Provider{104 tv.danmaku.bili/androidx.startup.InitializationProvider}\n"
+            "      processName=tv.danmaku.bili\n"
+            "      applicationInfo=ApplicationInfo{901 tv.danmaku.bili}\n"
+            "  Key Set Manager:\n"
+            "    [tv.danmaku.bili.after.section]:\n"
+            "      Provider{105 tv.danmaku.bili/androidx.startup.ShouldBeIgnored}\n"
+        )
+
+        # Extract the awk program inside discover_main_provider_authority() and execute it directly
+        # under each available awk binary.
+        m_awk = re.search(r"awk -v pkg=\"\$_pkg\" '([\s\S]+?)\n  '", fn_body)
+        self.assertIsNotNone(m_awk, "Unable to locate awk script inside discover_main_provider_authority")
+        awk_prog = m_awk.group(1)
+
+        awk_cmds: list[list[str]] = []
+        for name in ("gawk", "mawk", "awk"):
+            resolved = shutil.which(name)
+            if resolved:
+                awk_cmds.append([resolved])
+        bb = shutil.which("busybox")
+        if bb:
+            awk_cmds.append([bb, "awk"])
+        self.assertTrue(awk_cmds, "Expected at least one awk binary in PATH")
+
+        for cmd_prefix in awk_cmds:
+            proc = subprocess.run(
+                [*cmd_prefix, "-v", f"pkg={pkg}", awk_prog],
+                input=dumpsys_fixture,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, f"{cmd_prefix} failed: {proc.stderr}")
+            self.assertEqual(
+                "tv.danmaku.bili.androidx-startup",
+                proc.stdout.strip(),
+                f"Unexpected authority extracted by {cmd_prefix}",
+            )
+
+        # End-to-end wake-headless when tv.danmaku.bili is already running: verifies
+        # discover_main_provider_authority returns tv.danmaku.bili.androidx-startup and triggers
+        # `content call --uri content://tv.danmaku.bili.androidx-startup/ --method ping`.
+        unfreeze_log = self.root / "bili_unfreeze.log"
+        cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+        cap_dir.mkdir(parents=True, exist_ok=True)
+        (self.proc_root / "3030").mkdir(parents=True, exist_ok=True)
+        (cap_dir / ".bridge_endpoint").write_text(
+            json.dumps({"port": 49303, "token": "bilitok", "pid": 3030, "package": pkg}),
+            encoding="utf-8",
+        )
+
+        _write_executable(
+            self.fake_bin / "pidof",
+            """#!/bin/sh
+if [ "$1" = "tv.danmaku.bili" ]; then
+  echo "3030"
+  exit 0
+fi
+exit 1
+""",
+        )
+        _write_executable(
+            self.fake_bin / "dumpsys",
+            f"""#!/bin/sh
+if [ "$1" = "package" ] && [ "$2" = "tv.danmaku.bili" ]; then
+  cat <<'EOF'
+{dumpsys_fixture}EOF
+fi
+""",
+        )
+        _write_executable(
+            self.fake_bin / "content",
+            f"""#!/bin/sh
+echo "content $*" >> "{unfreeze_log}"
+exit 0
+""",
+        )
+
+        rc, woken = self._run_webui("wake-headless", pkg, "2")
+        self.assertEqual(0, rc)
+        self.assertTrue(woken["ok"])
+        self.assertFalse(woken["woken"])
+        self.assertEqual("already_running", woken["method"])
+        self.assertEqual("tv.danmaku.bili.androidx-startup", woken["authority"])
+        self.assertTrue(woken["bridge_ready"])
+        self.assertIn(
+            "content call --uri content://tv.danmaku.bili.androidx-startup/ --method ping",
+            unfreeze_log.read_text(encoding="utf-8"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -862,6 +862,199 @@ def _select_snapshot_headers(
     return {}, ""
 
 
+def _select_snapshot_query_params(
+    snapshot: Optional[Dict[str, Any]],
+    target_host: str,
+) -> Tuple[Dict[str, str], str]:
+    if not isinstance(snapshot, dict):
+        return {}, ""
+    hosts = snapshot.get("hosts")
+    if not isinstance(hosts, dict) or not hosts:
+        return {}, ""
+
+    want = (target_host or "").strip().lower()
+
+    def clean(h_entry: Any) -> Dict[str, str]:
+        if not isinstance(h_entry, dict):
+            return {}
+        raw = h_entry.get("query_params")
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(k).strip(): str(v)
+            for k, v in raw.items()
+            if str(k).strip() and v is not None and str(v) != ""
+        }
+
+    if want and want in hosts:
+        qps = clean(hosts[want])
+        if qps:
+            return qps, want
+
+    # Fallback: same parent domain (prefer newest updated_at_ms)
+    if want:
+        parent = _parent_domain(want)
+        best_qps: Dict[str, str] = {}
+        best_host = ""
+        best_ts = -1
+        for hname, hentry in hosts.items():
+            if not isinstance(hentry, dict):
+                continue
+            hl = str(hname).strip().lower()
+            if hl == want or (parent and _parent_domain(hl) == parent):
+                qps = clean(hentry)
+                ts = int(hentry.get("updated_at_ms") or 0)
+                if qps and ts >= best_ts:
+                    best_qps = qps
+                    best_host = hl
+                    best_ts = ts
+        if best_qps:
+            return best_qps, best_host
+
+    return {}, ""
+
+
+def _find_latest_captured_query_params(
+    pkg: str,
+    target_host: str,
+    wanted_params: Sequence[str],
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Extracts declared auth query params from recent capture-*.jsonl shards (same host or parent domain)."""
+    wanted_list = [str(p).strip() for p in wanted_params if str(p).strip()]
+    if not wanted_list:
+        return {}
+    want_lower_to_canon = {p.lower(): p for p in wanted_list}
+    want = (target_host or "").strip().lower()
+    parent = _parent_domain(want) if want else ""
+
+    shards: List[Path] = []
+    for d in resolve_capture_dirs(pkg, cfg):
+        if d.is_dir():
+            shards.extend(p for p in d.glob("capture-*.jsonl") if p.is_file())
+    shards.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+
+    exact_found: Dict[str, str] = {}
+    parent_found: Dict[str, str] = {}
+
+    for shard in shards[:6]:
+        try:
+            lines = shard.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
+            continue
+        for line in reversed(lines):
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rec_host = str(rec.get("host") or "").strip().lower()
+            url_str = str(rec.get("url") or "")
+            if not rec_host and url_str:
+                rec_host = (urllib.parse.urlsplit(url_str).hostname or "").strip().lower()
+            is_exact = bool(want and rec_host == want)
+            is_parent = bool(parent and rec_host and _parent_domain(rec_host) == parent)
+            if want and not is_exact and not is_parent:
+                continue
+
+            raw_qp = rec.get("query_params")
+            cand_pairs: List[Tuple[str, str]] = []
+            if isinstance(raw_qp, dict) and raw_qp:
+                for k, v in raw_qp.items():
+                    if isinstance(v, list):
+                        val = next((str(x).strip() for x in v if x is not None and str(x).strip()), "")
+                    elif v is not None:
+                        val = str(v).strip()
+                    else:
+                        val = ""
+                    if val:
+                        cand_pairs.append((str(k).strip(), val))
+            elif "?" in url_str:
+                for k, vals in urllib.parse.parse_qs(urllib.parse.urlsplit(url_str).query, keep_blank_values=False).items():
+                    val = next((str(x).strip() for x in vals if str(x).strip()), "")
+                    if val:
+                        cand_pairs.append((str(k).strip(), val))
+
+            for k, val in cand_pairs:
+                canon = want_lower_to_canon.get(k.lower())
+                if not canon:
+                    continue
+                if is_exact and canon not in exact_found:
+                    exact_found[canon] = val
+                if (is_exact or is_parent or not want) and canon not in parent_found:
+                    parent_found[canon] = val
+
+            if len(exact_found) == len(want_lower_to_canon):
+                break
+        if len(exact_found) == len(want_lower_to_canon):
+            break
+
+    merged = dict(parent_found)
+    merged.update(exact_found)
+    return merged
+
+
+def _resolve_auth_query_params(
+    pkg: str,
+    target_host: str,
+    auth_spec: Dict[str, Any],
+    snap: Optional[Dict[str, Any]] = None,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, str], bool]:
+    """Resolves declared auth_spec.auth_query_params from auth_snapshot.json with capture-*.jsonl fallback."""
+    wanted = auth_spec.get("auth_query_params") or []
+    if not wanted:
+        return {}, False
+
+    snap_qps, _ = _select_snapshot_query_params(snap, target_host)
+    snap_by_lower = {k.lower(): v for k, v in snap_qps.items()}
+
+    resolved: Dict[str, str] = {}
+    missing: List[str] = []
+    from_snapshot = False
+    for name in wanted:
+        val = snap_by_lower.get(name.lower())
+        if val:
+            resolved[name] = val
+            from_snapshot = True
+        else:
+            missing.append(name)
+
+    if missing:
+        captured_qps = _find_latest_captured_query_params(pkg, target_host, missing, cfg=cfg)
+        for name in missing:
+            if name in captured_qps and captured_qps[name]:
+                resolved[name] = captured_qps[name]
+
+    return resolved, from_snapshot
+
+
+def _apply_auth_query_params(
+    proto_req: Dict[str, Any],
+    auth_qps: Dict[str, str],
+) -> Dict[str, Any]:
+    """Injects auth query params into proto_req['query_params'] without overriding explicit caller params."""
+    if not auth_qps:
+        return proto_req
+    out = dict(proto_req)
+    qps = dict(proto_req.get("query_params") or {})
+    existing_lower = {str(k).lower() for k, v in qps.items() if v is not None and str(v) != ""}
+    url_query = urllib.parse.urlsplit(str(proto_req.get("url") or "")).query
+    if url_query:
+        for k, vals in urllib.parse.parse_qs(url_query, keep_blank_values=False).items():
+            if vals:
+                existing_lower.add(k.lower())
+    for k, v in auth_qps.items():
+        if v is not None and str(v) != "" and k.lower() not in existing_lower:
+            qps[k] = str(v)
+            existing_lower.add(k.lower())
+    out["query_params"] = qps
+    return out
+
+
 def _format_snapshot_version(snapshot: Optional[Dict[str, Any]]) -> str:
     if not isinstance(snapshot, dict):
         return ""
@@ -1055,12 +1248,15 @@ def get_auth_status(
                 h_age = max(0, (now_ms - h_ts) // 1000) if h_ts > 0 else None
                 hdrs = hentry.get("headers") if isinstance(hentry.get("headers"), dict) else {}
                 cks = hentry.get("cookies") if isinstance(hentry.get("cookies"), dict) else {}
+                qps = hentry.get("query_params") if isinstance(hentry.get("query_params"), dict) else {}
                 hosts_summary.append({
                     "host": hname,
                     "updated_at_ms": h_ts,
                     "age_seconds": h_age,
                     "header_count": len(hdrs),
                     "cookie_count": len(cks),
+                    "query_param_count": len(qps),
+                    "query_param_keys": sorted(str(k) for k in qps.keys()),
                     "stale_from_prev_version": bool(hentry.get("stale_from_prev_version", False)),
                 })
 
@@ -1336,6 +1532,23 @@ def _resolve_auth_spec(tool_entry: Dict[str, Any]) -> Dict[str, Any]:
     else:
         keywords = list(DEFAULT_AUTH_ERROR_BODY_KEYWORDS)
 
+    raw_codes = merged.get("auth_error_codes")
+    auth_error_codes: List[int] = []
+    if isinstance(raw_codes, list):
+        for c in raw_codes:
+            if isinstance(c, bool):
+                continue
+            try:
+                auth_error_codes.append(int(c))
+            except (TypeError, ValueError):
+                continue
+
+    raw_auth_qps = merged.get("auth_query_params")
+    if isinstance(raw_auth_qps, list):
+        auth_query_params = [str(p).strip() for p in raw_auth_qps if str(p).strip()]
+    else:
+        auth_query_params = []
+
     stop_after = merged.get("stop_after_headless")
     stop_after_headless = True if stop_after is None else bool(stop_after)
 
@@ -1344,6 +1557,8 @@ def _resolve_auth_spec(tool_entry: Dict[str, Any]) -> Dict[str, Any]:
         "refresh_tool": str(merged.get("refresh_tool") or "").strip(),
         "auth_error_statuses": statuses,
         "auth_error_body_keywords": keywords,
+        "auth_error_codes": auth_error_codes,
+        "auth_query_params": auth_query_params,
         "stop_after_headless": stop_after_headless,
     }
 
@@ -1355,23 +1570,42 @@ def _is_auth_error_response(raw_resp: Optional[Dict[str, Any]], auth_spec: Dict[
     if status_code in auth_spec.get("auth_error_statuses", DEFAULT_AUTH_ERROR_STATUSES):
         return True
 
+    error_codes = auth_spec.get("auth_error_codes") or []
     keywords = auth_spec.get("auth_error_body_keywords") or []
     body = str(raw_resp.get("body") or "")
-    if not keywords or not body:
+    if not body or (not keywords and not error_codes):
         return False
 
     body_lower = body.lower()
     if status_code < 200 or status_code >= 300:
-        return any(kw in body_lower for kw in keywords)
+        if error_codes:
+            try:
+                parsed_err = json.loads(body)
+                if isinstance(parsed_err, dict):
+                    code_val = parsed_err.get("code")
+                    if isinstance(code_val, int) and not isinstance(code_val, bool) and code_val in error_codes:
+                        return True
+            except Exception:
+                pass
+        return bool(keywords) and any(kw in body_lower for kw in keywords)
 
-    # For HTTP 2xx responses (e.g. Coolapk {"status":-1,"message":"...token..."}),
-    # check JSON error envelopes so normal content mentioning "token" does not false-positive.
+    # For HTTP 2xx responses (e.g. Coolapk {"status":-1,"message":"...token..."} or
+    # business code envelopes like {"code":-101,...}), check JSON envelopes so normal content
+    # mentioning "token" does not false-positive.
     try:
         parsed = json.loads(body)
     except Exception:
-        return len(body) < 512 and any(kw in body_lower for kw in keywords)
+        return bool(keywords) and len(body) < 512 and any(kw in body_lower for kw in keywords)
 
     if not isinstance(parsed, dict):
+        return False
+
+    if error_codes:
+        code_val = parsed.get("code")
+        if isinstance(code_val, int) and not isinstance(code_val, bool) and code_val in error_codes:
+            return True
+
+    if not keywords:
         return False
 
     data_field = parsed.get("data")
@@ -1724,19 +1958,24 @@ def _execute_via_replay(
     proto_req: Dict[str, Any],
     timeout_s: float,
     cfg: Optional[Dict[str, str]] = None,
+    auth_spec: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     url = proto_req["url"]
     parsed_url = urllib.parse.urlparse(url)
     target_host = parsed_url.hostname or ""
     _snap_path, snap = load_auth_snapshot(pkg, cfg)
     snap_headers, _matched_host = _select_snapshot_headers(snap, target_host)
-    if snap_headers:
-        return _execute_http_out_of_process(pkg, proto_req, snap_headers, "auth-snapshot", timeout_s, cfg)
+    auth_qps, qps_from_snap = _resolve_auth_query_params(
+        pkg, target_host, auth_spec or {}, snap=snap, cfg=cfg
+    )
+    eff_req = _apply_auth_query_params(proto_req, auth_qps)
+    if snap_headers or qps_from_snap:
+        return _execute_http_out_of_process(pkg, eff_req, snap_headers, "auth-snapshot", timeout_s, cfg)
 
     captured_headers = _find_latest_captured_headers(
-        pkg, proto_req.get("endpoint_key", ""), target_host, cfg
+        pkg, eff_req.get("endpoint_key", ""), target_host, cfg
     )
-    return _execute_http_out_of_process(pkg, proto_req, captured_headers, "replay-fallback", timeout_s, cfg)
+    return _execute_http_out_of_process(pkg, eff_req, captured_headers, "replay-fallback", timeout_s, cfg)
 
 
 def _execute_via_live_bridge(
@@ -2122,21 +2361,25 @@ def _call_tool_multipage(
         bridge_active = True
         return True, ""
 
-    def resolve_out_of_process_headers() -> Tuple[Dict[str, str], str, bool]:
+    def resolve_out_of_process_headers() -> Tuple[Dict[str, str], Dict[str, str], str, bool]:
         _, snap = load_auth_snapshot(pkg, conf)
         snap_hdrs, _ = _select_snapshot_headers(snap, target_host)
-        if snap_hdrs:
+        auth_qps, qps_from_snap = _resolve_auth_query_params(
+            pkg, target_host, auth_spec, snap=snap, cfg=conf
+        )
+        if snap_hdrs or qps_from_snap:
             updated_ms = int((snap or {}).get("updated_at_ms") or 0)
             age_s = max(0, (int(time.time() * 1000) - updated_ms) // 1000) if updated_ms > 0 else 999999
-            return snap_hdrs, "auth_snapshot", (age_s < 1800)
+            return snap_hdrs, auth_qps, "auth_snapshot", (age_s < 1800)
         legacy = _find_latest_captured_headers(pkg, sample_proto.get("endpoint_key", ""), target_host, conf)
-        return legacy, "replay_fallback", False
+        return legacy, auth_qps, "replay_fallback", False
 
     def fetch_single_page(
         page_params: Dict[str, Any],
         use_bridge: bool,
         headers_override: Optional[Dict[str, str]] = None,
         source_mode: str = "auth_snapshot",
+        auth_qps_override: Optional[Dict[str, str]] = None,
     ) -> Tuple[Dict[str, Any], str, int]:
         pt0 = time.monotonic()
         preq = _validate_and_build_call(match, page_params)
@@ -2149,11 +2392,12 @@ def _call_tool_multipage(
                 ), ms
             return resp, ("headless_wake_bridge" if headless_woken else "host_bridge"), ms
 
+        eff_preq = _apply_auth_query_params(preq, auth_qps_override or {})
         exec_by = "auth-snapshot" if source_mode == "auth_snapshot" else "replay-fallback"
         try:
             resp = _execute_http_out_of_process(
                 pkg,
-                preq,
+                eff_preq,
                 headers_override or {},
                 exec_by,
                 eff_timeout_s,
@@ -2172,7 +2416,10 @@ def _call_tool_multipage(
         ms = int((time.monotonic() - pt0) * 1000)
         return resp, source_mode, ms
 
-    def escalate_auth_once(first_page_params: Dict[str, Any], reason: str) -> Tuple[Optional[Dict[str, Any]], str, int, Dict[str, str], str]:
+    def escalate_auth_once(
+        first_page_params: Dict[str, Any],
+        reason: str,
+    ) -> Tuple[Optional[Dict[str, Any]], str, int, Dict[str, str], Dict[str, str], str]:
         nonlocal escalated_once, escalation_reason
         escalated_once = True
         escalation_reason = reason
@@ -2189,23 +2436,29 @@ def _call_tool_multipage(
                 _is_refresh_attempt=True,
             )
             if ref_res.get("ok"):
-                new_hdrs, new_src, _ = resolve_out_of_process_headers()
-                if new_hdrs:
-                    r, em, ms = fetch_single_page(first_page_params, use_bridge=False, headers_override=new_hdrs, source_mode=new_src)
+                new_hdrs, new_qps, new_src, _ = resolve_out_of_process_headers()
+                if new_hdrs or new_qps:
+                    r, em, ms = fetch_single_page(
+                        first_page_params,
+                        use_bridge=False,
+                        headers_override=new_hdrs,
+                        source_mode=new_src,
+                        auth_qps_override=new_qps,
+                    )
                     if not _is_auth_error_response(r, auth_spec):
-                        return r, em, ms, new_hdrs, new_src
+                        return r, em, ms, new_hdrs, new_qps, new_src
 
         if tier == "snapshot_only" or norm_mode in ("snapshot", "replay"):
-            return None, "", 0, {}, ""
+            return None, "", 0, {}, {}, ""
 
         ok_b, b_err = ensure_bridge_ready()
         if not ok_b:
-            return None, "", 0, {}, b_err
+            return None, "", 0, {}, {}, b_err
 
         r, em, ms = fetch_single_page(first_page_params, use_bridge=True)
         # Re-read auth_snapshot.json refreshed by the bridge call for subsequent fast Keep-Alive pages
-        refreshed_hdrs, refreshed_src, _ = resolve_out_of_process_headers()
-        return r, em, ms, refreshed_hdrs, refreshed_src
+        refreshed_hdrs, refreshed_qps, refreshed_src, _ = resolve_out_of_process_headers()
+        return r, em, ms, refreshed_hdrs, refreshed_qps, refreshed_src
 
     merged_items: List[Any] = []
     seen_tokens = set()
@@ -2266,7 +2519,7 @@ def _call_tool_multipage(
             execution_mode = "headless_wake_bridge" if headless_woken else "host_bridge"
 
         if strategy == "cursor_sequential":
-            cur_hdrs, cur_src, _ = ({}, "", False) if use_bridge_only else resolve_out_of_process_headers()
+            cur_hdrs, cur_qps, cur_src, _ = ({}, {}, "", False) if use_bridge_only else resolve_out_of_process_headers()
             first_cursor_val: Optional[str] = None
             next_cursor_val: Optional[str] = None
             seen_cursors = set()
@@ -2279,21 +2532,39 @@ def _call_tool_multipage(
 
                 if use_bridge_only:
                     resp, em, p_ms = fetch_single_page(p_params, use_bridge=True)
-                elif cur_hdrs:
-                    resp, em, p_ms = fetch_single_page(p_params, use_bridge=False, headers_override=cur_hdrs, source_mode=cur_src)
+                elif cur_hdrs or cur_qps:
+                    resp, em, p_ms = fetch_single_page(
+                        p_params,
+                        use_bridge=False,
+                        headers_override=cur_hdrs,
+                        source_mode=cur_src,
+                        auth_qps_override=cur_qps,
+                    )
                 elif norm_mode in ("snapshot", "replay"):
-                    resp, em, p_ms = fetch_single_page(p_params, use_bridge=False, headers_override={}, source_mode="replay_fallback")
+                    resp, em, p_ms = fetch_single_page(
+                        p_params,
+                        use_bridge=False,
+                        headers_override={},
+                        source_mode="replay_fallback",
+                        auth_qps_override=cur_qps,
+                    )
                 else:
                     # No snapshot headers yet -> escalate once on first page
-                    esc_resp, esc_em, esc_ms, new_hdrs, new_src = escalate_auth_once(p_params, "no_auth_snapshot")
+                    esc_resp, esc_em, esc_ms, new_hdrs, new_qps, new_src = escalate_auth_once(p_params, "no_auth_snapshot")
                     if esc_resp is not None:
                         resp, em, p_ms = esc_resp, esc_em, esc_ms
-                        if new_hdrs:
-                            cur_hdrs, cur_src = new_hdrs, new_src
+                        if new_hdrs or new_qps:
+                            cur_hdrs, cur_qps, cur_src = new_hdrs, new_qps, new_src
                         else:
                             use_bridge_only = True
                     else:
-                        resp, em, p_ms = fetch_single_page(p_params, use_bridge=False, headers_override={}, source_mode="replay_fallback")
+                        resp, em, p_ms = fetch_single_page(
+                            p_params,
+                            use_bridge=False,
+                            headers_override={},
+                            source_mode="replay_fallback",
+                            auth_qps_override=cur_qps,
+                        )
 
                 if retry_on_429 and int(resp.get("status_code") or 0) == 429:
                     rate_limited_retries += 1
@@ -2303,16 +2574,17 @@ def _call_tool_multipage(
                         use_bridge=use_bridge_only,
                         headers_override=cur_hdrs,
                         source_mode=cur_src or "replay_fallback",
+                        auth_qps_override=cur_qps,
                     )
 
                 if not use_bridge_only and _is_auth_error_response(resp, auth_spec) and not escalated_once and norm_mode == "auto":
-                    esc_resp, esc_em, esc_ms, new_hdrs, new_src = escalate_auth_once(
+                    esc_resp, esc_em, esc_ms, new_hdrs, new_qps, new_src = escalate_auth_once(
                         p_params, f"auth_error(status={resp.get('status_code', 0)})"
                     )
                     if esc_resp is not None:
                         resp, em, p_ms = esc_resp, esc_em, esc_ms
-                        if new_hdrs:
-                            cur_hdrs, cur_src = new_hdrs, new_src
+                        if new_hdrs or new_qps:
+                            cur_hdrs, cur_qps, cur_src = new_hdrs, new_qps, new_src
                         else:
                             use_bridge_only = True
 
@@ -2344,7 +2616,7 @@ def _call_tool_multipage(
 
         else:
             # strategy == "page_parallel"
-            cur_hdrs, cur_src, is_warm = ({}, "", False) if use_bridge_only else resolve_out_of_process_headers()
+            cur_hdrs, cur_qps, cur_src, is_warm = ({}, {}, "", False) if use_bridge_only else resolve_out_of_process_headers()
             remaining_indices = list(range(pages))
 
             # If snapshot is missing/cold under auto mode, warm page 0 first so we don't fire
@@ -2353,26 +2625,38 @@ def _call_tool_multipage(
                 idx0 = remaining_indices.pop(0)
                 p0 = build_page_params(idx0)
                 page_label0 = pag_spec["start_page"] + idx0
-                if cur_hdrs:
-                    r0, em0, ms0 = fetch_single_page(p0, use_bridge=False, headers_override=cur_hdrs, source_mode=cur_src)
+                if cur_hdrs or cur_qps:
+                    r0, em0, ms0 = fetch_single_page(
+                        p0,
+                        use_bridge=False,
+                        headers_override=cur_hdrs,
+                        source_mode=cur_src,
+                        auth_qps_override=cur_qps,
+                    )
                     if _is_auth_error_response(r0, auth_spec) and not escalated_once:
-                        er, eem, ems, nh, ns = escalate_auth_once(p0, f"auth_error(status={r0.get('status_code', 0)})")
+                        er, eem, ems, nh, nq, ns = escalate_auth_once(p0, f"auth_error(status={r0.get('status_code', 0)})")
                         if er is not None:
                             r0, em0, ms0 = er, eem, ems
-                            if nh:
-                                cur_hdrs, cur_src = nh, ns
+                            if nh or nq:
+                                cur_hdrs, cur_qps, cur_src = nh, nq, ns
                             else:
                                 use_bridge_only = True
                 else:
-                    er, eem, ems, nh, ns = escalate_auth_once(p0, "no_auth_snapshot")
+                    er, eem, ems, nh, nq, ns = escalate_auth_once(p0, "no_auth_snapshot")
                     if er is not None:
                         r0, em0, ms0 = er, eem, ems
-                        if nh:
-                            cur_hdrs, cur_src = nh, ns
+                        if nh or nq:
+                            cur_hdrs, cur_qps, cur_src = nh, nq, ns
                         else:
                             use_bridge_only = True
                     else:
-                        r0, em0, ms0 = fetch_single_page(p0, use_bridge=False, headers_override={}, source_mode="replay_fallback")
+                        r0, em0, ms0 = fetch_single_page(
+                            p0,
+                            use_bridge=False,
+                            headers_override={},
+                            source_mode="replay_fallback",
+                            auth_qps_override=cur_qps,
+                        )
 
                 execution_mode = em0 or execution_mode
                 items0, _p0, new0, ok0 = record_page_result(page_label0, r0, ms0)
@@ -2404,6 +2688,7 @@ def _call_tool_multipage(
                         use_bridge=use_bridge_only,
                         headers_override=cur_hdrs,
                         source_mode=cur_src or "replay_fallback",
+                        auth_qps_override=cur_qps,
                     )
                     return idx, r, em, ms
 
@@ -2449,14 +2734,14 @@ def _call_tool_multipage(
                     if failed_indices:
                         first_fail = failed_indices[0]
                         first_status = wave_results[first_fail][0].get("status_code", 0)
-                        er, eem, ems, nh, ns = escalate_auth_once(
+                        er, eem, ems, nh, nq, ns = escalate_auth_once(
                             build_page_params(first_fail),
                             f"auth_error(status={first_status})",
                         )
                         if er is not None:
                             wave_results[first_fail] = (er, eem, ems)
-                            if nh:
-                                cur_hdrs, cur_src = nh, ns
+                            if nh or nq:
+                                cur_hdrs, cur_qps, cur_src = nh, nq, ns
                             else:
                                 use_bridge_only = True
                             retry_rest = failed_indices[1:]
@@ -2471,6 +2756,7 @@ def _call_tool_multipage(
                                                     use_bridge=use_bridge_only,
                                                     headers_override=cur_hdrs,
                                                     source_mode=cur_src or "auth_snapshot",
+                                                    auth_qps_override=cur_qps,
                                                 ),
                                             ),
                                             ix,
@@ -2653,12 +2939,16 @@ def call_tool(
     if norm_mode in ("snapshot", "replay"):
         _sp, snap = load_auth_snapshot(pkg, conf)
         snap_headers, _ = _select_snapshot_headers(snap, target_host)
-        if snap_headers:
-            raw_resp = _execute_http_out_of_process(pkg, proto_req, snap_headers, "auth-snapshot", timeout_s, conf)
+        auth_qps, qps_from_snap = _resolve_auth_query_params(
+            pkg, target_host, auth_spec, snap=snap, cfg=conf
+        )
+        eff_req = _apply_auth_query_params(proto_req, auth_qps)
+        if snap_headers or qps_from_snap:
+            raw_resp = _execute_http_out_of_process(pkg, eff_req, snap_headers, "auth-snapshot", timeout_s, conf)
             execution_mode = "auth_snapshot"
         else:
-            legacy_headers = _find_latest_captured_headers(pkg, proto_req.get("endpoint_key", ""), target_host, conf)
-            raw_resp = _execute_http_out_of_process(pkg, proto_req, legacy_headers, "replay-fallback", timeout_s, conf)
+            legacy_headers = _find_latest_captured_headers(pkg, eff_req.get("endpoint_key", ""), target_host, conf)
+            raw_resp = _execute_http_out_of_process(pkg, eff_req, legacy_headers, "replay-fallback", timeout_s, conf)
             execution_mode = "replay_fallback"
 
     elif norm_mode == "bridge":
@@ -2712,15 +3002,19 @@ def call_tool(
         else:
             _sp, snap = load_auth_snapshot(pkg, conf)
             snap_headers, _ = _select_snapshot_headers(snap, target_host)
+            auth_qps, qps_from_snap = _resolve_auth_query_params(
+                pkg, target_host, auth_spec, snap=snap, cfg=conf
+            )
+            eff_req = _apply_auth_query_params(proto_req, auth_qps)
             need_escalation = False
             step1_resp: Optional[Dict[str, Any]] = None
             step1_mode = ""
 
-            if snap_headers:
+            if snap_headers or qps_from_snap:
                 # Step 1a: Zero-process passive auth_snapshot.json replay
                 try:
                     step1_resp = _execute_http_out_of_process(
-                        pkg, proto_req, snap_headers, "auth-snapshot", timeout_s, conf
+                        pkg, eff_req, snap_headers, "auth-snapshot", timeout_s, conf
                     )
                     step1_mode = "auth_snapshot"
                     if _is_auth_error_response(step1_resp, auth_spec):
@@ -2740,12 +3034,12 @@ def call_tool(
                 else:
                     bridge_error = b_err
                     legacy_headers = _find_latest_captured_headers(
-                        pkg, proto_req.get("endpoint_key", ""), target_host, conf
+                        pkg, eff_req.get("endpoint_key", ""), target_host, conf
                     )
-                    if legacy_headers:
+                    if legacy_headers or auth_qps:
                         try:
                             step1_resp = _execute_http_out_of_process(
-                                pkg, proto_req, legacy_headers, "replay-fallback", timeout_s, conf
+                                pkg, eff_req, legacy_headers, "replay-fallback", timeout_s, conf
                             )
                             step1_mode = "replay_fallback"
                             if _is_auth_error_response(step1_resp, auth_spec):
@@ -2774,10 +3068,14 @@ def call_tool(
                     if ref_res.get("ok"):
                         _sp2, snap2 = load_auth_snapshot(pkg, conf)
                         snap2_headers, _ = _select_snapshot_headers(snap2, target_host)
-                        if snap2_headers:
+                        auth_qps2, qps2_from_snap = _resolve_auth_query_params(
+                            pkg, target_host, auth_spec, snap=snap2, cfg=conf
+                        )
+                        eff_req2 = _apply_auth_query_params(proto_req, auth_qps2)
+                        if snap2_headers or qps2_from_snap:
                             try:
                                 retry_resp = _execute_http_out_of_process(
-                                    pkg, proto_req, snap2_headers, "auth-snapshot", timeout_s, conf
+                                    pkg, eff_req2, snap2_headers, "auth-snapshot", timeout_s, conf
                                 )
                                 if not _is_auth_error_response(retry_resp, auth_spec):
                                     step1_resp = retry_resp
@@ -2812,7 +3110,7 @@ def call_tool(
                     raw_resp = step1_resp
                     execution_mode = step1_mode
                 else:
-                    raw_resp = _execute_via_replay(pkg, proto_req, timeout_s=timeout_s, cfg=conf)
+                    raw_resp = _execute_via_replay(pkg, proto_req, timeout_s=timeout_s, cfg=conf, auth_spec=auth_spec)
                     execution_mode = "replay_fallback"
 
     formatted = response_formatter.format_response(
@@ -3453,6 +3751,296 @@ def distill_package(
     return result
 
 
+# ---------------- Streaming Media Fetcher ----------------
+
+_MEDIA_CHUNK_BYTES = 65536
+_MEDIA_STRIPPED_HEADERS = frozenset({
+    "host",
+    "content-length",
+    "content-type",
+    "connection",
+    "accept-encoding",
+    "transfer-encoding",
+    "te",
+    "upgrade",
+    "range",
+    "if-none-match",
+    "if-modified-since",
+    "keep-alive",
+    "proxy-connection",
+    "expect",
+    ":method",
+    ":path",
+    ":scheme",
+    ":authority",
+})
+_MEDIA_SAFE_CROSS_HOST_HEADERS = frozenset({
+    "user-agent",
+    "accept-language",
+    "referer",
+    "origin",
+    "accept",
+})
+_DEFAULT_MEDIA_REFERERS = {
+    "tv.danmaku.bili": "https://www.bilibili.com/",
+}
+
+
+def _put_header_ci(headers: Dict[str, str], key: str, value: str) -> None:
+    kl = key.lower()
+    for existing in list(headers.keys()):
+        if existing.lower() == kl:
+            headers.pop(existing, None)
+    headers[key] = value
+
+
+def _load_app_media_headers(
+    pkg: str,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not pkg:
+        return out
+    for _src, path in list_contract_files(cfg):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        root_mh = doc.get("media_headers") if isinstance(doc.get("media_headers"), dict) else {}
+        if isinstance(doc.get("apps"), list):
+            for app_obj in doc["apps"]:
+                if not isinstance(app_obj, dict):
+                    continue
+                apkg = str(app_obj.get("package_name") or app_obj.get("package") or path.stem)
+                if apkg != pkg:
+                    continue
+                for k, v in root_mh.items():
+                    if v is not None and str(v).strip():
+                        _put_header_ci(out, str(k).strip(), str(v).strip())
+                app_mh = app_obj.get("media_headers") if isinstance(app_obj.get("media_headers"), dict) else {}
+                for k, v in app_mh.items():
+                    if v is not None and str(v).strip():
+                        _put_header_ci(out, str(k).strip(), str(v).strip())
+        else:
+            apkg = str(doc.get("package_name") or doc.get("package") or path.stem)
+            if apkg == pkg:
+                for k, v in root_mh.items():
+                    if v is not None and str(v).strip():
+                        _put_header_ci(out, str(k).strip(), str(v).strip())
+    return out
+
+
+def _select_media_headers(
+    target_host: str,
+    app: Optional[str] = None,
+    referer: Optional[str] = None,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    if app:
+        _sp, snap = load_auth_snapshot(app, cfg)
+        snap_hdrs, _matched = _select_snapshot_headers(snap, target_host)
+        if snap_hdrs:
+            for k, v in snap_hdrs.items():
+                if k.lower() not in _MEDIA_STRIPPED_HEADERS and v:
+                    _put_header_ci(headers, k, v)
+        elif isinstance(snap, dict) and isinstance(snap.get("hosts"), dict):
+            # Media CDN host often uses a separate domain (e.g. *.bilivideo.com); reuse only
+            # safe non-credential headers (such as User-Agent) from the newest host snapshot.
+            best_entry: Optional[Dict[str, Any]] = None
+            best_ts = -1
+            for hentry in snap["hosts"].values():
+                if not isinstance(hentry, dict):
+                    continue
+                raw_h = hentry.get("headers")
+                if not isinstance(raw_h, dict) or not raw_h:
+                    continue
+                ts = int(hentry.get("updated_at_ms") or 0)
+                if ts >= best_ts:
+                    best_entry = raw_h
+                    best_ts = ts
+            if best_entry:
+                for k, v in best_entry.items():
+                    kl = str(k).strip().lower()
+                    if kl in _MEDIA_SAFE_CROSS_HOST_HEADERS and v is not None and str(v).strip():
+                        _put_header_ci(headers, str(k).strip(), str(v).strip())
+
+        for k, v in _load_app_media_headers(app, cfg).items():
+            if k.lower() not in _MEDIA_STRIPPED_HEADERS and v:
+                _put_header_ci(headers, k, v)
+
+        if not any(k.lower() == "referer" for k in headers) and app in _DEFAULT_MEDIA_REFERERS:
+            _put_header_ci(headers, "Referer", _DEFAULT_MEDIA_REFERERS[app])
+
+    if referer is not None and str(referer).strip():
+        _put_header_ci(headers, "Referer", str(referer).strip())
+
+    _put_header_ci(headers, "Accept-Encoding", "identity")
+    _put_header_ci(headers, "Connection", "close")
+    return headers
+
+
+def fetch_media(
+    url: str,
+    out_path: str,
+    app: Optional[str] = None,
+    referer: Optional[str] = None,
+    max_mb: int = 200,
+    timeout_s: float = 60.0,
+    cfg: Optional[Dict[str, str]] = None,
+    max_bytes: Optional[int] = None,
+    max_redirects: int = 5,
+) -> Dict[str, Any]:
+    """Stream-downloads a media URL in 64 KiB chunks to a temp file and atomically renames to out_path."""
+    t0 = time.monotonic()
+    conf = cfg or get_config()
+    raw_url = str(url or "").strip()
+    parsed0 = urllib.parse.urlsplit(raw_url)
+    initial_host = parsed0.hostname or ""
+
+    def _fail(msg: str, status_code: int = 0, content_type: str = "", host: str = "") -> Dict[str, Any]:
+        return {
+            "ok": False,
+            "error": msg,
+            "out_path": str(out_path or ""),
+            "bytes": 0,
+            "content_type": content_type,
+            "status_code": status_code,
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "url_host": host or initial_host,
+        }
+
+    if parsed0.scheme.lower() not in ("http", "https") or not initial_host:
+        return _fail(f"Invalid media URL: {raw_url}")
+    if not str(out_path or "").strip():
+        return _fail("Output path (--out) is required")
+    if app and not is_valid_package(app):
+        return _fail(f"Invalid package name: {app}")
+
+    eff_max_bytes = int(max_bytes) if max_bytes is not None else int(max_mb) * 1024 * 1024
+    if eff_max_bytes <= 0:
+        return _fail("max_mb must be positive")
+    eff_timeout = max(1.0, float(timeout_s or 60.0))
+
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{time.time_ns()}"
+
+    req_headers = _select_media_headers(initial_host, app=app, referer=referer, cfg=conf)
+    cur_url = raw_url
+    cur_host = initial_host
+    ssl_ctx: Optional[ssl.SSLContext] = None
+    conn: Optional[http.client.HTTPConnection] = None
+
+    try:
+        for _hop in range(max_redirects + 1):
+            parsed = urllib.parse.urlsplit(cur_url)
+            scheme = (parsed.scheme or "").lower()
+            host = parsed.hostname or ""
+            if scheme not in ("http", "https") or not host:
+                return _fail(f"Invalid redirect URL: {cur_url}", host=cur_host)
+            cur_host = host
+            port = parsed.port or (443 if scheme == "https" else 80)
+            target_path = parsed.path or "/"
+            if parsed.query:
+                target_path = f"{target_path}?{parsed.query}"
+
+            if scheme == "https":
+                if ssl_ctx is None:
+                    ssl_ctx = ssl.create_default_context()
+                conn = http.client.HTTPSConnection(host, port, timeout=eff_timeout, context=ssl_ctx)
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=eff_timeout)
+
+            conn.request("GET", target_path, headers=req_headers)
+            resp = conn.getresponse()
+            status = int(resp.status)
+            content_type = str(resp.getheader("Content-Type") or "").strip()
+
+            if status in (301, 302, 303, 307, 308) and _hop < max_redirects:
+                loc = str(resp.getheader("Location") or "").strip()
+                conn.close()
+                conn = None
+                if loc:
+                    next_url = urllib.parse.urljoin(cur_url, loc)
+                    next_host = urllib.parse.urlsplit(next_url).hostname or ""
+                    if next_host and _parent_domain(next_host) != _parent_domain(cur_host):
+                        req_headers = {
+                            k: v
+                            for k, v in req_headers.items()
+                            if k.lower() in (_MEDIA_SAFE_CROSS_HOST_HEADERS | {"accept-encoding", "connection"})
+                        }
+                    cur_url = next_url
+                    continue
+                return _fail(f"HTTP {status} redirect without Location header", status_code=status, content_type=content_type, host=cur_host)
+
+            if not (200 <= status < 300):
+                conn.close()
+                conn = None
+                return _fail(f"HTTP Error {status}", status_code=status, content_type=content_type, host=cur_host)
+
+            cl_raw = str(resp.getheader("Content-Length") or "").strip()
+            if cl_raw.isdigit() and int(cl_raw) > eff_max_bytes:
+                conn.close()
+                conn = None
+                return _fail(
+                    f"Media size ({int(cl_raw)} bytes) exceeds max limit ({eff_max_bytes} bytes)",
+                    status_code=status,
+                    content_type=content_type,
+                    host=cur_host,
+                )
+
+            written = 0
+            with open(tmp_path, "wb") as fout:
+                while True:
+                    chunk = resp.read(_MEDIA_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > eff_max_bytes:
+                        fout.close()
+                        conn.close()
+                        conn = None
+                        return _fail(
+                            f"Download aborted: exceeded max limit ({eff_max_bytes} bytes)",
+                            status_code=status,
+                            content_type=content_type,
+                            host=cur_host,
+                        )
+                    fout.write(chunk)
+                fout.flush()
+
+            conn.close()
+            conn = None
+            os.replace(tmp_path, dst)
+            return {
+                "ok": True,
+                "out_path": str(dst),
+                "bytes": written,
+                "content_type": content_type,
+                "status_code": status,
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                "url_host": cur_host,
+            }
+
+        return _fail(f"Exceeded max redirects ({max_redirects})", host=cur_host)
+    except Exception as exc:
+        return _fail(f"{type(exc).__name__}: {exc}", host=cur_host)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 # ---------------- CLI Entrypoint ----------------
 
 
@@ -3626,6 +4214,14 @@ def build_parser() -> argparse.ArgumentParser:
     pr_p.add_argument("--apply", action="store_true", help="Write verified recommended pagination & transport to contract JSON")
     pr_p.add_argument("--disable", action="store_true", help="Mark tool pagination strategy as 'none' (non-paginated)")
     pr_p.add_argument("--timeout", type=float, default=15.0)
+
+    fm_p = sub.add_parser("fetch-media", help="Stream-download a media URL using app snapshot headers and Referer")
+    fm_p.add_argument("url", help="Media URL (http/https)")
+    fm_p.add_argument("--out", required=True, help="Output file path")
+    fm_p.add_argument("--app", default=None, help="Optional package name to reuse User-Agent and safe headers")
+    fm_p.add_argument("--referer", default=None, help="Optional Referer header value")
+    fm_p.add_argument("--max-mb", type=int, default=200, help="Maximum allowed download size in MiB (default 200)")
+    fm_p.add_argument("--timeout", type=float, default=60.0, help="Socket timeout in seconds (default 60)")
 
     lg = sub.add_parser("logs", help="Fetch ProtoHubZygisk logcat and diagnostics")
     lg.add_argument("--lines", type=int, default=120)
@@ -3894,6 +4490,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 mode=args.mode,
                 apply=args.apply,
                 disable=args.disable,
+                timeout_s=args.timeout,
+                cfg=cfg,
+            )
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "fetch-media":
+            res = fetch_media(
+                args.url,
+                out_path=args.out,
+                app=args.app,
+                referer=args.referer,
+                max_mb=args.max_mb,
                 timeout_s=args.timeout,
                 cfg=cfg,
             )

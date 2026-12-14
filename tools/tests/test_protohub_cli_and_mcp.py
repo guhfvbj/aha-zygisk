@@ -1318,6 +1318,433 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
             bridge.shutdown()
             bridge.server_close()
 
+    def test_auth_query_params_selection_injection_capture_fallback_error_codes_and_status(self) -> None:
+        # 1. Unit test _select_snapshot_query_params exact + parent-domain newest fallback
+        snap_sample = {
+            "hosts": {
+                "app.bilibili.com": {
+                    "updated_at_ms": 2000,
+                    "headers": {"User-Agent": "BiliDroid/9.22.0"},
+                    "cookies": {},
+                    "query_params": {"access_key": "ak_newest", "appkey": "1d8b6e7d45233436"},
+                },
+                "passport.bilibili.com": {
+                    "updated_at_ms": 1000,
+                    "headers": {},
+                    "cookies": {},
+                    "query_params": {"access_key": "ak_older"},
+                },
+                "api.other.test": {
+                    "updated_at_ms": 9999,
+                    "headers": {},
+                    "cookies": {},
+                    "query_params": {"access_key": "ak_other"},
+                },
+            }
+        }
+        q_exact, h_exact = protohub_cli._select_snapshot_query_params(snap_sample, "app.bilibili.com")
+        self.assertEqual("app.bilibili.com", h_exact)
+        self.assertEqual("ak_newest", q_exact["access_key"])
+
+        q_parent, h_parent = protohub_cli._select_snapshot_query_params(snap_sample, "api.bilibili.com")
+        self.assertEqual("app.bilibili.com", h_parent)
+        self.assertEqual("ak_newest", q_parent["access_key"])
+
+        q_none, h_none = protohub_cli._select_snapshot_query_params(snap_sample, "api.unrelated.example")
+        self.assertEqual({}, q_none)
+        self.assertEqual("", h_none)
+
+        # 2. Local HTTP server validating query param injection, explicit override preservation,
+        #    capture fallback, and business auth_error_codes (-101) escalation.
+        seen_queries: list[dict[str, str]] = []
+        server_state = {"expected_ak": "ak_snap_v1"}
+
+        class _QueryAuthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+                seen_queries.append(qs)
+                if parsed.path == "/x/v2/playurl":
+                    if qs.get("access_key") != server_state["expected_ak"]:
+                        body = json.dumps({"code": -101, "message": "账号未登录"}).encode("utf-8")
+                    else:
+                        body = json.dumps({"code": 0, "data": {"bvid": qs.get("bvid", ""), "ak_ok": True}}).encode("utf-8")
+                elif parsed.path == "/x/v2/public":
+                    body = json.dumps({"code": 0, "data": {"has_ak": "access_key" in qs}}).encode("utf-8")
+                else:
+                    body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), _QueryAuthHandler)
+        port = httpd.server_address[1]
+        t_http = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t_http.start()
+
+        bridge = _MockBridgeServer(token="q" * 32)
+        t_bridge = threading.Thread(target=bridge.serve_forever, daemon=True)
+        t_bridge.start()
+
+        try:
+            pkg = "tv.danmaku.bili"
+            cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            now_ms = int(time.time() * 1000)
+            snap_path = cap_dir / "auth_snapshot.json"
+            snap_path.write_text(
+                json.dumps({
+                    "schema_version": "protohub.auth_snapshot.v1",
+                    "package_name": pkg,
+                    "app_version_name": "9.22.0",
+                    "app_version_code": 9220000,
+                    "updated_at_ms": now_ms,
+                    "hosts": {
+                        "127.0.0.1": {
+                            "updated_at_ms": now_ms,
+                            "headers": {"User-Agent": "BiliDroid/9.22.0"},
+                            "cookies": {},
+                            "query_params": {"access_key": "ak_snap_v1", "appkey": "1d8b6e7d45233436"},
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            contract = {
+                "package_name": pkg,
+                "auth_spec": {
+                    "tier": "auto",
+                    "auth_error_codes": [-101, -352, -663],
+                    "stop_after_headless": True,
+                },
+                "tools": [
+                    {
+                        "name": "bili_get_playurl",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{port}/x/v2/playurl",
+                        "endpoint_key": f"GET 127.0.0.1:{port}/x/v2/playurl",
+                        "auth_spec": {
+                            "auth_query_params": ["access_key"],
+                        },
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "bvid": {"type": "string", "in": "query"},
+                                "access_key": {"type": "string", "in": "query"},
+                            },
+                            "required": ["bvid"],
+                        },
+                    },
+                    {
+                        "name": "bili_public_feed",
+                        "method": "GET",
+                        "url": f"http://127.0.0.1:{port}/x/v2/public",
+                        "endpoint_key": f"GET 127.0.0.1:{port}/x/v2/public",
+                        "input_schema": {"type": "object", "properties": {}},
+                    },
+                ],
+            }
+            protohub_cli.put_contract(contract, do_sync_settled=False, cfg=self.cfg)
+
+            # 2a. auth-status reports query_param_count and query_param_keys without leaking values
+            with mock.patch.object(protohub_cli, "get_installed_app_version", return_value=("9.22.0", 9220000)):
+                ast = protohub_cli.get_auth_status(pkg, cfg=self.cfg)
+            self.assertTrue(ast["ok"])
+            host_st = ast["apps"][0]["hosts"][0]
+            self.assertEqual(2, host_st["query_param_count"])
+            self.assertEqual(["access_key", "appkey"], host_st["query_param_keys"])
+            self.assertNotIn("ak_snap_v1", json.dumps(ast))
+
+            # 2b. Tool with auth_query_params automatically injects access_key from auth_snapshot.json
+            seen_queries.clear()
+            res_ok = protohub_cli.call_tool("bili_get_playurl", params={"bvid": "BV1xx"}, mode="snapshot", cfg=self.cfg)
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual("auth_snapshot", res_ok["execution_mode"])
+            self.assertEqual("ak_snap_v1", seen_queries[-1].get("access_key"))
+            self.assertNotIn("appkey", seen_queries[-1])  # only declared auth_query_params injected
+
+            # 2c. Caller-provided access_key is NEVER overwritten
+            server_state["expected_ak"] = "ak_caller_explicit"
+            res_explicit = protohub_cli.call_tool(
+                "bili_get_playurl",
+                params={"bvid": "BV1xx", "access_key": "ak_caller_explicit"},
+                mode="snapshot",
+                cfg=self.cfg,
+            )
+            self.assertTrue(res_explicit["ok"])
+            self.assertEqual("ak_caller_explicit", seen_queries[-1].get("access_key"))
+
+            # 2d. Tool without auth_query_params does NOT get access_key injected
+            res_pub = protohub_cli.call_tool("bili_public_feed", params={}, mode="snapshot", cfg=self.cfg)
+            self.assertTrue(res_pub["ok"])
+            self.assertFalse(res_pub["format"]["data"]["data"]["has_ak"])
+
+            # 2e. HTTP 200 with code=-101 triggers auth_error_codes detection and auto escalation
+            server_state["expected_ak"] = "ak_fresh_after_wake"
+            ep_path = cap_dir / ".bridge_endpoint"
+
+            def fake_wake(p: str, wait_sec: int = 5, cfg=None):
+                ep_path.write_text(
+                    json.dumps({"port": bridge.server_address[1], "token": bridge.token, "pid": 7777}),
+                    encoding="utf-8",
+                )
+                return {
+                    "ok": True, "package": p, "woken": True, "method": "provider",
+                    "authority": f"{p}.androidx-startup", "pid": 7777,
+                    "port": bridge.server_address[1], "bridge_ready": True, "path": str(ep_path),
+                }
+
+            def fake_stop(p: str, cfg=None):
+                if ep_path.exists():
+                    ep_path.unlink()
+                return {"ok": True, "package": p, "stopped": True}
+
+            with mock.patch.object(protohub_cli, "wake_headless", side_effect=fake_wake) as mw, \
+                    mock.patch.object(protohub_cli, "stop_headless", side_effect=fake_stop) as ms:
+                res_esc = protohub_cli.call_tool(
+                    "bili_get_playurl", params={"bvid": "BV1yy"}, mode="auto", cfg=self.cfg
+                )
+                self.assertTrue(res_esc["ok"])
+                self.assertEqual("headless_wake_bridge", res_esc["execution_mode"])
+                self.assertTrue(res_esc["headless_woken"])
+                self.assertTrue(res_esc["headless_stopped"])
+                self.assertEqual(1, mw.call_count)
+                self.assertEqual(1, ms.call_count)
+
+            # 2f. Legacy auth_snapshot.json without query_params falls back to capture-*.jsonl
+            snap_path.write_text(
+                json.dumps({
+                    "schema_version": "protohub.auth_snapshot.v1",
+                    "package_name": pkg,
+                    "app_version_name": "9.22.0",
+                    "app_version_code": 9220000,
+                    "updated_at_ms": now_ms,
+                    "hosts": {
+                        "127.0.0.1": {
+                            "updated_at_ms": now_ms,
+                            "headers": {"User-Agent": "BiliDroid/9.22.0"},
+                            "cookies": {},
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (cap_dir / "capture-1797260000000-0001.jsonl").write_text(
+                json.dumps({
+                    "host": "127.0.0.1",
+                    "url": f"http://127.0.0.1:{port}/x/v2/feed?access_key=ak_from_capture&sign=ignore_me",
+                    "query_params": {"access_key": ["ak_from_capture"], "sign": ["ignore_me"]},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            server_state["expected_ak"] = "ak_from_capture"
+            res_cap_fb = protohub_cli.call_tool(
+                "bili_get_playurl", params={"bvid": "BV1zz"}, mode="snapshot", cfg=self.cfg
+            )
+            self.assertTrue(res_cap_fb["ok"])
+            self.assertEqual("ak_from_capture", seen_queries[-1].get("access_key"))
+            self.assertNotIn("sign", seen_queries[-1])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            bridge.shutdown()
+            bridge.server_close()
+
+    def test_fetch_media_referer_check_streaming_write_and_max_size_abort(self) -> None:
+        media_payload = (b"PROTOHUB_MP4_CHUNK_" * 8192)[:160_000]  # 160 KiB (> 2 chunks of 64 KiB)
+        received_headers: list[dict[str, str]] = []
+
+        class _MediaHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:  # noqa: N802
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                received_headers.append(hdrs)
+                if self.path == "/video/require-referer.mp4":
+                    if hdrs.get("referer") != "https://www.bilibili.com/":
+                        body = b"Forbidden: missing referer"
+                        self.send_response(403)
+                        self.send_header("Content-Type", "text/plain")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(media_payload)))
+                    self.end_headers()
+                    self.wfile.write(media_payload)
+                    return
+
+                if self.path == "/video/chunked-oversize.mp4":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    chunk = b"X" * 32768
+                    for _ in range(8):  # 256 KiB streamed without Content-Length
+                        try:
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                            self.wfile.write(chunk)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                    except OSError:
+                        return
+                    return
+
+                if self.path == "/video/redirect.mp4":
+                    self.send_response(302)
+                    self.send_header("Location", "/video/require-referer.mp4")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MediaHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        try:
+            pkg = "tv.danmaku.bili"
+            cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "protohub_captures"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            now_ms = int(time.time() * 1000)
+            (cap_dir / "auth_snapshot.json").write_text(
+                json.dumps({
+                    "schema_version": "protohub.auth_snapshot.v1",
+                    "package_name": pkg,
+                    "app_version_name": "9.22.0",
+                    "app_version_code": 9220000,
+                    "updated_at_ms": now_ms,
+                    "hosts": {
+                        "api.bilibili.com": {
+                            "updated_at_ms": now_ms,
+                            "headers": {
+                                "User-Agent": "Mozilla/5.0 BiliDroid/9.22.0",
+                                "Cookie": "SESSDATA=secret-cookie",
+                                "Authorization": "Bearer secret-jwt",
+                            },
+                            "cookies": {"SESSDATA": "secret-cookie"},
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            out_dir = self.root / "media_out"
+
+            # 1. Without Referer -> server returns 403, no file created
+            out_403 = out_dir / "fail_403.mp4"
+            res_403 = protohub_cli.fetch_media(
+                f"http://127.0.0.1:{port}/video/require-referer.mp4",
+                out_path=str(out_403),
+                cfg=self.cfg,
+            )
+            self.assertFalse(res_403["ok"])
+            self.assertEqual(403, res_403["status_code"])
+            self.assertFalse(out_403.exists())
+
+            # 2. With --app tv.danmaku.bili -> reuses snapshot User-Agent (without leaking Cookie
+            #    to unrelated host 127.0.0.1), auto-applies default Bilibili Referer, follows redirect,
+            #    streams >64 KiB payload cleanly, and writes exact bytes atomically.
+            received_headers.clear()
+            out_ok = out_dir / "bili_clip.mp4"
+            res_ok = protohub_cli.fetch_media(
+                f"http://127.0.0.1:{port}/video/redirect.mp4",
+                out_path=str(out_ok),
+                app=pkg,
+                cfg=self.cfg,
+            )
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(200, res_ok["status_code"])
+            self.assertEqual(len(media_payload), res_ok["bytes"])
+            self.assertEqual("video/mp4", res_ok["content_type"])
+            self.assertEqual("127.0.0.1", res_ok["url_host"])
+            self.assertEqual(str(out_ok), res_ok["out_path"])
+            self.assertIsInstance(res_ok["elapsed_ms"], int)
+            self.assertEqual(media_payload, out_ok.read_bytes())
+            self.assertEqual([], list(out_dir.glob("*.tmp.*")))
+            self.assertEqual("Mozilla/5.0 BiliDroid/9.22.0", received_headers[-1].get("user-agent"))
+            self.assertEqual("https://www.bilibili.com/", received_headers[-1].get("referer"))
+            self.assertNotIn("cookie", received_headers[-1])
+            self.assertNotIn("authorization", received_headers[-1])
+
+            # 3. Size limit abort (Content-Length pre-check)
+            out_cl_abort = out_dir / "abort_cl.mp4"
+            res_cl_abort = protohub_cli.fetch_media(
+                f"http://127.0.0.1:{port}/video/require-referer.mp4",
+                out_path=str(out_cl_abort),
+                referer="https://www.bilibili.com/",
+                max_bytes=50_000,
+                cfg=self.cfg,
+            )
+            self.assertFalse(res_cl_abort["ok"])
+            self.assertIn("exceeds", res_cl_abort["error"])
+            self.assertFalse(out_cl_abort.exists())
+            self.assertEqual([], list(out_dir.glob("*.tmp.*")))
+
+            # 4. Size limit abort during chunked streaming (no Content-Length)
+            out_chunk_abort = out_dir / "abort_chunked.mp4"
+            res_chunk_abort = protohub_cli.fetch_media(
+                f"http://127.0.0.1:{port}/video/chunked-oversize.mp4",
+                out_path=str(out_chunk_abort),
+                max_bytes=100_000,
+                cfg=self.cfg,
+            )
+            self.assertFalse(res_chunk_abort["ok"])
+            self.assertIn("aborted", res_chunk_abort["error"])
+            self.assertFalse(out_chunk_abort.exists())
+            self.assertEqual([], list(out_dir.glob("*.tmp.*")))
+
+            # 5. CLI subprocess `protohub fetch-media ... --json`
+            out_cli = out_dir / "cli_clip.mp4"
+            env = os.environ.copy()
+            env["PROTOHUB_ACTIVE_DIR"] = str(self.active_dir)
+            env["PROTOHUB_TOOLS_DIR"] = str(self.tools_dir)
+            env["PROTOHUB_ADB_TOOLS_DIR"] = str(self.adb_tools_dir)
+            env["PROTOHUB_SDCARD_ROOT"] = str(self.sdcard_root)
+            env["PROTOHUB_DISABLE_NSENTER"] = "1"
+            cli_py = str(TOOLS_DIR / "protohub_cli.py")
+            proc = subprocess.run(
+                [
+                    sys.executable, cli_py, "fetch-media",
+                    f"http://127.0.0.1:{port}/video/require-referer.mp4",
+                    "--out", str(out_cli),
+                    "--referer", "https://www.bilibili.com/",
+                    "--max-mb", "5",
+                    "--timeout", "10",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            cli_res = json.loads(proc.stdout)
+            self.assertTrue(cli_res["ok"])
+            self.assertEqual(len(media_payload), cli_res["bytes"])
+            self.assertEqual(media_payload, out_cli.read_bytes())
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -93,6 +94,21 @@ public final class AuthSnapshotVault {
             "expires", "max-age", "domain", "path", "secure", "httponly", "samesite", "priority", "partitioned"
     )));
 
+    private static final Set<String> AUTH_QUERY_PARAM_NAMES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "access_key",
+            "access_token",
+            "auth_token",
+            "oauth_token",
+            "token",
+            "sid",
+            "session_id",
+            "session_key",
+            "skey",
+            "uid",
+            "mid",
+            "appkey"
+    )));
+
     private static final class HostState {
         long updatedAtMs;
         long lastFlushedMs;
@@ -100,6 +116,7 @@ public final class AuthSnapshotVault {
         boolean staleFromPrevVersion;
         final LinkedHashMap<String, String> headers = new LinkedHashMap<>();
         final LinkedHashMap<String, String> cookies = new LinkedHashMap<>();
+        final LinkedHashMap<String, String> queryParams = new LinkedHashMap<>();
     }
 
     private final File snapshotFile;
@@ -192,24 +209,37 @@ public final class AuthSnapshotVault {
     }
 
     /**
-     * Passively records authentication/session headers for {@code url} from an observed exchange.
-     * Safe to invoke from any probe or bridge execution path; never throws.
+     * Passively records authentication/session headers and query parameters for {@code url}
+     * from an observed exchange. Safe to invoke from any probe or bridge execution path; never throws.
      */
     public void observe(String url, Map<String, String> requestHeaders, Map<String, String> responseHeaders) {
         if (url == null || url.isEmpty()) {
             return;
         }
-        String host = EndpointNormalizer.parseUrl(url).host;
-        if (host.isEmpty()) {
+        EndpointNormalizer.ParsedUrl parsed = EndpointNormalizer.parseUrl(url);
+        if (parsed.host.isEmpty()) {
             return;
         }
-        observeHost(host, requestHeaders, responseHeaders);
+        Map<String, String> authQueryParams = extractAuthQueryParams(parsed.queryParams);
+        observeHost(parsed.host, requestHeaders, responseHeaders, authQueryParams);
     }
 
     /**
      * Passively records authentication/session headers directly for a known {@code host}.
      */
     public void observeHost(String rawHost, Map<String, String> requestHeaders, Map<String, String> responseHeaders) {
+        observeHost(rawHost, requestHeaders, responseHeaders, null);
+    }
+
+    /**
+     * Passively records authentication/session headers and query parameters directly for a known {@code host}.
+     */
+    public void observeHost(
+            String rawHost,
+            Map<String, String> requestHeaders,
+            Map<String, String> responseHeaders,
+            Map<String, String> queryParams
+    ) {
         if (rawHost == null) {
             return;
         }
@@ -219,14 +249,16 @@ public final class AuthSnapshotVault {
         }
         boolean hasReq = requestHeaders != null && !requestHeaders.isEmpty();
         boolean hasResp = responseHeaders != null && !responseHeaders.isEmpty();
-        if (!hasReq && !hasResp) {
+        boolean hasQuery = queryParams != null && !queryParams.isEmpty();
+        if (!hasReq && !hasResp && !hasQuery) {
             return;
         }
 
         try {
             Map<String, String> filteredReq = hasReq ? filterAuthHeaders(requestHeaders) : Collections.emptyMap();
             String setCookieRaw = hasResp ? extractSetCookieValues(responseHeaders) : "";
-            if (filteredReq.isEmpty() && setCookieRaw.isEmpty()) {
+            Map<String, String> filteredQuery = hasQuery ? filterAuthQueryParams(queryParams) : Collections.emptyMap();
+            if (filteredReq.isEmpty() && setCookieRaw.isEmpty() && filteredQuery.isEmpty()) {
                 return;
             }
 
@@ -240,10 +272,11 @@ public final class AuthSnapshotVault {
                 if (state == null) {
                     state = new HostState();
                     hosts.put(host, state);
-                } else if (state.staleFromPrevVersion && !filteredReq.isEmpty()) {
-                    // Replace headers from an older app version once fresh request headers arrive.
+                } else if (state.staleFromPrevVersion && (!filteredReq.isEmpty() || !filteredQuery.isEmpty())) {
+                    // Replace headers, cookies, and query params from an older app version once fresh request data arrives.
                     state.headers.clear();
                     state.cookies.clear();
+                    state.queryParams.clear();
                     state.staleFromPrevVersion = false;
                 }
 
@@ -255,6 +288,12 @@ public final class AuthSnapshotVault {
                             parseCookieHeader(v, state.cookies);
                         }
                         putCaseInsensitive(state.headers, k, v);
+                    }
+                }
+
+                if (!filteredQuery.isEmpty()) {
+                    for (Map.Entry<String, String> e : filteredQuery.entrySet()) {
+                        putCaseInsensitive(state.queryParams, e.getKey(), e.getValue());
                     }
                 }
 
@@ -270,7 +309,7 @@ public final class AuthSnapshotVault {
                     }
                 }
 
-                if (state.headers.isEmpty() && state.cookies.isEmpty()) {
+                if (state.headers.isEmpty() && state.cookies.isEmpty() && state.queryParams.isEmpty()) {
                     if (isNewHost) {
                         hosts.remove(host);
                     }
@@ -368,6 +407,69 @@ public final class AuthSnapshotVault {
                 continue;
             }
             if (isAuthHeaderName(trimmedKey)) {
+                putCaseInsensitive(out, trimmedKey, capValue(trimmedVal));
+            }
+        }
+        return out;
+    }
+
+    static boolean isAuthQueryParamName(String rawName) {
+        if (rawName == null) {
+            return false;
+        }
+        String lower = rawName.trim().toLowerCase(Locale.US);
+        return !lower.isEmpty() && AUTH_QUERY_PARAM_NAMES.contains(lower);
+    }
+
+    static Map<String, String> extractAuthQueryParams(Map<String, List<String>> parsedQueryParams) {
+        LinkedHashMap<String, String> out = new LinkedHashMap<>();
+        if (parsedQueryParams == null || parsedQueryParams.isEmpty()) {
+            return out;
+        }
+        for (Map.Entry<String, List<String>> e : parsedQueryParams.entrySet()) {
+            String k = e.getKey();
+            List<String> vals = e.getValue();
+            if (k == null || vals == null || vals.isEmpty()) {
+                continue;
+            }
+            String trimmedKey = k.trim();
+            if (!isAuthQueryParamName(trimmedKey)) {
+                continue;
+            }
+            String chosen = "";
+            for (String v : vals) {
+                if (v != null) {
+                    String tv = v.trim();
+                    if (!tv.isEmpty()) {
+                        chosen = tv;
+                        break;
+                    }
+                }
+            }
+            if (!chosen.isEmpty()) {
+                putCaseInsensitive(out, trimmedKey, capValue(chosen));
+            }
+        }
+        return out;
+    }
+
+    static Map<String, String> filterAuthQueryParams(Map<String, String> rawParams) {
+        LinkedHashMap<String, String> out = new LinkedHashMap<>();
+        if (rawParams == null || rawParams.isEmpty()) {
+            return out;
+        }
+        for (Map.Entry<String, String> e : rawParams.entrySet()) {
+            String k = e.getKey();
+            String v = e.getValue();
+            if (k == null || v == null) {
+                continue;
+            }
+            String trimmedKey = k.trim();
+            String trimmedVal = v.trim();
+            if (trimmedKey.isEmpty() || trimmedVal.isEmpty()) {
+                continue;
+            }
+            if (isAuthQueryParamName(trimmedKey)) {
                 putCaseInsensitive(out, trimmedKey, capValue(trimmedVal));
             }
         }
@@ -557,6 +659,9 @@ public final class AuthSnapshotVault {
         for (Map.Entry<String, String> e : state.cookies.entrySet()) {
             sorted.put("c:" + e.getKey(), e.getValue());
         }
+        for (Map.Entry<String, String> e : state.queryParams.entrySet()) {
+            sorted.put("q:" + e.getKey().toLowerCase(Locale.US), e.getValue());
+        }
         long h1 = 0xcbf29ce484222325L;
         long h2 = 0x84222325cbf29ce4L;
         int totalChars = 0;
@@ -646,6 +751,17 @@ public final class AuthSnapshotVault {
                                 }
                             }
                         }
+                        JSONObject qps = hObj.optJSONObject("query_params");
+                        if (qps != null) {
+                            Iterator<String> qit = qps.keys();
+                            while (qit.hasNext()) {
+                                String qk = qit.next();
+                                String qv = qps.optString(qk, "");
+                                if (qk != null && !qv.isEmpty() && isAuthQueryParamName(qk)) {
+                                    putCaseInsensitive(state.queryParams, qk, capValue(qv));
+                                }
+                            }
+                        }
                         state.lastFlushedFingerprint = computeFingerprint(state);
                         hosts.put(hostKey.trim().toLowerCase(Locale.US), state);
                     }
@@ -690,6 +806,11 @@ public final class AuthSnapshotVault {
                     cks.put(c.getKey(), c.getValue());
                 }
                 hObj.put("cookies", cks);
+                JSONObject qps = new JSONObject();
+                for (Map.Entry<String, String> q : st.queryParams.entrySet()) {
+                    qps.put(q.getKey(), q.getValue());
+                }
+                hObj.put("query_params", qps);
                 hostsObj.put(entry.getKey(), hObj);
             }
             root.put("hosts", hostsObj);

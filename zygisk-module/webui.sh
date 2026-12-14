@@ -1881,12 +1881,12 @@ discover_main_provider_authority() {
     }
     in_sec == 1 {
       # End section when a new top-level heading at column 0-2 appears without [authority]:
-      if ($0 ~ /^[^ \t]/ || ($0 ~ /^  [^ \t\[]/ && $0 ~ /:$/)) {
+      if ($0 ~ /^[^ \t]/ || ($0 ~ /^  [^ \t[]/ && $0 ~ /:$/)) {
         flush_cand()
         in_sec = 0
         next
       }
-      if (match($0, /\[[^\[\]]+\]:/)) {
+      if (match($0, /\[[^][]+\]:/)) {
         flush_cand()
         cur_auth = substr($0, RSTART + 1, RLENGTH - 3)
         belongs_to_pkg = 0
@@ -1897,7 +1897,7 @@ discover_main_provider_authority() {
         if (index($0, " " pkg "/") > 0 || index($0, "{" pkg " ") > 0 || index($0, " " pkg "}") > 0) {
           belongs_to_pkg = 1
         }
-        if (match($0, /processName=[^ \t\}]+/)) {
+        if (match($0, /processName=[^ \t}]+/)) {
           pn = substr($0, RSTART + 12, RLENGTH - 12)
           if (pn != "" && pn != pkg) {
             bad_proc = 1

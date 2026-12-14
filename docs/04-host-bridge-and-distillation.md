@@ -137,10 +137,12 @@ python3 tools/distill_ndjson.py /path/to/protohub_captures/ --compact -o /path/t
 源码：[HostBridgeServer.java](../app/src/main/java/com/protohub/zygisk/bridge/HostBridgeServer.java)
 
 - 随 `TrafficProbePlugin.onAttach()` 在 `127.0.0.1:0`（仅回环、临时端口、严格 Fail-Open）拉起，将 `{"port","token","pid","package","started_at_ms"}` 原子写入 `<captureDir>/.bridge_endpoint`（`token` 为 32 位十六进制 `SecureRandom` 随机鉴权口令，逐请求恒定时间校验）。
-- 支持行分隔 JSON-RPC 动作：`ping`（含 `capture_mode`、`jsse_passthrough`、`jsse_early_body_skips`）、`reload_settled`（立即热重载 `SettledEndpointRegistry` 并实时切换 JSSE 透传/仅头态）、`auth_snapshot`、`execute`（在 `CaptureObservationScope` 作用域内经 `CompositeProtocolExecutor` 复用宿主活客户端实时签名执行，绝不触发二次自采集，且自动将新签名请求头与响应 `Set-Cookie` 同步刷盘至 `AuthSnapshotVault`）。
+- 支持行分隔 JSON-RPC 动作：`ping`（含 `capture_mode`、`captured_index_count`、`captured_index_skipped`、`jsse_passthrough`、`jsse_early_body_skips`）、`reload_settled`（立即热重载 `SettledEndpointRegistry` 并实时切换 JSSE 透传/仅头态）、`reset_captured_index`（在线清空跨重启完整接口去重索引并删除 `captured_endpoints.idx`）、`auth_snapshot`、`execute`（在 `CaptureObservationScope` 作用域内经 `CompositeProtocolExecutor` 复用宿主活客户端实时签名执行，绝不触发二次自采集，且自动将新签名请求头与响应 `Set-Cookie` 同步刷盘至 `AuthSnapshotVault`）。
 
-### 4.2 已沉淀端点抑制、省电 `auth_only` 模式与被动鉴权快照（`SettledEndpointRegistry` + `AuthSnapshotVault`）
-源码：[SettledEndpointRegistry.java](../app/src/main/java/com/protohub/zygisk/capture/SettledEndpointRegistry.java)、[AuthSnapshotVault.java](../app/src/main/java/com/protohub/zygisk/capture/AuthSnapshotVault.java)
+### 4.2 跨重启单份去重索引、已沉淀抑制、省电 `auth_only` 模式与被动鉴权快照
+源码：[CapturedEndpointIndex.java](../app/src/main/java/com/protohub/zygisk/capture/CapturedEndpointIndex.java)、[SettledEndpointRegistry.java](../app/src/main/java/com/protohub/zygisk/capture/SettledEndpointRegistry.java)、[AuthSnapshotVault.java](../app/src/main/java/com/protohub/zygisk/capture/AuthSnapshotVault.java)
+
+- **`CapturedEndpointIndex`（`captured_endpoints.idx` 跨重启单份去重）**：按归一化端点键（`METHOD host/normalized_path`，上限 512 条，2s 防抖原子落盘）持久化已落盘完整样本索引。仅当收到 2xx 且无错误、非空响应正文（或 `204 No Content`）并成功写入队列后才锁定该端点（401/500/空响应不会误锁，下次正常 200 仍会完整抓取）；后续同进程或跨天/跨重启再次命中该端点时，`CapturePipeline.shouldSkipRequest(...)` 在读取/克隆/解压响应体前直接短路跳过（`DROP_ALREADY_CAPTURED`），同时照常执行 `observeAuthHeaders(...)` 保鲜 `auth_snapshot.json`。冷启动时若 `capture-*.jsonl` 已被清空则自动清理过期索引；若索引缺失但已有分片则自动做 2 MiB 有界补种。执行 `webui.sh capture-clear <pkg>` 或 `protohub captures clear <pkg>` 时自动删除 `captured_endpoints.idx` 并通知活跃 `HostBridgeServer` 执行 `reset_captured_index`。
 
 - **`SettledEndpointRegistry`**：从宿主可读的 `<captureDir>/settled_endpoints.txt` 加载已蒸馏端点（支持精确 `METHOD host/normalized_path`、`ANY host/path` 与前缀 `*`），支持三种模式：
   - `# mode=drop`（对外显示 `full`）：跳过已沉淀端点，继续采集未沉淀接口；

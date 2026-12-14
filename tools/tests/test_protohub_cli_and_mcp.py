@@ -31,6 +31,7 @@ class _MockBridgeServer(socketserver.ThreadingTCPServer):
     def __init__(self, token: str):
         self.token = token
         self.reloaded_count = 0
+        self.reset_index_count = 0
         self.last_execute_req = None
         super().__init__(("127.0.0.1", 0), _MockBridgeHandler)
 
@@ -53,6 +54,9 @@ class _MockBridgeHandler(socketserver.StreamRequestHandler):
         elif req.get("action") == "reload_settled":
             self.server.reloaded_count += 1
             resp = {"ok": True, "settled_rules": 2}
+        elif req.get("action") == "reset_captured_index":
+            self.server.reset_index_count += 1
+            resp = {"ok": True, "reset": True, "cleared": 3, "captured_index_count": 0}
         elif req.get("action") == "execute":
             self.server.last_execute_req = req.get("request")
             resp = {
@@ -1236,6 +1240,22 @@ class ProtoHubCliAndMcpTest(unittest.TestCase):
             full_text = settled_file.read_text(encoding="utf-8")
             self.assertIn("# mode=drop", full_text)
             self.assertIn("GET api.shop.test/v1/feed", full_text)
+
+            # 5. clear_captures deletes shards + captured_endpoints.idx and resets live bridge index
+            shard_f = cap_dir / "capture-1797250000000-0001.jsonl"
+            idx_f = cap_dir / "captured_endpoints.idx"
+            shard_f.write_text('{"method":"GET","status_code":200}\n', encoding="utf-8")
+            idx_f.write_text("# protohub.captured_index.v1\nGET api.shop.test/v1/feed\t1\t1\t1000\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"PROTOHUB_DISABLE_NSENTER": "1"}):
+                clr_res = protohub_cli.clear_captures(pkg, cfg=self.cfg)
+            self.assertTrue(clr_res["ok"])
+            self.assertEqual(1, clr_res["deleted_files"])
+            self.assertTrue(clr_res["index_cleared"])
+            self.assertTrue(clr_res["bridge_index_reset"])
+            self.assertEqual(3, clr_res["bridge_index_cleared"])
+            self.assertEqual(1, bridge.reset_index_count)
+            self.assertFalse(shard_f.exists())
+            self.assertFalse(idx_f.exists())
         finally:
             bridge.shutdown()
             bridge.server_close()

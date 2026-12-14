@@ -322,6 +322,8 @@ def ping_bridge(pkg: str, cfg: Optional[Dict[str, str]] = None, timeout_s: float
                 "clients": resp.get("clients", {}),
                 "settled_rules": resp.get("settled_rules", 0),
                 "settled_skipped": resp.get("settled_skipped", 0),
+                "captured_index_count": int(resp.get("captured_index_count", 0) or 0),
+                "captured_index_skipped": int(resp.get("captured_index_skipped", 0) or 0),
                 "capture_mode": resp.get("capture_mode", "full"),
                 "jsse_passthrough": bool(resp.get("jsse_passthrough", False)),
                 "jsse_early_body_skips": int(resp.get("jsse_early_body_skips", 0) or 0),
@@ -335,6 +337,27 @@ def ping_bridge(pkg: str, cfg: Optional[Dict[str, str]] = None, timeout_s: float
             "port": int(ep.get("port", 0)),
             "reason": f"{type(exc).__name__}: {exc}",
         }
+
+
+def clear_captures(pkg: str, cfg: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Clears capture-*.jsonl shards + captured_endpoints.idx on disk and resets any live bridge index."""
+    res = run_webui(["capture-clear", pkg], cfg)
+    bridge_reset = False
+    bridge_cleared = 0
+    if res.get("ok"):
+        ep = find_bridge_endpoint(pkg, cfg)
+        if ep:
+            try:
+                bresp = send_bridge_rpc(ep, "reset_captured_index", timeout_s=2.0)
+                if bresp.get("ok") and bresp.get("reset"):
+                    bridge_reset = True
+                    bridge_cleared = int(bresp.get("cleared", 0) or 0)
+            except Exception:
+                bridge_reset = False
+    res["bridge_index_reset"] = bridge_reset
+    if bridge_reset:
+        res["bridge_index_cleared"] = bridge_cleared
+    return res
 
 
 # ---------------- Tool Contract Registry ----------------
@@ -3422,7 +3445,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             elif args.cap_cmd == "export":
                 res = run_webui(["capture-export", args.package], cfg)
             else:
-                res = run_webui(["capture-clear", args.package], cfg)
+                res = clear_captures(args.package, cfg)
             _print_result(res, args.json)
             return 0 if res.get("ok") else 1
 

@@ -16,6 +16,7 @@ import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.capture.CaptureRecordProcessor;
 import com.protohub.zygisk.capture.CaptureSink;
+import com.protohub.zygisk.capture.CapturedEndpointIndex;
 import com.protohub.zygisk.capture.PageContextTracker;
 import com.protohub.zygisk.capture.PreciseRedundancySampler;
 import com.protohub.zygisk.capture.RotatingNdjsonWriter;
@@ -120,6 +121,7 @@ public final class TrafficProbePlugin implements HostPlugin {
 
     private volatile CapturePipeline pipeline;
     private volatile SettledEndpointRegistry settledRegistry;
+    private volatile CapturedEndpointIndex capturedIndex;
     private volatile AuthSnapshotVault authVault;
     private volatile HostBridgeServer bridgeServer;
     private volatile AppRuntimeContext currentContext;
@@ -680,6 +682,10 @@ public final class TrafficProbePlugin implements HostPlugin {
         return settledRegistry;
     }
 
+    public CapturedEndpointIndex getCapturedIndex() {
+        return capturedIndex;
+    }
+
     public AuthSnapshotVault getAuthVault() {
         return authVault;
     }
@@ -735,6 +741,10 @@ public final class TrafficProbePlugin implements HostPlugin {
             pipeline.setSettledRegistry(settled);
 
             PackageVersionInfo verInfo = resolvePackageVersionInfo(context);
+            CapturedEndpointIndex capIdx = CapturedEndpointIndex.forCaptureDir(captureDir, verInfo.versionCode);
+            this.capturedIndex = capIdx;
+            pipeline.setCapturedIndex(capIdx);
+
             AuthSnapshotVault vault = new AuthSnapshotVault(
                     captureDir,
                     context.getPackageName(),
@@ -752,7 +762,8 @@ public final class TrafficProbePlugin implements HostPlugin {
                     protocolExecutor,
                     context,
                     settled,
-                    vault
+                    vault,
+                    capIdx
             );
             if (srv.start()) {
                 this.bridgeServer = srv;
@@ -797,6 +808,10 @@ public final class TrafficProbePlugin implements HostPlugin {
         if (activePipeline != null) {
             activePipeline.flush(1000L);
             activePipeline.close();
+        }
+        CapturedEndpointIndex idx = this.capturedIndex;
+        if (idx != null) {
+            idx.flushNow();
         }
         clientRegistry.clear();
         dexIndexer.reset();
@@ -859,6 +874,8 @@ public final class TrafficProbePlugin implements HostPlugin {
                 + ", captureMode=" + (pipeline != null ? pipeline.getCaptureModeName() : "full")
                 + ", settledRules=" + (settledRegistry != null ? settledRegistry.getRuleCount() : 0)
                 + "(skipped=" + (settledRegistry != null ? settledRegistry.getSuppressedCount() : 0L) + ")"
+                + ", capturedIdx=" + (capturedIndex != null ? capturedIndex.getCompleteCount() : 0)
+                + "(skipped=" + (pipeline != null ? pipeline.getSuppressedByCapturedIndex() : 0L) + ")"
                 + ", jsseBodySkips=" + jsseProbe.getTotalEarlyBodySkips()
                 + ", authHosts=" + (authVault != null ? authVault.getHostCount() : 0)
                 + ", bridgePort=" + (bridgeServer != null && bridgeServer.isRunning() ? bridgeServer.getPort() : 0)

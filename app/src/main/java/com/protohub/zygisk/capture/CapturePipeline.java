@@ -33,7 +33,9 @@ public final class CapturePipeline {
     private final AtomicLong droppedBySink = new AtomicLong(0L);
     private final AtomicLong suppressedJsseDuplicates = new AtomicLong(0L);
     private final AtomicLong suppressedBySettled = new AtomicLong(0L);
+    private final AtomicLong suppressedByCapturedIndex = new AtomicLong(0L);
     private volatile SettledEndpointRegistry settledRegistry;
+    private volatile CapturedEndpointIndex capturedIndex;
     private volatile AuthSnapshotVault authVault;
 
     public CapturePipeline(
@@ -88,6 +90,19 @@ public final class CapturePipeline {
         return settledRegistry;
     }
 
+    public void setCapturedIndex(CapturedEndpointIndex index) {
+        this.capturedIndex = index;
+    }
+
+    public CapturedEndpointIndex getCapturedIndex() {
+        return capturedIndex;
+    }
+
+    public boolean isAlreadyCaptured(String method, String url) {
+        CapturedEndpointIndex idx = this.capturedIndex;
+        return idx != null && idx.isComplete(method, url);
+    }
+
     public boolean isAuthOnlyMode() {
         SettledEndpointRegistry settled = this.settledRegistry;
         return settled != null && settled.isAuthOnly();
@@ -131,6 +146,13 @@ public final class CapturePipeline {
             suppressedBySettled.incrementAndGet();
             return true;
         }
+        boolean errorsOnly = settled != null && settled.getMode() == SettledEndpointRegistry.Mode.ERRORS_ONLY;
+        CapturedEndpointIndex idx = this.capturedIndex;
+        if (!errorsOnly && idx != null && idx.isComplete(method, url)) {
+            idx.recordSuppressed();
+            suppressedByCapturedIndex.incrementAndGet();
+            return true;
+        }
         return noiseFilter.shouldSkipRequest(method, url, contentType, contentLength);
     }
 
@@ -151,10 +173,11 @@ public final class CapturePipeline {
         CaptureRecord enriched = enrichUrlAndPage(rawRecord);
         observeAuthHeaders(enriched.url, enriched.requestHeaders, enriched.responseHeaders);
         SettledEndpointRegistry settled = this.settledRegistry;
-        if (settled != null) {
+        CapturedEndpointIndex idx = this.capturedIndex;
+        if (settled != null || idx != null) {
             String normPath = EndpointNormalizer.normalizePath(enriched.path);
             String epKey = EndpointNormalizer.buildEndpointKey(enriched.method, enriched.host, normPath);
-            if (settled.shouldDropOnSubmit(enriched, epKey)) {
+            if (settled != null && settled.shouldDropOnSubmit(enriched, epKey)) {
                 suppressedBySettled.incrementAndGet();
                 return new PreciseRedundancySampler.Decision(
                         false,
@@ -165,6 +188,23 @@ public final class CapturePipeline {
                         0,
                         0
                 );
+            }
+            if (idx != null && idx.isCompleteKey(epKey)) {
+                boolean errorsOnly = settled != null && settled.getMode() == SettledEndpointRegistry.Mode.ERRORS_ONLY;
+                boolean isError = enriched.statusCode < 200 || enriched.statusCode >= 300 || !enriched.error.isEmpty();
+                if (!errorsOnly || !isError) {
+                    idx.recordSuppressed();
+                    suppressedByCapturedIndex.incrementAndGet();
+                    return new PreciseRedundancySampler.Decision(
+                            false,
+                            PreciseRedundancySampler.Reason.DROP_ALREADY_CAPTURED,
+                            epKey,
+                            normPath,
+                            "",
+                            0,
+                            0
+                    );
+                }
             }
         }
         if (shouldSuppressJsseDuplicate(enriched)) {
@@ -205,14 +245,20 @@ public final class CapturePipeline {
             return decision;
         }
 
+        boolean emitted = false;
         if (sink != null) {
             if (sink.offer(processed)) {
                 totalEmitted.incrementAndGet();
+                emitted = true;
             } else {
                 droppedBySink.incrementAndGet();
             }
         } else {
             totalEmitted.incrementAndGet();
+            emitted = true;
+        }
+        if (emitted && idx != null && CapturedEndpointIndex.isCompleteRecord(processed)) {
+            idx.markComplete(decision.endpointKey, decision.schemaFingerprint, processed.timestampMs);
         }
         return decision;
     }
@@ -221,6 +267,10 @@ public final class CapturePipeline {
         AuthSnapshotVault vault = this.authVault;
         if (vault != null) {
             vault.flushNow();
+        }
+        CapturedEndpointIndex idx = this.capturedIndex;
+        if (idx != null) {
+            idx.flushNow();
         }
         if (sink != null) {
             sink.flush(timeoutMs);
@@ -231,6 +281,10 @@ public final class CapturePipeline {
         AuthSnapshotVault vault = this.authVault;
         if (vault != null) {
             vault.flushNow();
+        }
+        CapturedEndpointIndex idx = this.capturedIndex;
+        if (idx != null) {
+            idx.flushNow();
         }
         if (sink != null) {
             sink.close();
@@ -243,6 +297,7 @@ public final class CapturePipeline {
     public long getDroppedBySink() { return droppedBySink.get(); }
     public long getSuppressedJsseDuplicates() { return suppressedJsseDuplicates.get(); }
     public long getSuppressedBySettled() { return suppressedBySettled.get(); }
+    public long getSuppressedByCapturedIndex() { return suppressedByCapturedIndex.get(); }
 
     private boolean shouldSuppressJsseDuplicate(CaptureRecord record) {
         if (higherLayerDedupWindowMs <= 0L || record == null) {

@@ -4,6 +4,7 @@ import android.os.Process;
 
 import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CaptureObservationScope;
+import com.protohub.zygisk.capture.CapturedEndpointIndex;
 import com.protohub.zygisk.capture.SettledEndpointRegistry;
 import com.protohub.zygisk.probe.JsseTlsNetworkProbe;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
@@ -57,6 +58,7 @@ public final class HostBridgeServer {
     private final AppRuntimeContext runtimeContext;
     private final SettledEndpointRegistry settledRegistry;
     private final AuthSnapshotVault authVault;
+    private final CapturedEndpointIndex capturedIndex;
 
     private final String authToken;
     private final byte[] authTokenBytes;
@@ -87,6 +89,19 @@ public final class HostBridgeServer {
             SettledEndpointRegistry settledRegistry,
             AuthSnapshotVault authVault
     ) {
+        this(captureDir, packageName, registry, executor, runtimeContext, settledRegistry, authVault, null);
+    }
+
+    public HostBridgeServer(
+            File captureDir,
+            String packageName,
+            HostClientRegistry registry,
+            CompositeProtocolExecutor executor,
+            AppRuntimeContext runtimeContext,
+            SettledEndpointRegistry settledRegistry,
+            AuthSnapshotVault authVault,
+            CapturedEndpointIndex capturedIndex
+    ) {
         this.endpointFile = captureDir != null ? new File(captureDir, ENDPOINT_FILENAME) : null;
         this.packageName = packageName != null ? packageName : "";
         this.registry = registry;
@@ -94,6 +109,7 @@ public final class HostBridgeServer {
         this.runtimeContext = runtimeContext;
         this.settledRegistry = settledRegistry;
         this.authVault = authVault;
+        this.capturedIndex = capturedIndex;
         this.authToken = generateRandomHexToken();
         this.authTokenBytes = this.authToken.getBytes(StandardCharsets.UTF_8);
     }
@@ -228,6 +244,8 @@ public final class HostBridgeServer {
                 return handlePing();
             case "reload_settled":
                 return handleReloadSettled();
+            case "reset_captured_index":
+                return handleResetCapturedIndex();
             case "auth_snapshot":
                 return handleAuthSnapshot();
             case "execute":
@@ -254,6 +272,8 @@ public final class HostBridgeServer {
             out.put("clients", clients);
             out.put("settled_rules", settledRegistry != null ? settledRegistry.getRuleCount() : 0);
             out.put("settled_skipped", settledRegistry != null ? settledRegistry.getSuppressedCount() : 0L);
+            out.put("captured_index_count", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
+            out.put("captured_index_skipped", capturedIndex != null ? capturedIndex.getSuppressedCount() : 0L);
             out.put("capture_mode", settledRegistry != null ? settledRegistry.getExternalModeName() : "full");
             out.put("auth_hosts", authVault != null ? authVault.getHostCount() : 0);
             JsseTlsNetworkProbe jsse = JsseTlsNetworkProbe.getInstance();
@@ -288,6 +308,24 @@ public final class HostBridgeServer {
             out.put("capture_mode", settledRegistry != null ? settledRegistry.getExternalModeName() : "full");
             out.put("jsse_passthrough", jsse.shouldBypassNewSocket());
             out.put("jsse_early_body_skips", jsse.getTotalEarlyBodySkips());
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private JSONObject handleResetCapturedIndex() {
+        JSONObject out = new JSONObject();
+        int cleared = 0;
+        boolean resetDone = false;
+        if (capturedIndex != null) {
+            cleared = capturedIndex.reset();
+            resetDone = true;
+        }
+        try {
+            out.put("ok", true);
+            out.put("reset", resetDone);
+            out.put("cleared", cleared);
+            out.put("captured_index_count", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
         } catch (Throwable ignored) {
         }
         return out;

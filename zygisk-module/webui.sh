@@ -790,6 +790,24 @@ raw_mode_to_external() {
   esac
 }
 
+# Count complete entries in captured_endpoints.idx (tab-delimited column 2 == 1/true).
+count_captured_index_entries() {
+  _idx="$1"
+  if [ ! -f "$_idx" ] || [ -L "$_idx" ]; then
+    printf '0'
+    return 0
+  fi
+  LC_ALL=C awk -F '\t' '
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    {
+      c = tolower($2)
+      gsub(/^[ \t]+|[ \t]+$/, "", c)
+      if (c == "1" || c == "true") n++
+    }
+    END { printf "%d", n + 0 }
+  ' "$_idx"
+}
+
 # Resolve preferred capture directory for a package (existing ext -> existing int -> ext).
 resolve_pkg_capture_dir() {
   _pkg="$1"
@@ -859,10 +877,19 @@ cmd_captures() {
 
       _cap_raw_mode=$(read_settled_raw_mode "$_primary_path/settled_endpoints.txt")
       _cap_ext_mode=$(raw_mode_to_external "$_cap_raw_mode")
+      _cap_unique=$(count_captured_index_entries "$_primary_path/captured_endpoints.idx")
+      if [ "$_cap_unique" -eq 0 ]; then
+        if [ "$_primary_path" = "$_ext_dir" ]; then
+          _cap_unique=$(count_captured_index_entries "$_int_dir/captured_endpoints.idx")
+        else
+          _cap_unique=$(count_captured_index_entries "$_ext_dir/captured_endpoints.idx")
+        fi
+      fi
+      is_uint "$_cap_unique" || _cap_unique="0"
 
       [ "$_first" = "1" ] || _arr="$_arr,"
       _first="0"
-      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"shards\":$_shards,\"external_shards\":$_ext_shards,\"internal_shards\":$_int_shards,\"total_bytes\":$_total_bytes,\"latest_mtime\":$_latest_mtime,\"capture_mode\":$(json_str "$_cap_ext_mode"),\"path\":$(json_str "$_primary_path")}"
+      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"shards\":$_shards,\"external_shards\":$_ext_shards,\"internal_shards\":$_int_shards,\"total_bytes\":$_total_bytes,\"latest_mtime\":$_latest_mtime,\"capture_mode\":$(json_str "$_cap_ext_mode"),\"captured_unique_endpoints\":$_cap_unique,\"path\":$(json_str "$_primary_path")}"
     done
     IFS="$_old_ifs"
   fi
@@ -969,6 +996,7 @@ cmd_capture_clear() {
 
   _int_dir=$(resolve_internal_capture_dir "$_pkg")
   _deleted="0"
+  _idx_cleared="false"
   for _dir in "$SDCARD_ROOT/Android/data/$_pkg/files/protohub_captures" "$_int_dir"; do
     [ -d "$_dir" ] && [ ! -L "$_dir" ] || continue
     for _f in "$_dir"/capture-*.jsonl; do
@@ -977,9 +1005,18 @@ cmd_capture_clear() {
         _deleted=$((_deleted + 1))
       fi
     done
+    if [ -f "$_dir/captured_endpoints.idx" ] && [ ! -L "$_dir/captured_endpoints.idx" ]; then
+      if rm -f -- "$_dir/captured_endpoints.idx"; then
+        _idx_cleared="true"
+      fi
+    fi
+    for _tf in "$_dir"/.captured_endpoints.idx.tmp*; do
+      [ -f "$_tf" ] && [ ! -L "$_tf" ] || continue
+      rm -f -- "$_tf" 2>/dev/null || true
+    done
   done
 
-  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"deleted_files\":$_deleted}"
+  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"deleted_files\":$_deleted,\"index_cleared\":$_idx_cleared}"
 }
 
 # ---------------- Subcommand: tools ----------------

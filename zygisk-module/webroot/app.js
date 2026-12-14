@@ -1474,6 +1474,7 @@
         const displayName = getAppDisplayName(app.package);
         const hasLabel = displayName && displayName !== app.package;
         const hasShards = app.shards > 0;
+        const uniqueCount = Number(app.captured_unique_endpoints) || 0;
         const capMode = app.capture_mode || 'full';
         const isAuthOnly = capMode === 'auth_only';
         const modeChip = isAuthOnly
@@ -1486,6 +1487,9 @@
         const badge = hasShards
           ? '<span class="chip chip-ok">' + app.shards + ' 个分片 · ' + formatBytes(app.total_bytes) + '</span>'
           : '<span class="chip chip-muted">暂无分片</span>';
+        const dedupChip = uniqueCount > 0
+          ? '<span class="chip chip-muted">已去重保留 ' + uniqueCount + ' 个完整接口</span>'
+          : '';
         return (
           '<div class="capture-app-card">' +
             '<div class="capture-app-top" data-inspect-pkg="' + escapeHtml(app.package) + '">' +
@@ -1496,6 +1500,7 @@
                 '<div class="row-meta">' +
                   modeChip +
                   badge +
+                  dedupChip +
                   (app.latest_mtime ? '<span>更新: ' + escapeHtml(formatEpoch(app.latest_mtime)) + '</span>' : '') +
                 '</div>' +
                 '<div class="card-sub mono" style="margin-top:4px">' + escapeHtml(app.path) + '</div>' +
@@ -1505,7 +1510,7 @@
               '<button type="button" class="btn ' + (isAuthOnly ? 'btn-outline' : 'btn-tonal') + ' btn-sm" data-toggle-mode-pkg="' + escapeHtml(app.package) + '" data-next-mode="' + escapeHtml(nextMode) + '">' + toggleLabel + '</button>' +
               '<button type="button" class="btn btn-tonal btn-sm" data-inspect-pkg="' + escapeHtml(app.package) + '"' + (hasShards ? '' : ' disabled') + '>查看最近记录</button>' +
               '<button type="button" class="btn btn-outline btn-sm" data-export-pkg="' + escapeHtml(app.package) + '"' + (hasShards ? '' : ' disabled') + '>导出到 Download</button>' +
-              '<button type="button" class="btn btn-danger-tonal btn-sm" data-clear-pkg="' + escapeHtml(app.package) + '"' + (hasShards ? '' : ' disabled') + '>清空分片</button>' +
+              '<button type="button" class="btn btn-danger-tonal btn-sm" data-clear-pkg="' + escapeHtml(app.package) + '"' + (hasShards || uniqueCount > 0 ? '' : ' disabled') + '>清空分片</button>' +
             '</div>' +
           '</div>'
         );
@@ -1685,7 +1690,7 @@
   function promptClearCaptures(pkg) {
     openConfirmDialog(
       '清空捕获分片',
-      '确认删除 ' + getAppDisplayName(pkg) + ' (' + pkg + ') 在外部与内部私有目录下的全部 capture-*.jsonl 分片文件？此操作不可恢复。',
+      '确认删除 ' + getAppDisplayName(pkg) + ' (' + pkg + ') 在外部与内部私有目录下的全部 capture-*.jsonl 分片文件并重置跨重启去重索引（captured_endpoints.idx）？此操作不可恢复。',
       '确认清空',
       async () => {
         try {

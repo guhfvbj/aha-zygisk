@@ -403,6 +403,8 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         shard1 = ext_dir / "capture-1700000000000-0001.jsonl"
         shard2 = ext_dir / "capture-1700000001000-0002.jsonl"
         int_shard = int_dir / "capture-1700000000000-0001.jsonl"
+        idx_file = ext_dir / "captured_endpoints.idx"
+        idx_tmp = ext_dir / ".captured_endpoints.idx.tmp.123"
         unrelated = ext_dir / "keep-me.txt"
 
         rec1 = json.dumps({"method": "GET", "status_code": 200, "normalized_path": "/v1/feed"})
@@ -410,6 +412,15 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         shard1.write_text(rec1 + "\n", encoding="utf-8")
         shard2.write_text(rec1 + "\n" + rec2 + "\n{incomplete tail\n", encoding="utf-8")
         int_shard.write_text(rec1 + "\n", encoding="utf-8")
+        idx_file.write_text(
+            "# protohub.captured_index.v1\n"
+            "# app_version_code=100\n"
+            "GET api.example.com/v1/feed\t1\t1\t1700000000000\tfp1\n"
+            "POST api.example.com/v1/order\t0\t0\t1700000000500\t\n"
+            "GET api.example.com/v1/detail\t1\t1\t1700000001000\tfp2\n",
+            encoding="utf-8",
+        )
+        idx_tmp.write_text("stale tmp\n", encoding="utf-8")
         unrelated.write_text("do not delete\n", encoding="utf-8")
 
         os.utime(shard1, (1700000000, 1700000000))
@@ -423,7 +434,9 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         self.assertEqual(2, apps["com.example.shop"]["external_shards"])
         self.assertEqual(1, apps["com.example.shop"]["internal_shards"])
         self.assertEqual(1700000500, apps["com.example.shop"]["latest_mtime"])
+        self.assertEqual(2, apps["com.example.shop"]["captured_unique_endpoints"])
         self.assertEqual(0, apps["com.demo.idle"]["shards"])
+        self.assertEqual(0, apps["com.demo.idle"]["captured_unique_endpoints"])
 
         rc, tail_res = self._run_webui("capture-tail", "com.example.shop", "2")
         self.assertEqual(0, rc)
@@ -462,13 +475,16 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         self.assertTrue((export_dir / "capture-1700000001000-0002.jsonl").is_file())
         self.assertTrue((export_dir / "internal-capture-1700000000000-0001.jsonl").is_file())
 
-        # Clear removes only capture-*.jsonl shards and preserves unrelated files
+        # Clear removes capture-*.jsonl shards + captured_endpoints.idx and preserves unrelated files
         rc, clr = self._run_webui("capture-clear", "com.example.shop")
         self.assertEqual(0, rc)
         self.assertEqual(3, clr["deleted_files"])
+        self.assertTrue(clr["index_cleared"])
         self.assertFalse(shard1.exists())
         self.assertFalse(shard2.exists())
         self.assertFalse(int_shard.exists())
+        self.assertFalse(idx_file.exists())
+        self.assertFalse(idx_tmp.exists())
         self.assertTrue(unrelated.is_file())
 
     def test_logs_and_unsupported_command(self) -> None:

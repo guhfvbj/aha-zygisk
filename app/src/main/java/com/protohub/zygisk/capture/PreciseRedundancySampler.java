@@ -30,6 +30,7 @@ public final class PreciseRedundancySampler {
         ACCEPT_VARIANT_RESERVE,
         DROP_CROSS_LAYER_DUP,
         DROP_SETTLED_ENDPOINT,
+        DROP_ALREADY_CAPTURED,
         DROP_DUPLICATE_INPUT,
         DROP_BUDGET_FULL
     }

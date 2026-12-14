@@ -8,6 +8,7 @@ import com.protohub.zygisk.bridge.ProtocolRequest;
 import com.protohub.zygisk.bridge.ProtocolResponse;
 import com.protohub.zygisk.capture.AuthSnapshotVault;
 import com.protohub.zygisk.capture.CaptureObservationScope;
+import com.protohub.zygisk.capture.CapturedEndpointIndex;
 import com.protohub.zygisk.capture.SettledEndpointRegistry;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
 
@@ -74,9 +75,12 @@ public class HostBridgeServerTest {
                 null, getClass().getClassLoader(), "com.example.bridge", "com.example.bridge");
         AuthSnapshotVault authVault = new AuthSnapshotVault(
                 capDir, "com.example.bridge", "2.1.0", 210L, 1797200000000L);
+        CapturedEndpointIndex capturedIndex = new CapturedEndpointIndex(capDir, 210L, 0L, System::currentTimeMillis);
+        capturedIndex.markComplete("GET api.example.com/v1/feed", "fp1", 1797200001000L);
+        capturedIndex.recordSuppressed();
 
         HostBridgeServer server = new HostBridgeServer(
-                capDir, "com.example.bridge", registry, executor, ctx, settled, authVault);
+                capDir, "com.example.bridge", registry, executor, ctx, settled, authVault, capturedIndex);
         assertTrue(server.start());
         try {
             File epFile = new File(capDir, HostBridgeServer.ENDPOINT_FILENAME);
@@ -98,6 +102,8 @@ public class HostBridgeServerTest {
             assertEquals("com.example.bridge", ping.getString("package"));
             assertEquals(1, ping.getJSONObject("clients").getInt("okhttp"));
             assertEquals(1, ping.getInt("settled_rules"));
+            assertEquals(1, ping.getInt("captured_index_count"));
+            assertEquals(1L, ping.getLong("captured_index_skipped"));
 
             // 3. Execute through OkHttpProtocolExecutor
             JSONObject execReq = new JSONObject()
@@ -150,6 +156,15 @@ public class HostBridgeServerTest {
             JSONObject reload = rpc(port, new JSONObject().put("token", token).put("action", "reload_settled"));
             assertTrue(reload.getBoolean("ok"));
             assertEquals(2, reload.getInt("settled_rules"));
+
+            // 6. reset_captured_index clears in-memory index and deletes captured_endpoints.idx live
+            assertTrue(new File(capDir, CapturedEndpointIndex.FILENAME).isFile());
+            JSONObject resetResp = rpc(port, new JSONObject().put("token", token).put("action", "reset_captured_index"));
+            assertTrue(resetResp.getBoolean("ok"));
+            assertTrue(resetResp.getBoolean("reset"));
+            assertEquals(1, resetResp.getInt("cleared"));
+            assertEquals(0, resetResp.getInt("captured_index_count"));
+            assertFalse(new File(capDir, CapturedEndpointIndex.FILENAME).exists());
         } finally {
             server.stop();
         }

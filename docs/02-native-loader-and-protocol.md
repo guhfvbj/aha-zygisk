@@ -199,12 +199,12 @@ Offset  Size (bytes)  Field                 Value
 | `scope-get` | 无参 | 读取活跃 `scope.conf` 原文 `raw`、同构校验态 `valid`/`error` 及解析条目 `entries` |
 | `scope-set <base64>` | 仅 `[A-Za-z0-9+/=]`，解码后 ≤ 64 KiB | 解码到同目录临时文件后执行与 `scope.hpp` 完全同构的校验（≤ 64 KiB、无 `\0`、单行 ≤ 255 B、≤ 256 条、精确进程名正则），全部通过后 `chmod 0600 + mv -f` 原子替换；校验失败直接删除临时文件不改写现网配置 |
 | `restart <pkg>` | 严格纯包名 | 执行 `am force-stop <pkg>` 使新作用域或热更 DEX 在下次冷启动生效 |
-| `captures` | 无参 | 扫描作用域内全部包名在外部与内部私有目录的 `capture-*.jsonl` 分片统计及当前 `capture_mode`（`full`/`auth_only`/`errors_only`） |
+| `captures` | 无参 | 扫描作用域内全部包名在外部与内部私有目录的 `capture-*.jsonl` 分片统计、当前 `capture_mode`（`full`/`auth_only`/`errors_only`）及跨重启去重完整接口数 `captured_unique_endpoints` |
 | `capture-mode <pkg> [get\|full\|auth_only\|errors_only]` | 纯包名与模式白名单 | 查询或原子切换单应用采集模式（写入 `settled_endpoints.txt` 的 `# mode=...` 保留现有已沉淀规则并自动对齐 FUSE/SELinux 权限） |
 | `sync-settled [pkg]` | 可选纯包名 | 从契约目录同步全部或单应用的 `settled_endpoints.txt`（保留已有的 `# mode=auth_only`/`errors_only` 指令） |
 | `capture-tail <pkg> [limit]` | 纯包名；`limit` 默认 `20`、上限 `50` | 读取最新分片的最近 `limit` 条原始 NDJSON 行字符串返回给前端逐条解析展示 |
 | `capture-export <pkg>` | 严格纯包名 | 复制 `capture-*.jsonl` 分片至 `/sdcard/Download/ProtoHubCaptures/<pkg>/`（内外同名分片自动加 `internal-` 前缀防覆盖） |
-| `capture-clear <pkg>` | 严格纯包名 | 仅清理该包内外捕获目录下的 `capture-*.jsonl` 常规分片文件 |
+| `capture-clear <pkg>` | 严格纯包名 | 清理该包内外捕获目录下的 `capture-*.jsonl` 常规分片文件，同时移除 `captured_endpoints.idx` 跨重启去重索引（下次访问将重新抓满完整样本） |
 | `tools` | 无参 | 扫描 `/data/adb/modules/protohub_zygisk/tools/` 与 `/data/adb/protohub/tools/` 下常规非软链 `*.json`（单文件 ≤ 512 KiB、上限 64 个），返回存储目录、外部 Agent 读取命令与文件 Base64 内容供前端按应用分组解析展示 |
 | `tool-delete <source> <filename>` | `source` 仅限 `adb`/`module`（兼容别名 `download`）；文件名白名单 `^[A-Za-z0-9][A-Za-z0-9._-]*\.json$` | 安全移除指定契约 JSON 文件（拒绝软链与路径穿越） |
 | `logs [lines]` | 正整数，默认 `120`、上限 `1000` | 返回 `logcat -d -t <lines> -s ProtoHubZygisk` 及 `action.sh` 只读诊断摘要 |

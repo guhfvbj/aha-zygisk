@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import response_formatter
 
-DEFAULT_MAX_SAMPLES_PER_TOOL = 5
+DEFAULT_MAX_SAMPLES_PER_TOOL = 10
 DEFAULT_MAX_RAW_BODY_BYTES = 512 * 1024  # 512 KiB
 DEFAULT_MAX_TOTAL_BYTES = 32 * 1024 * 1024  # 32 MiB
 DEFAULT_MAX_PARAM_STR_CHARS = 512

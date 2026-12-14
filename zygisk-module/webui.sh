@@ -29,6 +29,17 @@ emit_b64() {
   fi
 }
 
+# Stream a JSON payload from stdin without hitting shell ARG_MAX limits.
+emit_b64_stdin() {
+  if [ "${PROTOHUB_RAW_JSON:-0}" = "1" ]; then
+    cat
+    printf '\n'
+  else
+    base64 | tr -d '\r\n'
+    printf '\n'
+  fi
+}
+
 # Escape arbitrary UTF-8 text into a JSON string literal (including surrounding quotes).
 json_str() {
   printf '%s' "$1" | LC_ALL=C awk '
@@ -52,12 +63,15 @@ json_str() {
       s = $0
       gsub(/\\/, "\\\\", s)
       gsub(/"/, "\\\"", s)
-      n = length(s)
-      for (i = 1; i <= n; i++) {
-        ch = substr(s, i, 1)
-        if (ch in esc) printf "%s", esc[ch]
-        else printf "%s", ch
+      if (s ~ /[\001-\037]/) {
+        for (i = 1; i < 32; i++) {
+          c = sprintf("%c", i)
+          if (index(s, c) > 0) {
+            gsub(c, esc[c], s)
+          }
+        }
       }
+      printf "%s", s
     }
     END {
       printf "\""
@@ -88,12 +102,15 @@ json_str_file() {
       s = $0
       gsub(/\\/, "\\\\", s)
       gsub(/"/, "\\\"", s)
-      n = length(s)
-      for (i = 1; i <= n; i++) {
-        ch = substr(s, i, 1)
-        if (ch in esc) printf "%s", esc[ch]
-        else printf "%s", ch
+      if (s ~ /[\001-\037]/) {
+        for (i = 1; i < 32; i++) {
+          c = sprintf("%c", i)
+          if (index(s, c) > 0) {
+            gsub(c, esc[c], s)
+          }
+        }
       }
+      printf "%s", s
     }
     END {
       printf "\""
@@ -229,14 +246,15 @@ lines_to_json_array() {
       s = $0
       gsub(/\\/, "\\\\", s)
       gsub(/"/, "\\\"", s)
-      printf "\""
-      n = length(s)
-      for (i = 1; i <= n; i++) {
-        ch = substr(s, i, 1)
-        if (ch in esc) printf "%s", esc[ch]
-        else printf "%s", ch
+      if (s ~ /[\001-\037]/) {
+        for (i = 1; i < 32; i++) {
+          c = sprintf("%c", i)
+          if (index(s, c) > 0) {
+            gsub(c, esc[c], s)
+          }
+        }
       }
-      printf "\""
+      printf "\"%s\"", s
     }
     END {
       printf "]"
@@ -737,8 +755,15 @@ cmd_capture_tail() {
   fi
 
   _sname=$(basename "$_latest")
-  _lines_json=$(tail -n "$_limit" "$_latest" 2>/dev/null | lines_to_json_array)
-  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"shard_path\":$(json_str "$_latest"),\"shard_name\":$(json_str "$_sname"),\"limit\":$_limit,\"lines\":$_lines_json}"
+  _pkg_json=$(json_str "$_pkg")
+  _path_json=$(json_str "$_latest")
+  _sname_json=$(json_str "$_sname")
+  {
+    printf '{"ok":true,"package":%s,"shard_path":%s,"shard_name":%s,"limit":%s,"lines":' \
+      "$_pkg_json" "$_path_json" "$_sname_json" "$_limit"
+    tail -n "$_limit" "$_latest" 2>/dev/null | lines_to_json_array
+    printf '}'
+  } | emit_b64_stdin
 }
 
 # ---------------- Subcommand: capture-export <pkg> ----------------
@@ -799,44 +824,49 @@ cmd_capture_clear() {
 
 # ---------------- Subcommand: tools ----------------
 cmd_tools() {
-  _files_json="["
-  _first="1"
-  _count="0"
   _max_files="64"
   _max_file_bytes="524288"
-
-  for _src_tag in module download; do
-    if [ "$_src_tag" = "module" ]; then
-      _tdir="$TOOLS_DIR"
-    else
-      _tdir="$SDCARD_TOOLS_DIR"
-    fi
-    [ -d "$_tdir" ] && [ ! -L "$_tdir" ] || continue
-    for _f in "$_tdir"/*.json; do
-      [ -f "$_f" ] && [ ! -L "$_f" ] || continue
-      [ "$_count" -lt "$_max_files" ] || break
-      _bn=$(basename "$_f")
-      is_valid_tool_filename "$_bn" || continue
-      _sm=$(stat_size_mtime "$_f")
-      _fsz=${_sm%% *}
-      _fmt=${_sm#* }
-      is_uint "$_fsz" || _fsz=0
-      is_uint "$_fmt" || _fmt=0
-      if [ "$_fsz" -eq 0 ] || [ "$_fsz" -gt "$_max_file_bytes" ]; then
-        continue
-      fi
-      _b64=$(base64 < "$_f" 2>/dev/null | tr -d '\r\n')
-      [ -n "$_b64" ] || continue
-      [ "$_first" = "1" ] || _files_json="$_files_json,"
-      _first="0"
-      _count=$((_count + 1))
-      _files_json="$_files_json{\"source\":$(json_str "$_src_tag"),\"name\":$(json_str "$_bn"),\"path\":$(json_str "$_f"),\"bytes\":$_fsz,\"mtime\":$_fmt,\"content_b64\":$(json_str "$_b64")}"
-    done
-  done
-  _files_json="$_files_json]"
-
   _agent_cmd="PROTOHUB_RAW_JSON=1 sh /data/adb/modules/$MOD_ID/webui.sh tools"
-  emit_b64 "{\"ok\":true,\"storage_dirs\":[$(json_str "$TOOLS_DIR"),$(json_str "$SDCARD_TOOLS_DIR")],\"agent_command\":$(json_str "$_agent_cmd"),\"files\":$_files_json}"
+  _tdir_json=$(json_str "$TOOLS_DIR")
+  _sdir_json=$(json_str "$SDCARD_TOOLS_DIR")
+  _acmd_json=$(json_str "$_agent_cmd")
+
+  {
+    printf '{"ok":true,"storage_dirs":[%s,%s],"agent_command":%s,"files":[' \
+      "$_tdir_json" "$_sdir_json" "$_acmd_json"
+    _first="1"
+    _count="0"
+    for _src_tag in module download; do
+      if [ "$_src_tag" = "module" ]; then
+        _tdir="$TOOLS_DIR"
+      else
+        _tdir="$SDCARD_TOOLS_DIR"
+      fi
+      [ -d "$_tdir" ] && [ ! -L "$_tdir" ] || continue
+      for _f in "$_tdir"/*.json; do
+        [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+        [ "$_count" -lt "$_max_files" ] || break
+        _bn=$(basename "$_f")
+        is_valid_tool_filename "$_bn" || continue
+        _sm=$(stat_size_mtime "$_f")
+        _fsz=${_sm%% *}
+        _fmt=${_sm#* }
+        is_uint "$_fsz" || _fsz=0
+        is_uint "$_fmt" || _fmt=0
+        if [ "$_fsz" -eq 0 ] || [ "$_fsz" -gt "$_max_file_bytes" ]; then
+          continue
+        fi
+        [ "$_first" = "1" ] || printf ','
+        _first="0"
+        _count=$((_count + 1))
+        printf '{"source":%s,"name":%s,"path":%s,"bytes":%s,"mtime":%s,"content_b64":"' \
+          "$(json_str "$_src_tag")" "$(json_str "$_bn")" "$(json_str "$_f")" "$_fsz" "$_fmt"
+        base64 < "$_f" 2>/dev/null | tr -d '\r\n'
+        printf '"}'
+      done
+    done
+    printf ']}'
+  } | emit_b64_stdin
 }
 
 # ---------------- Subcommand: tool-delete <source> <filename> ----------------
@@ -879,11 +909,14 @@ cmd_logs() {
     printf '%s\n' "action.sh unavailable" > "$_diag_file"
   fi
 
-  _log_json=$(json_str_file "$_log_file")
-  _diag_json=$(json_str_file "$_diag_file")
+  {
+    printf '{"ok":true,"lines_requested":%s,"logcat":' "$_lines"
+    json_str_file "$_log_file"
+    printf ',"diagnostics":'
+    json_str_file "$_diag_file"
+    printf '}'
+  } | emit_b64_stdin
   rm -rf -- "$_tmp_dir"
-
-  emit_b64 "{\"ok\":true,\"lines_requested\":$_lines,\"logcat\":$_log_json,\"diagnostics\":$_diag_json}"
 }
 
 # ---------------- Main Dispatch ----------------

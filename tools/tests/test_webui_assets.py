@@ -430,6 +430,22 @@ echo '12-13 16:40:02.200 W/ProtoHubZygisk(1001): Slow probe rescan \\ retry=1'
         self.assertEqual(0, rc)
         self.assertEqual(50, clamped["limit"])
 
+        # Large shard (>160 KiB) streams through stdin without ARG_MAX or slow char-by-char awk loops
+        large_shard = ext_dir / "capture-1700000002000-0003.jsonl"
+        big_body = ("A" * 12000) + "\t\"\\line\x01end"
+        big_lines = [
+            json.dumps({"method": "GET", "status_code": 200, "idx": i, "response_body": big_body})
+            for i in range(16)
+        ]
+        large_shard.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+        os.utime(large_shard, (1700000600, 1700000600))
+        rc, large_tail = self._run_webui("capture-tail", "com.example.shop", "20")
+        self.assertEqual(0, rc)
+        self.assertEqual("capture-1700000002000-0003.jsonl", large_tail["shard_name"])
+        self.assertEqual(16, len(large_tail["lines"]))
+        self.assertEqual(big_body, json.loads(large_tail["lines"][-1])["response_body"])
+        large_shard.unlink()
+
         # Export preserves both external and colliding internal shard names
         rc, exp = self._run_webui("capture-export", "com.example.shop")
         self.assertEqual(0, rc)

@@ -77,6 +77,7 @@ public final class DexStaticHolderIndexer {
             "Lokhttp3/OkHttpClient;",
             "Lokhttp3/Call$Factory;",
             "Lretrofit2/Retrofit;",
+            "Lcom/bytedance/retrofit2/Retrofit;",
             "Lmtopsdk/mtop/intf/Mtop;"
     )));
 
@@ -84,6 +85,7 @@ public final class DexStaticHolderIndexer {
             "okhttp3.OkHttpClient",
             "okhttp3.Call$Factory",
             "retrofit2.Retrofit",
+            "com.bytedance.retrofit2.Retrofit",
             "mtopsdk.mtop.intf.Mtop"
     )));
 

@@ -241,6 +241,64 @@ public class TrafficCapturePipelineTest {
         assertFalse(collected.get(0).requestHeaders.containsKey("X-Raw"));
     }
 
+    @Test
+    public void pipelineCrossLayerShortWindowDeduplicatesJsseTlsAfterHigherLayerCapture() {
+        List<CaptureRecord> collected = new ArrayList<>();
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(),
+                new PreciseRedundancySampler(),
+                null,
+                null,
+                collected::add,
+                2000L
+        );
+
+        CaptureRecord okHttpRec = CaptureRecord.builder()
+                .timestampMs(50_000L)
+                .stack("okhttp")
+                .method("POST")
+                .url("https://api.example.com/v1/order")
+                .requestBody("{\"sku\":1}")
+                .statusCode(200)
+                .responseContentType("application/json")
+                .responseBody("{\"ok\":true}")
+                .build();
+        assertTrue(pipeline.submit(okHttpRec).accepted);
+
+        // Matching jsse-tls observation within 2000ms (with explicit :443 port and slightly different body slice)
+        // must be suppressed cleanly.
+        CaptureRecord jsseDup = CaptureRecord.builder()
+                .timestampMs(50_300L)
+                .stack("jsse-tls")
+                .method("POST")
+                .url("https://api.example.com:443/v1/order")
+                .requestBody("{\"sku\":1,\"extra\":\"wire\"}")
+                .statusCode(200)
+                .responseContentType("application/json")
+                .responseBody("{\"ok\":true}")
+                .build();
+        PreciseRedundancySampler.Decision dupDecision = pipeline.submit(jsseDup);
+        assertFalse(dupDecision.accepted);
+        assertEquals(PreciseRedundancySampler.Reason.DROP_CROSS_LAYER_DUP, dupDecision.reason);
+        assertEquals(1L, pipeline.getSuppressedJsseDuplicates());
+
+        // Distinct jsse-tls observation not captured by higher layers must pass through intact.
+        CaptureRecord jsseUnique = CaptureRecord.builder()
+                .timestampMs(50_400L)
+                .stack("jsse-tls")
+                .method("GET")
+                .url("https://api.example.com/v1/unhooked-client")
+                .statusCode(200)
+                .responseContentType("application/json")
+                .responseBody("{\"source\":\"httpurlconnection\"}")
+                .build();
+        assertTrue(pipeline.submit(jsseUnique).accepted);
+
+        assertEquals(2, collected.size());
+        assertEquals("okhttp", collected.get(0).stack);
+        assertEquals("jsse-tls", collected.get(1).stack);
+    }
+
     private static CaptureRecord sampleFeedRecord(long ts, String page, int status, String respBody) {
         return CaptureRecord.builder()
                 .timestampMs(ts)

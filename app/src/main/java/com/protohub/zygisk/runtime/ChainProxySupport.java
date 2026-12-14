@@ -4,6 +4,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -393,12 +394,13 @@ public final class ChainProxySupport {
             Object element,
             Predicate<Object> duplicateCheck
     ) {
-        if (owner == null || listField == null || element == null) {
+        boolean isStatic = listField != null && Modifier.isStatic(listField.getModifiers());
+        if ((owner == null && !isStatic) || listField == null || element == null) {
             return new ReplaceResult(false, 0, 0, 0, false, "invalid-arguments");
         }
         try {
             listField.setAccessible(true);
-            Object raw = listField.get(owner);
+            Object raw = listField.get(isStatic ? null : owner);
             if (!(raw instanceof List)) {
                 return new ReplaceResult(false, 0, 0, 0, false, "field-not-list");
             }
@@ -418,13 +420,29 @@ public final class ChainProxySupport {
             updated.add(element);
 
             if (listField.getType().isAssignableFrom(CopyOnWriteArrayList.class)) {
-                CopyOnWriteArrayList<Object> cowList = new CopyOnWriteArrayList<>(updated);
-                listField.set(owner, cowList);
-                return new ReplaceResult(true, 1, 0, updated.size(), true, "appended-cow-list");
+                try {
+                    CopyOnWriteArrayList<Object> cowList = new CopyOnWriteArrayList<>(updated);
+                    listField.set(isStatic ? null : owner, cowList);
+                    return new ReplaceResult(true, 1, 0, updated.size(), true, "appended-cow-list");
+                } catch (Throwable ignored) {
+                    // Fall through to in-place append (e.g. final static CopyOnWriteArrayList).
+                }
             }
             if (listField.getType().isAssignableFrom(ArrayList.class)) {
-                listField.set(owner, updated);
-                return new ReplaceResult(true, 1, 0, updated.size(), false, "appended-array-list");
+                try {
+                    listField.set(isStatic ? null : owner, updated);
+                    return new ReplaceResult(true, 1, 0, updated.size(), false, "appended-array-list");
+                } catch (Throwable ignored) {
+                    // Fall through to in-place append.
+                }
+            }
+            try {
+                synchronized (liveList) {
+                    liveList.add(element);
+                    return new ReplaceResult(
+                            true, 1, 0, liveList.size(), raw instanceof CopyOnWriteArrayList, "appended-in-place");
+                }
+            } catch (Throwable ignored) {
             }
             return new ReplaceResult(false, 0, 0, snapshot.size(), false, "field-type-not-cow-compatible");
         } catch (Throwable t) {
@@ -438,12 +456,13 @@ public final class ChainProxySupport {
      */
     @SuppressWarnings("unchecked")
     public static List<Object> snapshotListField(Object owner, Field listField) {
-        if (owner == null || listField == null) {
+        boolean isStatic = listField != null && Modifier.isStatic(listField.getModifiers());
+        if ((owner == null && !isStatic) || listField == null) {
             return Collections.emptyList();
         }
         try {
             listField.setAccessible(true);
-            Object raw = listField.get(owner);
+            Object raw = listField.get(isStatic ? null : owner);
             if (!(raw instanceof List)) {
                 return Collections.emptyList();
             }

@@ -20,6 +20,7 @@ public final class HostClientRegistry {
         OKHTTP,
         RETROFIT,
         MTOP,
+        TTNET,
         HTTPGROUP,
         CUSTOM
     }

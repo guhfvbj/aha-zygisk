@@ -1,6 +1,7 @@
 package com.protohub.zygisk.probe;
 
 import com.protohub.zygisk.bridge.HostClientRegistry;
+import com.protohub.zygisk.capture.CaptureObservationScope;
 import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.capture.CaptureRecord;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
@@ -133,8 +134,24 @@ public final class MtopNetworkProbe implements NetworkProbe {
                         new ChainProxySupport.InvocationObserver() {
                             @Override
                             public void beforeInvoke(Object target, Method method, Object[] args) {
-                                if ("doBefore".equals(method.getName()) && args != null && args.length >= 1 && args[0] != null) {
-                                    startTimestampsByCtx.put(args[0], System.nanoTime());
+                                if ("doBefore".equals(method.getName())) {
+                                    CaptureObservationScope.enter();
+                                    if (args != null && args.length >= 1 && args[0] != null) {
+                                        startTimestampsByCtx.put(args[0], System.nanoTime());
+                                    }
+                                }
+                            }
+
+                            @Override
+                            public void afterInvoke(
+                                    Object target,
+                                    Method method,
+                                    Object[] args,
+                                    Object result,
+                                    Throwable error
+                            ) {
+                                if ("doBefore".equals(method.getName())) {
+                                    CaptureObservationScope.exit();
                                 }
                             }
                         },

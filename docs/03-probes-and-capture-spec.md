@@ -6,23 +6,15 @@
 
 ## 1. 纯 Java 对象发现与责任链代理基础
 
-### 1.1 有界对象图扫描器（`ObjectGraphScanner`）
-源码：[ObjectGraphScanner.java](../app/src/main/java/com/protohub/zygisk/runtime/ObjectGraphScanner.java)
+### 1.1 有界对象图扫描器与 DEX 静态持有索引（`ObjectGraphScanner` + `DexStaticHolderIndexer`）
+源码：[ObjectGraphScanner.java](../app/src/main/java/com/protohub/zygisk/runtime/ObjectGraphScanner.java)、[DexStaticHolderIndexer.java](../app/src/main/java/com/protohub/zygisk/runtime/DexStaticHolderIndexer.java)
 
-为避免在宿主进程内发生深度反射递归或遍历大对象导致的 CPU 抖动，扫描器采用**广度优先遍历（BFS）**并强制执行四项硬预算上限（`ObjectGraphScanner.ScanBudget`）：
+为避免在宿主进程内发生深度反射递归或遍历大对象导致的 CPU 抖动，扫描器采用**广度优先遍历（BFS）**并强制执行硬预算上限（`ObjectGraphScanner.ScanBudget`），并跳过重型 Android 框架子图（`ContextImpl`/`Resources`/`View`/`Graphics`/`Looper` 等）且允许已访问非框架类与 Kotlin `Lazy` 包装器的静态/实例展开。
 
-| 参数 | 默认常量 | 默认值 | 截断行为 |
-| --- | --- | ---: | --- |
-| 最大遍历深度 | `DEFAULT_MAX_DEPTH` | `4` | 达到 `depth >= maxDepth` 时停止向下展开子字段 |
-| 最大访问节点数 | `DEFAULT_MAX_NODES` | `256` | 访问计数达上限立即终止；入队阶段同时以 `visited.size() < maxNodes * 2` 限流 |
-| 最大命中结果数 | `DEFAULT_MAX_MATCHES` | `16` | 收集满命中即早停 |
-| 最大墙钟耗时 | `DEFAULT_MAX_TIME_MS` | `50 ms` | 每出队节点检查 `System.nanoTime() - startNs >= maxTimeNanos` |
-
-关键防护机制：
-- **对象身份去重防环**：使用 `IdentityHashMap<Object, Boolean>` 记录已访问实例，避免循环引用死循环。
-- **叶节点跳过（`isLeafType`）**：跳过原始类型、枚举、`String`、`Class`、`Boolean`、`Character`、`Number`、`Reference`、`java.lang.ClassLoader*`、`java.lang.Thread*`，以及全部 `static` 与原始类型字段。
-- **容器支持**：自动展开数组、集合与 `Map`（仅展开值并记录路径片段如 `.field`、`[idx]`、`{key}`）。
-- **自定义根节点扩展**：提供 `ObjectGraphScanner.RootProvider` 接口，允许插件或探测器补充额外根节点（如特定 DI 容器或静态持有类）。
+同时，`DexStaticHolderIndexer` 提供纯 Java、零 `<clinit>` 副作用的三层只读静态持有者索引：
+- **Layer A（磁盘 APK/DEX 二进制索引）**：仅解析 DEX 头、`string_ids`、`type_ids`、`field_ids` 与 `class_defs`/`class_data_item`，同时通过公开 `BaseDexClassLoader.toString()` 提取磁盘归档路径，定位直接静态持有者、自单例持有者及一跳静态包装（含 `$SingletonHolder`），并按结构特征自动识别 R8 混淆的 `OkHttpClient`/`Retrofit` 类型（过滤 `*Builder`/`Address`）。
+- **Layer B（进程内解包 DEX 索引）**：在 Layer A 候选数 `< 3` 时，有界扫描 `/proc/self/maps`（含命名 `dalvik-DEX`/`memfd` 与 `256 KiB..32 MiB` 未命名匿名可读区）并经 `/proc/self/mem` 先做 112 字节头探测，支持标准 DEX、4 字节前缀剥离与 8 字节魔数抹除三种头布局重构（单次解析后即释放，总读上限 `160 MiB`、上限 24 个 DEX），并辅以 `DexFile.entries()` + `ClassLoader.findLoadedClass` 安全检索已加载类。
+- **Layer C（安全活根提取）**：每轮仅通过 `ClassLoader.findLoadedClass` 读取已加载候选类的非空静态字段，置于 BFS 根队列最前端。
 
 ### 1.2 纯 Java 动态代理与原子替换（`ChainProxySupport`）
 源码：[ChainProxySupport.java](../app/src/main/java/com/protohub/zygisk/runtime/ChainProxySupport.java)
@@ -46,17 +38,20 @@
 ### 2.1 统一插件调度（`TrafficProbePlugin`）
 源码：[TrafficProbePlugin.java](../app/src/main/java/com/protohub/zygisk/probe/TrafficProbePlugin.java)
 
-`TrafficProbePlugin` 实现 `HostPlugin`（`PLUGIN_ID = "protohub.traffic.probe"`），默认内置注册于 `RuntimeBootstrap`，按固定顺序协调多栈探测器：
+`TrafficProbePlugin` 实现 `HostPlugin`（`PLUGIN_ID = "protohub.traffic.probe"`），默认内置注册于 `RuntimeBootstrap`，按统一多平面架构协调零 ART Hook 探测器：
 
 1. **`RetrofitNetworkProbe`**（优先执行，将抽取出的底层 `OkHttpClient` 先登记到 `HostClientRegistry`）；
-2. **`OkHttpNetworkProbe`**（消费已登记客户端并补扫 `Application` 及自定义 `RootProvider`）；
-3. **`MtopNetworkProbe`**（扫描 `Mtop.instanceMap` 并挂载过滤链代理）；
-4. 通过 `registerProbe(NetworkProbe)` 开放运行时追加新框架探测器（如 `HttpGroup` 或私有客户端栈）。
+2. **`OkHttpNetworkProbe`**（消费已登记客户端并补扫共享运行时根节点，支持标准及 R8 混淆客户端）；
+3. **`ByteDanceTtnetProbe`**（覆盖 `com.bytedance.retrofit2.Retrofit#mInterceptors` 与已加载的 `com.bytedance.ttnet.utils.RetrofitUtils#sInterceptors` 静态注册表）；
+4. **`MtopNetworkProbe`**（扫描 `Mtop.instanceMap` 并挂载过滤链代理）；
+5. **`JsseTlsNetworkProbe`**（通用 JSSE TLS 兜底平面，在 `ZygiskEntry.onZygiskLoad()` 早期安装并在 `onAttach` 时绑定管线、冲刷冷启环形缓冲）；
+6. 通过 `registerProbe(NetworkProbe)` 开放运行时追加新框架探测器（如 `HttpGroup` 或私有客户端栈）。
 
-**有限次低频延迟重扫**：
+**有限次低频延迟重扫与增量多 Activity 补扫**：
 - 首次 `onAttach` 立即执行一次有界扫描，随后启动后台守护线程 `protohub-probe-rescan`，按默认延迟序列 `DEFAULT_RESCAN_DELAYS_MS = {1500, 3000, 6000, 10000}`（单位 `ms`，总跨度 20.5 秒）共补扫 4 轮以捕获延迟初始化的懒加载客户端，结束后线程直接退出，稳态零轮询。
-- 若 `RuntimeBootstrap` 观察到宿主多阶段壳替换 `Application`，回调 `onApplicationReplaced` 重新绑定 `PageContextTracker` 并补扫一次。
-- `onDetach()` 中断重扫线程、卸载页面监听、以 `1000 ms` 超时刷盘关闭 `CapturePipeline` 并清空 `HostClientRegistry`。
+- 在宿主运行过程中，每进入一个新的不同 Activity 类，都会触发一次带 3 秒防抖的增量补扫（上限 `MAX_ACTIVITY_TRIGGERED_SCANS = 6` 次），仅复用已索引的 Layer C 静态持有表与当前新 Activity / ViewModel / Fragment 根，不重复解析磁盘 APK，用于捕获业务二级页延迟创建的专用网络客户端。
+- 若 `RuntimeBootstrap` 观察到宿主多阶段包装器替换 `Application`，回调 `onApplicationReplaced` 重新绑定 `PageContextTracker` 并补扫一次。
+- `onDetach()` 中断重扫线程、卸载页面监听、解绑 `JsseTlsNetworkProbe`、以 `1000 ms` 超时刷盘关闭 `CapturePipeline` 并清空 `HostClientRegistry`。
 
 ### 2.2 OkHttp 责任链探测器（`OkHttpNetworkProbe`）
 源码：[OkHttpNetworkProbe.java](../app/src/main/java/com/protohub/zygisk/probe/OkHttpNetworkProbe.java)
@@ -85,6 +80,21 @@
 - **实例发现（`discoverLiveMtopInstances`）**：反射读取 `mtopsdk.mtop.intf.Mtop` 静态字段 `instanceMap`（无该字段名时兜底遍历全部静态 `Map` 字段），结合 `HostClientRegistry` 已有 `MTOP` 条目汇总存活实例。
 - **责任链挂载**：沿 `Mtop -> MtopConfig (getMtopConfig / mtopConfig) -> FilterManager (filterManager / *FilterManager)` 定位 `beforeFilters` 与 `afterFilters`（字段名与 `doBefore`/`doAfter` 方法特征双路匹配），选中 `ExecuteCallBeforeFilter` 与 `ExecuteCallbackAfterFilter`，通过 `ChainProxySupport.replaceWithCopyOnWriteList` 包装为全接口只读代理（完整透传 `getName()` 与原返回值）。
 - **耗时关联与无泄漏**：以 `Collections.synchronizedMap(new WeakHashMap<>())` 记录 `MtopContext -> startNs`，`doAfter` 完成时取出计算耗时并移除；将 `apiName`/`version` 合成 `mtop://mtop.<instanceKey>/<apiName>/<version>`，读取 `requestBody`、`bytedata`/`getDataJsonObject`（上限 `MAX_BODY_CHARS = 128 KiB`）、状态码与头部后提交 `CapturePipeline`。
+
+### 2.5 ByteDance TTNet / Retrofit2 探测器（`ByteDanceTtnetProbe`）
+源码：[ByteDanceTtnetProbe.java](../app/src/main/java/com/protohub/zygisk/probe/ByteDanceTtnetProbe.java)
+
+- **双路径发现**：从共享运行时根 + `ObjectGraphScanner` 识别 `com.bytedance.retrofit2.Retrofit` 实例（并登记到 `HostClientRegistry.ClientType.TTNET`），同时仅在已加载时检查静态注册表 `com.bytedance.ttnet.utils.RetrofitUtils#sInterceptors`（零 `<clinit>`）。
+- **只读拦截器挂载**：通过 `ChainProxySupport.wrapWithInterfaces` 构造 `com.bytedance.retrofit2.intercept.Interceptor` 动态代理，经 `ChainProxySupport.appendWithCopyOnWriteList` 追加到 `mInterceptors` / `sInterceptors`，非破坏读取 `TypedByteArray.getBytes()` 或 `SsResponse.body()` 字符串，以 `stack = "ttnet"` 输出。
+
+### 2.6 通用 JSSE TLS 流观测平面（`JsseTlsNetworkProbe` + `probe/tls/`）
+源码：[JsseTlsNetworkProbe.java](../app/src/main/java/com/protohub/zygisk/probe/JsseTlsNetworkProbe.java)、[ProtoHubJsseProvider.java](../app/src/main/java/com/protohub/zygisk/probe/tls/ProtoHubJsseProvider.java)、[ObservingSSLSocket.java](../app/src/main/java/com/protohub/zygisk/probe/tls/ObservingSSLSocket.java)、[Http1StreamParser.java](../app/src/main/java/com/protohub/zygisk/probe/tls/Http1StreamParser.java)、[Http2StreamParser.java](../app/src/main/java/com/protohub/zygisk/probe/tls/Http2StreamParser.java)、[HpackDecoder.java](../app/src/main/java/com/protohub/zygisk/probe/tls/HpackDecoder.java)
+
+- **最早时机安装与严格 Fail-Open**：在 `ZygiskEntry.onZygiskLoad()`（早于 `Application.onCreate()`）以 JCA 优先级 1 注册 `ProtoHubJSSE`（覆盖 `SSLContext.TLS` / `TLSv1.2` / `TLSv1.3` / `SSL` / `Default`）并包装 `HttpsURLConnection.getDefaultSSLSocketFactory()`；严格递归防护并透明委托至底层 `AndroidOpenSSL` / `SunJSSE`，完整转发标准 `SSLSocket`/`Socket` 方法及 Conscrypt 反射扩展（`setHostname`、`setUseSessionTickets`、`setAlpnProtocols`、`getAlpnSelectedProtocol`），绝不干预 SNI、ALPN、Session Ticket 或证书校验；任何内部异常即刻切入零拷贝直通模式。
+- **双协议明文流重组**：`TlsStreamObserver` 从客户端首包自动区分 HTTP/2 连接序言（`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`）与 HTTP/1.x 请求行；非 HTTP 二进制协议或 `101 Switching Protocols` 立即转入直通：
+  - `Http1StreamParser`：支持 Keep-Alive 复用、`Content-Length`、`Transfer-Encoding: chunked`、`100 Continue` 跳过与 `gzip`/`deflate` 有界解压（请求体上限 `16 KiB`，响应体上限 `64 KiB`）；
+  - `Http2StreamParser` + `HpackDecoder`：独立解析客户端/服务端 9 字节帧头、`HEADERS`/`CONTINUATION`/`PADDED`/`PRIORITY`/`DATA`/`RST_STREAM`/`GOAWAY`，内置完整 RFC 7541 静态表、有界动态表与 Appendix B Huffman 解码，单连接最多追踪 `32` 条并发流，流式丢弃超额 `DATA` 负载避免大包内存膨胀。
+- **冷启零丢包与跨层零重复**：在 `TrafficProbePlugin.onAttach()` 绑定管线前，暂存最多 `64` 条早期 `CaptureRecord` 并在绑定时立刻冲刷；通过 `CaptureObservationScope` 线程本地深度计数在高层探针（`okhttp`/`ttnet`/`mtop`）执行 `proceed` 期间实时抑制同线程 `jsse-tls` 记录，并由 `CapturePipeline` 2 秒短窗口去重环拦截异步写线程残留的跨层重复记录。
 
 ---
 
@@ -190,7 +200,7 @@
 | `timestamp_ms` | integer | 请求发起时的 Unix 毫秒时间戳 |
 | `process_name` | string | 目标进程名（如 `com.example.app`） |
 | `package_name` | string | 目标应用包名 |
-| `stack` | string | 捕获来源网络栈（`okhttp` / `mtop` 等） |
+| `stack` | string | 捕获来源网络栈（`okhttp` / `ttnet` / `mtop` / `jsse-tls` 等） |
 | `method` | string | 请求方法（`GET` / `POST` / `MTOP` 等） |
 | `url` | string | 完整原始请求 URL（或 MTOP 合成地址 `mtop://...`） |
 | `host` | string | 小写主机名 |

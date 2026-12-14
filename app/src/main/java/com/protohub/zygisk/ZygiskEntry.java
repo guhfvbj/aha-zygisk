@@ -3,6 +3,7 @@ package com.protohub.zygisk;
 import android.app.Application;
 import android.util.Log;
 
+import com.protohub.zygisk.probe.JsseTlsNetworkProbe;
 import com.protohub.zygisk.runtime.RuntimeLogger;
 
 import java.lang.reflect.Field;
@@ -72,6 +73,13 @@ public final class ZygiskEntry {
                 Log.w(RuntimeLogger.DEFAULT_TAG, "ZygiskEntry logger init error", t);
             } catch (Throwable ignored) {
             }
+        }
+
+        // Install Plane-1 JSSE TLS observation provider as early as possible (before Application.onCreate)
+        // so bootstrap HTTPS traffic and ephemeral clients are captured transparently (strictly fail-open).
+        try {
+            JsseTlsNetworkProbe.installEarly(loadedProcessName);
+        } catch (Throwable ignored) {
         }
 
         startApplicationWaiter();

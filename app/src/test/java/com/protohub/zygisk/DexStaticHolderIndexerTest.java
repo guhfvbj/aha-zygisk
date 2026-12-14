@@ -247,7 +247,11 @@ public class DexStaticHolderIndexerTest {
         SyntheticDexBuilder.ClassEntry uniHolder = dex.addClass("L\u16f1\u16f1\u16f4\u16f6\u1c87;");
         dex.addStaticField(uniHolder, "Lokhttp3/OkHttpClient;", "a");
 
-        // 6. Unrelated class that must NOT be indexed
+        // 6. ByteDance Retrofit2 static holder
+        SyntheticDexBuilder.ClassEntry ttnetHolder = dex.addClass("Lcom/demo/TtnetHolder;");
+        dex.addStaticField(ttnetHolder, "Lcom/bytedance/retrofit2/Retrofit;", "sRetrofit");
+
+        // 7. Unrelated class that must NOT be indexed
         SyntheticDexBuilder.ClassEntry unrelated = dex.addClass("Lcom/demo/UiHelper;");
         dex.addStaticField(unrelated, "Ljava/lang/String;", "TAG");
 
@@ -262,6 +266,7 @@ public class DexStaticHolderIndexerTest {
         assertTrue(outcome.directStaticHolders.contains("x.b"));
         assertTrue(outcome.directStaticHolders.contains("dw"));
         assertTrue(outcome.directStaticHolders.contains("\u16f1\u16f1\u16f4\u16f6\u1c87"));
+        assertTrue(outcome.directStaticHolders.contains("com.demo.TtnetHolder"));
         assertTrue(outcome.selfSingletonHolders.contains("com.demo.DataManager"));
         assertFalse(outcome.allHoldersPrioritized().contains("com.demo.UiHelper"));
     }

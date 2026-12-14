@@ -20,7 +20,7 @@
 | --- | --- |
 | [01. 系统架构与技术路线](docs/01-architecture-and-roadmap.md) | 总体目标、端侧/进程外分工、全模块依赖矩阵、线程与锁模型、强弱引用所有权边界、资源预算与故障降级 |
 | [02. Native 加载器与 Companion 协议](docs/02-native-loader-and-protocol.md) | `CMakeLists.txt` 约束、`scope.hpp` 语法、Companion 二进制帧与 `sealed memfd` 校验、JNI 移交契约与 `customize.sh`/`action.sh`/`webui.sh` 规格 |
-| [03. 网络探测与精准冗余采集规格](docs/03-probes-and-capture-spec.md) | `ObjectGraphScanner`、`ChainProxySupport`、`WeakIdentitySet`、OkHttp/Retrofit/MTOP 探测器、噪音过滤、精准冗余采样状态机与完整 NDJSON 逐字段 Schema |
+| [03. 网络探测与精准冗余采集规格](docs/03-probes-and-capture-spec.md) | `ObjectGraphScanner`、`DexStaticHolderIndexer`、`ChainProxySupport`、`WeakIdentitySet`、JSSE TLS（HTTP/1.1+HTTP/2）/OkHttp/Retrofit/TTNet/MTOP 多平面探测器、跨层去重、噪音过滤与完整 NDJSON 逐字段 Schema |
 | [04. 宿主执行桥、离线蒸馏与网关接入](docs/04-host-bridge-and-distillation.md) | `HostClientRegistry`、`OkHttpProtocolExecutor`/`MtopProtocolExecutor`、`tools/distill_ndjson.py` 规则、MCP 网关协作与新增协议栈扩展指南 |
 | [05. 构建、测试与真机联调手册](docs/05-build-test-and-dev-guide.md) | 外部构建机环境、Gradle/C++/Python/Shell/JS 验证命令、SukiSU Ultra 内置 WebUI 使用、刷入配置、免重启热更、拉取蒸馏实操与排障清单 |
 
@@ -29,7 +29,7 @@
 ## 整体技术路线
 
 ```text
-日常使用常用 App ──► Zygisk 零 ART Hook 静默探测（OkHttp / Retrofit / MTOP 纯 Java 责任链 + 非破坏读体）
+日常使用常用 App ──► Zygisk 零 ART Hook 多平面静默探测（JSSE TLS HTTP/1.1+HTTP/2 通用兜底 + OkHttp / Retrofit / TTNet / MTOP 责任链）
                           │
                           ▼  （热路径噪音过滤 + 跨层去重 + 精准冗余采样 + 初期 Demo 不做脱敏保留原始报文）
                  本地受控轮转原始 NDJSON（宿主私有目录 capture-*.jsonl，单文件与总容量硬上限自动淘汰）
@@ -42,7 +42,9 @@
 ```
 
 1. **端侧通用容器底座与内置 WebUI**：Zygisk API v5、`scope.hpp` 严格白名单校验、活跃目录单真源快照读取、`sealed memfd` + `SCM_RIGHTS`、移交后立即 `dlclose`、同 `.so` 哈希免重启 DEX/WebUI 热更新，以及完全离线的 SukiSU Ultra / KernelSU / APatch 内置 WebUI（`webroot/` + `webui.sh`）。
-2. **多栈零 ART Hook 静默探测**：基于 `ObjectGraphScanner`（支持有限主机包名静态单例、前台 Activity 弱引用根与 JDK `Proxy` 处理器遍历）、`ChainProxySupport` 与 `WeakIdentitySet`，通过 `TrafficProbePlugin` 统一适配标准及 R8 混淆 OkHttp（泛型/结构识别 `OkHttpClient`/`Interceptor`/`Chain`/`Headers`/`peekBody(long)` 与 `BufferedSource.peek()` 非破坏读体，跳过 `isOneShot`）、Retrofit（含多层 `Call.Factory` 解包）与 MTOP 过滤链，并支持有限次低频延迟补扫与 `HttpGroup` 等自定义扩展。
+2. **多平面零 ART Hook 静默探测**：
+   - **通用 JSSE TLS 兜底平面**：在 `ZygiskEntry.onZygiskLoad()` 早期安装严格 Fail-Open 的优先级 1 `ProtoHubJSSE` Provider 并包装 `HttpsURLConnection` 默认工厂，内置纯 Java HTTP/1.1 与 HTTP/2 + RFC 7541 HPACK 明文流解析器，配合 64 条冷启缓冲与 `CaptureObservationScope` + `CapturePipeline` 跨层去重，零调优覆盖标准/混淆/临时客户端；
+   - **高层框架责任链平面**：结合 `DexStaticHolderIndexer`（APK/DEX 二进制静态持有索引与 `/proc/self/maps`+`/proc/self/mem` 三布局解包 DEX 重构）、`ObjectGraphScanner`、`ChainProxySupport` 与增量多 Activity 补扫，原生适配 OkHttp（含 R8 混淆）、Retrofit、ByteDance TTNet 与 MTOP 过滤链。
 3. **精准冗余与低功耗采集**：热路径零正则剔除静态资源、埋点心跳与超限包；`PreciseRedundancySampler` 合并跨层重复观测，按归一化端点与 FNV-1a JSON 结构指纹保留有限对照样本，并为非 2xx 错误与新结构变体预留独立槽位；单线程阻塞休眠异步落盘 `.jsonl`。
 4. **数据脱敏策略**：初期 Demo 默认使用 `CaptureRecordProcessor.PASSTHROUGH` 保留完整原始报文便于无损分析，后期直接注入自定义处理器即可实现字段脱敏与敏感域过滤。
 5. **离线蒸馏与轻量执行桥**：进程外 `tools/distill_ndjson.py` 将原始 `.jsonl` 归约为含参数角色、响应 Schema 树与错误变体的 `protohub.contract.draft.v1` 草案，供 AI 精炼与 MCP 网关暴露；端侧 `bridge/` 提供弱引用客户端注册表与 OkHttp 3/4、MTOP 纯 Java 反射执行底座。
@@ -69,14 +71,14 @@ protohub-zygisk/
 │       │   └── java/com/protohub/zygisk/
 │       │       ├── ZygiskEntry.java            # Native 移交入口与 Application 就绪等待
 │       │       ├── RuntimeBootstrap.java       # 插件调度与 Application 替换重绑
-│       │       ├── runtime/                    # HostPlugin, PluginRegistry, ChainProxySupport, ObjectGraphScanner, WeakIdentitySet, RuntimeLogger
-│       │       ├── probe/                      # NetworkProbe, TrafficProbePlugin, OkHttp/Retrofit/MtopNetworkProbe
-│       │       ├── capture/                    # TrafficNoiseFilter, EndpointNormalizer, PreciseRedundancySampler, PageContextTracker, RotatingNdjsonWriter, CapturePipeline
+│       │       ├── runtime/                    # HostPlugin, PluginRegistry, ChainProxySupport, ObjectGraphScanner, DexStaticHolderIndexer, WeakIdentitySet, RuntimeLogger
+│       │       ├── probe/                      # NetworkProbe, TrafficProbePlugin, OkHttp/Retrofit/ByteDanceTtnet/Mtop/JsseTlsNetworkProbe + tls/ (HTTP/1.1, HTTP/2, HPACK)
+│       │       ├── capture/                    # CaptureObservationScope, TrafficNoiseFilter, EndpointNormalizer, PreciseRedundancySampler, PageContextTracker, RotatingNdjsonWriter, CapturePipeline
 │       │       ├── bridge/                     # HostClientRegistry, ProtocolRequest/Response, Composite/OkHttp/MtopProtocolExecutor
 │       │       └── sample/                     # SampleNoopPlugin
 │       └── test/
 │           ├── cpp/scope_test.cpp              # C++ 作用域解析离线单测
-│           └── java/com/protohub/zygisk/       # 7 组离线 JUnit 4 单元测试
+│           └── java/com/protohub/zygisk/       # 10 组离线 JUnit 4 单元测试
 ├── tools/
 │   ├── distill_ndjson.py                       # 纯标准库进程外 NDJSON 契约蒸馏工具
 │   └── tests/
@@ -90,7 +92,7 @@ protohub-zygisk/
 ## 快速验证命令
 
 ```bash
-# 1. 外部构建机：运行全部 7 组 Java JUnit 4 离线单测并打包零 APK Zygisk 刷机包
+# 1. 外部构建机：运行全部 Java JUnit 4 离线单测并打包零 APK Zygisk 刷机包
 .\gradlew.bat :app:testDebugUnitTest
 .\gradlew.bat :app:assembleZygiskDebug
 .\gradlew.bat :app:assembleZygiskRelease

@@ -1,6 +1,7 @@
 package com.protohub.zygisk.probe;
 
 import com.protohub.zygisk.bridge.HostClientRegistry;
+import com.protohub.zygisk.capture.CaptureObservationScope;
 import com.protohub.zygisk.capture.CapturePipeline;
 import com.protohub.zygisk.capture.CaptureRecord;
 import com.protohub.zygisk.runtime.AppRuntimeContext;
@@ -772,7 +773,12 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
 
         // Hot-path noise filter: skip body cloning and record allocation immediately
         if (pipeline.shouldSkipRequest(methodName, url, reqContentType, reqContentLength)) {
-            return ChainProxySupport.invokeTarget(chain, chainDesc.proceedMethod, new Object[]{request});
+            CaptureObservationScope.enter();
+            try {
+                return ChainProxySupport.invokeTarget(chain, chainDesc.proceedMethod, new Object[]{request});
+            } finally {
+                CaptureObservationScope.exit();
+            }
         }
 
         Map<String, String> reqHeaders = extractHeadersFromObject(reqDesc.readHeaders(request));
@@ -784,6 +790,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         long startMs = System.currentTimeMillis();
         long startNs = System.nanoTime();
         Object response;
+        CaptureObservationScope.enter();
         try {
             response = ChainProxySupport.invokeTarget(chain, chainDesc.proceedMethod, new Object[]{request});
         } catch (Throwable t) {
@@ -805,6 +812,8 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                     .build();
             pipeline.submit(errRecord);
             throw t;
+        } finally {
+            CaptureObservationScope.exit();
         }
 
         long durationMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);

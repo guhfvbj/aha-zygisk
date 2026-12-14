@@ -56,8 +56,8 @@ public final class TrafficProbePlugin implements HostPlugin {
     private static final int MAX_THREAD_ENUM = 256;
     private static final int MAX_QUEUE_SNAPSHOT_TASKS = 16;
     private static final int MAX_FRAGMENT_DEPTH = 2;
-    private static final int MAX_ACTIVITY_TRIGGERED_SCANS = 4;
-    private static final long ACTIVITY_RESCAN_DEBOUNCE_MS = 1500L;
+    private static final int MAX_ACTIVITY_TRIGGERED_SCANS = 6;
+    private static final long ACTIVITY_RESCAN_DEBOUNCE_MS = 3000L;
 
     private static final String[] WELL_KNOWN_SDK_HOLDERS = {
             "com.facebook.react.modules.network.OkHttpClientProvider",
@@ -65,10 +65,11 @@ public final class TrafficProbePlugin implements HostPlugin {
             "com.facebook.imagepipeline.core.ImagePipelineFactory",
             "coil.Coil",
             "com.squareup.picasso.Picasso",
+            "com.bytedance.ttnet.utils.RetrofitUtils",
     };
 
     private static final String[] NETWORK_THREAD_KEYWORDS = {
-            "okhttp", "retrofit", "mtop", "network", "http", "api",
+            "okhttp", "retrofit", "mtop", "ttnet", "cronet", "network", "http", "api",
             "dispatcher", "connectionpool", "taskrunner",
     };
 
@@ -95,7 +96,9 @@ public final class TrafficProbePlugin implements HostPlugin {
     private final DexStaticHolderIndexer dexIndexer;
     private final OkHttpNetworkProbe okHttpProbe;
     private final RetrofitNetworkProbe retrofitProbe;
+    private final ByteDanceTtnetProbe ttnetProbe;
     private final MtopNetworkProbe mtopProbe;
+    private final JsseTlsNetworkProbe jsseProbe;
     private final CopyOnWriteArrayList<NetworkProbe> probes = new CopyOnWriteArrayList<>();
     private final long[] rescanDelaysMs;
 
@@ -137,7 +140,9 @@ public final class TrafficProbePlugin implements HostPlugin {
         this.dexIndexer = new DexStaticHolderIndexer();
         this.okHttpProbe = new OkHttpNetworkProbe();
         this.retrofitProbe = new RetrofitNetworkProbe(okHttpProbe);
+        this.ttnetProbe = new ByteDanceTtnetProbe();
         this.mtopProbe = new MtopNetworkProbe();
+        this.jsseProbe = JsseTlsNetworkProbe.getInstance();
         this.injectedSink = customSink;
         this.recordProcessor = processor != null ? processor : CaptureRecordProcessor.PASSTHROUGH;
         this.rescanDelaysMs = rescanDelaysMs != null ? rescanDelaysMs.clone() : new long[0];
@@ -148,13 +153,16 @@ public final class TrafficProbePlugin implements HostPlugin {
         };
         this.retrofitProbe.addRootProvider(runtimeRootsProvider);
         this.okHttpProbe.addRootProvider(runtimeRootsProvider);
+        this.ttnetProbe.addRootProvider(runtimeRootsProvider);
 
         this.pageTracker.setOnNewActivityObserved(this::scheduleActivityTriggeredRescan);
 
         // Order matters: Retrofit first so extracted OkHttp clients register before OkHttp scan.
         this.probes.add(retrofitProbe);
         this.probes.add(okHttpProbe);
+        this.probes.add(ttnetProbe);
         this.probes.add(mtopProbe);
+        this.probes.add(jsseProbe);
     }
 
     /**
@@ -640,8 +648,16 @@ public final class TrafficProbePlugin implements HostPlugin {
         return retrofitProbe;
     }
 
+    public ByteDanceTtnetProbe getTtnetProbe() {
+        return ttnetProbe;
+    }
+
     public MtopNetworkProbe getMtopProbe() {
         return mtopProbe;
+    }
+
+    public JsseTlsNetworkProbe getJsseProbe() {
+        return jsseProbe;
     }
 
     public CapturePipeline getPipeline() {
@@ -711,6 +727,7 @@ public final class TrafficProbePlugin implements HostPlugin {
             t.interrupt();
         }
         pageTracker.detach();
+        jsseProbe.unbindPipeline();
         CapturePipeline activePipeline = pipeline;
         if (activePipeline != null) {
             activePipeline.flush(1000L);
@@ -771,16 +788,15 @@ public final class TrafficProbePlugin implements HostPlugin {
                 + ", newlyAttached=" + newlyAttached
                 + ", retrofit=" + clientRegistry.countAlive(HostClientRegistry.ClientType.RETROFIT)
                 + ", okhttp=" + clientRegistry.countAlive(HostClientRegistry.ClientType.OKHTTP)
+                + ", ttnet=" + clientRegistry.countAlive(HostClientRegistry.ClientType.TTNET)
                 + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP)
+                + ", jsse=" + jsseProbe.formatStatusSummary()
                 + ", liveClients=" + clientRegistry.totalAliveCount()
                 + ", captureDir=" + captureDirLabel + ")");
     }
 
     private void scheduleActivityTriggeredRescan() {
         if (detached.get() || pipeline == null || currentContext == null) {
-            return;
-        }
-        if (clientRegistry.totalAliveCount() > 0) {
             return;
         }
         if (activityTriggeredScans.get() >= MAX_ACTIVITY_TRIGGERED_SCANS) {
@@ -809,7 +825,7 @@ public final class TrafficProbePlugin implements HostPlugin {
                     return;
                 }
                 AppRuntimeContext ctx = currentContext;
-                if (ctx != null && clientRegistry.totalAliveCount() == 0) {
+                if (ctx != null) {
                     int newlyAttached = runProbesOnce(ctx);
                     if (newlyAttached > 0 || activityTriggeredScans.get() == 1) {
                         logScanSummary("activity-resume", ctx, newlyAttached);

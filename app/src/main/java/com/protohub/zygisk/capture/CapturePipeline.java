@@ -1,24 +1,37 @@
 package com.protohub.zygisk.capture;
 
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * End-to-end on-device traffic capture pipeline:
- * {@link TrafficNoiseFilter} -> {@link PageContextTracker} -> {@link PreciseRedundancySampler}
- * -> {@link CaptureRecordProcessor} -> {@link CaptureSink}.
+ * {@link TrafficNoiseFilter} -> {@link PageContextTracker} -> cross-layer JSSE deduplicator
+ * -> {@link PreciseRedundancySampler} -> {@link CaptureRecordProcessor} -> {@link CaptureSink}.
  */
 public final class CapturePipeline {
+
+    public static final String STACK_JSSE_TLS = "jsse-tls";
+    private static final int HIGHER_LAYER_DEDUP_CAPACITY = 128;
+    private static final long DEFAULT_HIGHER_LAYER_DEDUP_WINDOW_MS = 2000L;
 
     private final TrafficNoiseFilter noiseFilter;
     private final PreciseRedundancySampler sampler;
     private final PageContextTracker pageTracker;
     private final CaptureRecordProcessor processor;
     private final CaptureSink sink;
+    private final long higherLayerDedupWindowMs;
+
+    private final Object dedupLock = new Object();
+    private final LinkedHashMap<String, Long> recentHigherLayerExchanges;
 
     private final AtomicLong totalSubmitted = new AtomicLong(0L);
     private final AtomicLong totalEmitted = new AtomicLong(0L);
     private final AtomicLong droppedByProcessor = new AtomicLong(0L);
     private final AtomicLong droppedBySink = new AtomicLong(0L);
+    private final AtomicLong suppressedJsseDuplicates = new AtomicLong(0L);
 
     public CapturePipeline(
             TrafficNoiseFilter noiseFilter,
@@ -27,11 +40,29 @@ public final class CapturePipeline {
             CaptureRecordProcessor processor,
             CaptureSink sink
     ) {
+        this(noiseFilter, sampler, pageTracker, processor, sink, DEFAULT_HIGHER_LAYER_DEDUP_WINDOW_MS);
+    }
+
+    public CapturePipeline(
+            TrafficNoiseFilter noiseFilter,
+            PreciseRedundancySampler sampler,
+            PageContextTracker pageTracker,
+            CaptureRecordProcessor processor,
+            CaptureSink sink,
+            long higherLayerDedupWindowMs
+    ) {
         this.noiseFilter = noiseFilter != null ? noiseFilter : new TrafficNoiseFilter();
         this.sampler = sampler != null ? sampler : new PreciseRedundancySampler();
         this.pageTracker = pageTracker;
         this.processor = processor != null ? processor : CaptureRecordProcessor.PASSTHROUGH;
         this.sink = sink;
+        this.higherLayerDedupWindowMs = Math.max(0L, higherLayerDedupWindowMs);
+        this.recentHigherLayerExchanges = new LinkedHashMap<String, Long>(32, 0.75f, false) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+                return size() > HIGHER_LAYER_DEDUP_CAPACITY;
+            }
+        };
     }
 
     public TrafficNoiseFilter getNoiseFilter() {
@@ -65,6 +96,20 @@ public final class CapturePipeline {
         totalSubmitted.incrementAndGet();
 
         CaptureRecord enriched = enrichUrlAndPage(rawRecord);
+        if (shouldSuppressJsseDuplicate(enriched)) {
+            suppressedJsseDuplicates.incrementAndGet();
+            String normPath = EndpointNormalizer.normalizePath(enriched.path);
+            String epKey = EndpointNormalizer.buildEndpointKey(enriched.method, enriched.host, normPath);
+            return new PreciseRedundancySampler.Decision(
+                    false,
+                    PreciseRedundancySampler.Reason.DROP_CROSS_LAYER_DUP,
+                    epKey,
+                    normPath,
+                    "",
+                    0,
+                    0
+            );
+        }
         PreciseRedundancySampler.Decision decision = sampler.evaluate(enriched);
         if (!decision.accepted) {
             return decision;
@@ -117,6 +162,67 @@ public final class CapturePipeline {
     public long getTotalEmitted() { return totalEmitted.get(); }
     public long getDroppedByProcessor() { return droppedByProcessor.get(); }
     public long getDroppedBySink() { return droppedBySink.get(); }
+    public long getSuppressedJsseDuplicates() { return suppressedJsseDuplicates.get(); }
+
+    private boolean shouldSuppressJsseDuplicate(CaptureRecord record) {
+        if (higherLayerDedupWindowMs <= 0L || record == null) {
+            return false;
+        }
+        String key = buildHigherLayerDedupKey(record);
+        if (key.isEmpty()) {
+            return false;
+        }
+        long nowMs = record.timestampMs > 0L ? record.timestampMs : System.currentTimeMillis();
+        boolean isJsse = STACK_JSSE_TLS.equals(record.stack);
+        synchronized (dedupLock) {
+            pruneExpiredHigherLayerLocked(nowMs);
+            if (!isJsse) {
+                recentHigherLayerExchanges.put(key, nowMs);
+                return false;
+            }
+            Long seenAt = recentHigherLayerExchanges.get(key);
+            return seenAt != null && Math.abs(nowMs - seenAt) <= higherLayerDedupWindowMs;
+        }
+    }
+
+    private void pruneExpiredHigherLayerLocked(long nowMs) {
+        Iterator<Map.Entry<String, Long>> it = recentHigherLayerExchanges.entrySet().iterator();
+        while (it.hasNext()) {
+            Long ts = it.next().getValue();
+            if (ts == null || (nowMs - ts) > higherLayerDedupWindowMs) {
+                it.remove();
+            } else {
+                break;
+            }
+        }
+    }
+
+    private static String buildHigherLayerDedupKey(CaptureRecord record) {
+        if (record.method.isEmpty() || record.url.isEmpty()) {
+            return "";
+        }
+        String normalizedUrl = stripDefaultPort(record.url);
+        return record.method.toUpperCase(Locale.US) + "|" + normalizedUrl + "|" + record.statusCode;
+    }
+
+    private static String stripDefaultPort(String url) {
+        if (url.startsWith("https://")) {
+            int slash = url.indexOf('/', 8);
+            String authority = slash > 0 ? url.substring(8, slash) : url.substring(8);
+            if (authority.endsWith(":443")) {
+                return "https://" + authority.substring(0, authority.length() - 4)
+                        + (slash > 0 ? url.substring(slash) : "");
+            }
+        } else if (url.startsWith("http://")) {
+            int slash = url.indexOf('/', 7);
+            String authority = slash > 0 ? url.substring(7, slash) : url.substring(7);
+            if (authority.endsWith(":80")) {
+                return "http://" + authority.substring(0, authority.length() - 3)
+                        + (slash > 0 ? url.substring(slash) : "");
+            }
+        }
+        return url;
+    }
 
     private CaptureRecord enrichUrlAndPage(CaptureRecord record) {
         CaptureRecord.Builder builder = record.toBuilder();

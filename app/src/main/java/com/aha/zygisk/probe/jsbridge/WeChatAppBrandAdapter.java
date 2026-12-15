@@ -258,6 +258,8 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
                 "com.tencent.mm.plugin.appbrand.network.AppBrandNetworkRequestManager",
                 "com.tencent.mm.plugin.appbrand.AppBrandRuntimeContainer",
                 "com.tencent.mm.plugin.appbrand.AppBrandRuntimeContainerWC",
+                "com.tencent.mm.plugin.appbrand.l",
+                "com.tencent.mm.plugin.appbrand.g2",
         };
         for (String holderName : holders) {
             Class<?> cls = AppRuntimeContext.findClassOrNull(holderName, cl);
@@ -278,6 +280,43 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
                 }
             } catch (Throwable ignored) {
             }
+        }
+
+        // Cross-version fallback: scan already-loaded com.tencent.mm.plugin.appbrand.* classes
+        // (zero <clinit>) for static Map/Collection registries holding AppBrandRuntime instances.
+        try {
+            List<Class<?>> loadedAppBrand = com.aha.zygisk.runtime.DexStaticHolderIndexer.findLoadedClassesWithPrefix(
+                    cl, "com.tencent.mm.plugin.appbrand.", 64, 80L);
+            for (Class<?> cls : loadedAppBrand) {
+                if (cls == null || cls.isInterface() || cls.isEnum()) {
+                    continue;
+                }
+                // Only inspect top-level package classes (e.g. com.tencent.mm.plugin.appbrand.<name>)
+                String cn = cls.getName();
+                int afterPrefix = "com.tencent.mm.plugin.appbrand.".length();
+                if (cn.indexOf('.', afterPrefix) >= 0 || cn.indexOf('$', afterPrefix) >= 0) {
+                    continue;
+                }
+                try {
+                    for (Field f : cls.getDeclaredFields()) {
+                        if (!Modifier.isStatic(f.getModifiers()) || f.isSynthetic()) {
+                            continue;
+                        }
+                        Class<?> ft = f.getType();
+                        if (!Map.class.isAssignableFrom(ft) && !Collection.class.isAssignableFrom(ft)) {
+                            continue;
+                        }
+                        f.setAccessible(true);
+                        Object val = f.get(null);
+                        if (val != null && seen.add(val)) {
+                            roots.add(new ObjectGraphScanner.NamedRoot(
+                                    "appbrand-static:" + cls.getSimpleName() + "." + f.getName(), val));
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
         }
 
         // Direct AppBrandUI -> mRuntimeContainer -> AppBrandRuntime -> AppBrandService/PageView extraction

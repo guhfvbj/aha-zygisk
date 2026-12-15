@@ -75,6 +75,26 @@ DEFAULT_AUTH_ERROR_BODY_KEYWORDS = (
 _COOKIE_ATTRS = frozenset({
     "expires", "max-age", "domain", "path", "secure", "httponly", "samesite", "priority", "partitioned"
 })
+DEFAULT_AUTH_QUERY_PARAM_NAMES = frozenset({
+    "access_key",
+    "access_token",
+    "appkey",
+    "appmsg_token",
+    "auth_token",
+    "exportkey",
+    "key",
+    "mid",
+    "oauth_token",
+    "pass_ticket",
+    "session_id",
+    "session_key",
+    "sid",
+    "skey",
+    "token",
+    "uid",
+    "uin",
+    "wxtoken",
+})
 
 
 def get_config() -> Dict[str, str]:
@@ -463,6 +483,8 @@ def _ping_single_bridge_endpoint(
                 "policy_skipped": int(resp.get("policy_skipped", 0) or 0),
                 "jsse_passthrough": bool(resp.get("jsse_passthrough", False)),
                 "jsse_early_body_skips": int(resp.get("jsse_early_body_skips", 0) or 0),
+                "probe_summaries": resp.get("probe_summaries", {}) if isinstance(resp.get("probe_summaries"), dict) else {},
+                "scan_passes": int(resp.get("scan_passes", 0) or 0),
                 "endpoint_file": ep.get("endpoint_file", ""),
             }
         return {
@@ -513,6 +535,43 @@ def ping_bridge(
     out = dict(primary)
     out["processes"] = pings
     return out
+
+
+def rescan_bridge(
+    pkg: str,
+    cfg: Optional[Dict[str, str]] = None,
+    timeout_s: float = 4.0,
+    target_process: Optional[str] = None,
+    sub_app_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Triggers an on-demand probe rescan across live HostBridgeServer process endpoints."""
+    if target_process or sub_app_id:
+        ep = find_bridge_endpoint(pkg, cfg, target_process=target_process, sub_app_id=sub_app_id)
+        if not ep:
+            return {"ok": False, "package": pkg, "process": target_process or pkg, "error": "no_endpoint_file"}
+        try:
+            resp = send_bridge_rpc(ep, "rescan", timeout_s=timeout_s)
+            return resp
+        except Exception as exc:
+            return {"ok": False, "package": pkg, "process": str(ep.get("process") or pkg), "error": f"{type(exc).__name__}: {exc}"}
+
+    all_eps = find_all_bridge_endpoints(pkg, cfg)
+    if not all_eps:
+        return {"ok": False, "package": pkg, "error": "no_endpoint_file", "processes": []}
+
+    results: List[Dict[str, Any]] = []
+    for ep in all_eps:
+        proc_name = str(ep.get("process") or pkg)
+        try:
+            r = send_bridge_rpc(ep, "rescan", timeout_s=timeout_s)
+            if isinstance(r, dict):
+                r.setdefault("process", proc_name)
+                results.append(r)
+        except Exception as exc:
+            results.append({"ok": False, "process": proc_name, "error": f"{type(exc).__name__}: {exc}"})
+
+    any_ok = any(bool(r.get("ok")) for r in results)
+    return {"ok": any_ok, "package": pkg, "processes": results}
 
 
 def _broadcast_bridge_rpc(

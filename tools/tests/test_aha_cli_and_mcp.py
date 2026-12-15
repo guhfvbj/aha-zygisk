@@ -2055,8 +2055,22 @@ class AhaCliAndMcpTest(unittest.TestCase):
                             "sub_app_ids": sub_ids,
                             "pid": 1234,
                             "clients": {"okhttp": 1, "rpc_queue": 1},
+                            "probe_summaries": {"jsbridge": "adapters=1/matched=1/attached=1", "rpc": "adapters=1/matched=1/attached=1"},
+                            "scan_passes": 2,
                             "allow_protobuf": True,
                             "policy_allow_binary_count": 1,
+                        }
+                    elif req.get("action") == "rescan":
+                        resp = {
+                            "ok": True,
+                            "package": pkg,
+                            "process": proc_name,
+                            "rescan_supported": True,
+                            "newly_attached": 1,
+                            "scan_passes": 3,
+                            "sub_app_ids": sub_ids,
+                            "clients": {"okhttp": 1, "rpc_queue": 1},
+                            "probe_summaries": {"jsbridge": "adapters=1/matched=1/attached=1"},
                         }
                     elif req.get("action") == "execute":
                         seen_calls.append((proc_name, req.get("request", {})))
@@ -2104,11 +2118,21 @@ class AhaCliAndMcpTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. ping_bridge reports both processes
+            # 1. ping_bridge reports both processes, probe_summaries, scan_passes, and rescan_bridge works
             ping_res = aha_cli.ping_bridge(pkg, cfg=cfg)
             self.assertTrue(ping_res["alive"])
             self.assertEqual(2, len(ping_res["processes"]))
             self.assertTrue(ping_res["allow_protobuf"])
+            self.assertEqual(2, ping_res["scan_passes"])
+            self.assertIn("jsbridge", ping_res["probe_summaries"])
+            self.assertIn("rpc", ping_res["probe_summaries"])
+            for k in ("appmsg_token", "pass_ticket", "exportkey", "wxtoken", "uin", "key"):
+                self.assertIn(k, aha_cli.DEFAULT_AUTH_QUERY_PARAM_NAMES)
+
+            rescan_res = aha_cli.rescan_bridge(pkg, cfg=cfg)
+            self.assertTrue(rescan_res["ok"])
+            self.assertEqual(2, len(rescan_res["processes"]))
+            self.assertEqual(3, rescan_res["processes"][0]["scan_passes"])
 
             # 2. Sub-app contract filename com.tencent.mm__wx1111111111111111.json routes automatically to :appbrand1!
             sub_contract = {

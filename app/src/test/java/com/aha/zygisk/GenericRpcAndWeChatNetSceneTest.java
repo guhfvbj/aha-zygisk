@@ -28,11 +28,13 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Vector;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class GenericRpcAndWeChatNetSceneTest {
@@ -306,5 +308,204 @@ public class GenericRpcAndWeChatNetSceneTest {
         ProtocolResponse overrideResp = executor.execute(overrideReq, registry, ctx);
         assertTrue(overrideResp.success);
         assertEquals(2, queue.doSceneCount.get());
+    }
+
+    // ---- WeChat 8.0.79 obfuscated NetSceneQueue (s1 / u0 / n1 / o / m / n) doubles ----
+
+    public interface ObfU0 {
+        void onSceneEnd(int errType, int errCode, String errMsg, ObfN1 scene);
+    }
+
+    public static final class ObfReqProto {
+        public String biz = "MzA1ODAw";
+        public int sceneId = 1882;
+    }
+
+    public static final class ObfRespProto {
+        public String articleTitle = "Deep Dive";
+        public int readCount = 9876;
+    }
+
+    public static final class ObfReqWrapperM {
+        public final ObfReqProto a;
+
+        public ObfReqWrapperM(ObfReqProto proto) {
+            this.a = proto;
+        }
+    }
+
+    public static final class ObfRespWrapperN {
+        public final ObfRespProto a;
+
+        public ObfRespWrapperN(ObfRespProto proto) {
+            this.a = proto;
+        }
+    }
+
+    public static final class ObfCommReqRespO {
+        private final String uri;
+        private final int type;
+        private final ObfReqWrapperM a;
+        private final ObfRespWrapperN b;
+
+        public ObfCommReqRespO(String uri, int type, ObfReqProto req, ObfRespProto resp) {
+            this.uri = uri;
+            this.type = type;
+            this.a = new ObfReqWrapperM(req);
+            this.b = new ObfRespWrapperN(resp);
+        }
+
+        public String getUri() {
+            return uri;
+        }
+
+        public int getType() {
+            return type;
+        }
+
+        public ObfReqWrapperM getReqObj() {
+            return a;
+        }
+
+        public ObfRespWrapperN getRespObj() {
+            return b;
+        }
+    }
+
+    public static abstract class ObfN1 {
+        public abstract int getType();
+
+        public abstract ObfCommReqRespO getReqResp();
+    }
+
+    public static final class ObfArticleScene extends ObfN1 {
+        private final ObfCommReqRespO rr;
+
+        public ObfArticleScene() {
+            this.rr = new ObfCommReqRespO(
+                    "/cgi-bin/micromsg-bin/getappmsgext",
+                    1882,
+                    new ObfReqProto(),
+                    new ObfRespProto()
+            );
+        }
+
+        @Override
+        public int getType() {
+            return 1882;
+        }
+
+        @Override
+        public ObfCommReqRespO getReqResp() {
+            return rr;
+        }
+    }
+
+    /**
+     * Simulates WeChat 8.0.79 {@code com.tencent.mm.modelbase.s1} without "NetSceneQueue" in the
+     * class name: implements {@code ObfU0}, holds {@code Vector g/h} and {@code Map<Integer, Set<ObfU0>> i},
+     * and exposes obfuscated {@code p(int, ObfU0)} (remove) which must NEVER be blindly invoked.
+     */
+    public static final class ObfQueueS1 implements ObfU0 {
+        final Vector<ObfN1> g = new Vector<>();
+        final Vector<ObfN1> h = new Vector<>();
+        final Map<Integer, Set<ObfU0>> i = new HashMap<>();
+        final AtomicInteger obfuscatedRemoveCalls = new AtomicInteger(0);
+
+        public void p(int type, ObfU0 listener) {
+            obfuscatedRemoveCalls.incrementAndGet();
+            synchronized (this.i) {
+                Set<ObfU0> set = this.i.get(type);
+                if (set != null) {
+                    set.remove(listener);
+                }
+            }
+        }
+
+        public boolean g(ObfN1 scene) {
+            g.add(scene);
+            onSceneEnd(0, 0, "", scene);
+            return true;
+        }
+
+        @Override
+        public void onSceneEnd(int errType, int errCode, String errMsg, ObfN1 scene) {
+            Set<ObfU0> snapshot = new HashSet<>();
+            synchronized (this.i) {
+                Set<ObfU0> specific = this.i.get(scene.getType());
+                if (specific != null) snapshot.addAll(specific);
+                Set<ObfU0> global = this.i.get(-1);
+                if (global != null) snapshot.addAll(global);
+            }
+            for (ObfU0 l : snapshot) {
+                l.onSceneEnd(errType, errCode, errMsg, scene);
+            }
+        }
+    }
+
+    @Test
+    public void observesObfuscated8079NetSceneQueueViaGlobalBucketWithoutReplacingMap() throws Exception {
+        List<CaptureRecord> captured = new CopyOnWriteArrayList<>();
+        CaptureSink memSink = new CaptureSink() {
+            @Override
+            public boolean offer(CaptureRecord record) {
+                captured.add(record);
+                return true;
+            }
+
+            @Override
+            public void flush(long timeoutMs) {}
+
+            @Override
+            public void close() {}
+        };
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(),
+                new PreciseRedundancySampler(),
+                null,
+                CaptureRecordProcessor.PASSTHROUGH,
+                memSink
+        );
+
+        WeChatNetSceneAdapter adapter = new WeChatNetSceneAdapter(true);
+        GenericRpcSceneProbe probe = new GenericRpcSceneProbe(Collections.singletonList(adapter));
+        HostClientRegistry registry = new HostClientRegistry();
+
+        ObfQueueS1 queue = new ObfQueueS1();
+        Map<Integer, Set<ObfU0>> originalMapRef = queue.i;
+        Set<ObfU0> preExisting = new HashSet<>();
+        preExisting.add((et, ec, em, sc) -> {});
+        queue.i.put(1882, preExisting);
+
+        probe.addRootProvider(ctx -> Collections.singletonList(
+                new ObjectGraphScanner.NamedRoot("obf-s1-singleton", queue)));
+
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.tencent.mm", "com.tencent.mm");
+        NetworkProbe.AttachResult attach = probe.scanAndAttach(ctx, pipeline, registry);
+        assertEquals(1, attach.discoveredClients);
+        assertEquals(1, attach.newlyAttachedClients);
+        assertEquals(1, registry.countAlive(HostClientRegistry.ClientType.RPC_QUEUE));
+
+        // Verify strict safety invariants: Map reference untouched, obfuscated p(int, u0) NOT called,
+        // and global -1 listener bucket populated!
+        assertSame("Listener Map reference must never be replaced", originalMapRef, queue.i);
+        assertEquals("Obfuscated (int, u0) method must never be blindly invoked", 0, queue.obfuscatedRemoveCalls.get());
+        assertTrue("Global -1 listener bucket must contain read-only proxy",
+                queue.i.containsKey(-1) && !queue.i.get(-1).isEmpty());
+
+        // Dispatch an obfuscated scene and verify nested getReqResp().getReqObj().a / getRespObj().a serialization
+        queue.onSceneEnd(0, 0, "", new ObfArticleScene());
+        assertEquals(1, captured.size());
+
+        CaptureRecord rec = captured.get(0);
+        assertEquals("wechat-netscene", rec.stack);
+        assertEquals("RPC", rec.method);
+        assertEquals("rpc://wechat-netscene/cgi-bin/micromsg-bin/getappmsgext", rec.url);
+        assertEquals("1882", rec.requestHeaders.get("X-Rpc-Type"));
+        assertEquals(200, rec.statusCode);
+        assertTrue(rec.requestBody.contains("MzA1ODAw"));
+        assertTrue(rec.responseBody.contains("Deep Dive"));
+        assertTrue(rec.responseBody.contains("9876"));
     }
 }

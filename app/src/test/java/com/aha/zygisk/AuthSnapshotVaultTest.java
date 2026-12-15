@@ -337,6 +337,62 @@ public class AuthSnapshotVaultTest {
         assertEquals(0, legacyHost.getJSONObject("query_params").length());
     }
 
+    @Test
+    public void capturesWeChatMpAuthQueryParamsAndWeChatHeaders() throws Exception {
+        File capDir = tempFolder.newFolder("auth_wechat_mp");
+        File snapFile = new File(capDir, AuthSnapshotVault.FILENAME);
+        AtomicLong clockMs = new AtomicLong(4_000_000L);
+
+        AuthSnapshotVault vault = new AuthSnapshotVault(
+                snapFile,
+                "com.tencent.mm",
+                "8.0.79",
+                3200L,
+                1797200000000L,
+                60_000L,
+                0L,
+                clockMs::get
+        );
+
+        Map<String, String> reqHeaders = new LinkedHashMap<>();
+        reqHeaders.put("User-Agent", "MicroMessenger/8.0.79");
+        reqHeaders.put("Cookie", "wap_sid2=sid_mp_live; wxuin=123456");
+        reqHeaders.put("X-WECHAT-UIN", "MTIzNDU2");
+        reqHeaders.put("X-WECHAT-KEY", "wk_live_001");
+        reqHeaders.put("X-WECHAT-ACCTMODE", "1");
+        reqHeaders.put("exportkey", "ek_header_002");
+
+        String url = "https://mp.weixin.qq.com/mp/getappmsgext?__biz=MzA1&mid=999"
+                + "&appmsg_token=1300_abc_token"
+                + "&pass_ticket=pt_live_77"
+                + "&exportkey=ek_query_88"
+                + "&wxtoken=777"
+                + "&uin=u_99"
+                + "&key=k_100"
+                + "&f=json";
+        vault.observe(url, reqHeaders, null);
+
+        assertTrue(snapFile.isFile());
+        JSONObject doc = new JSONObject(readUtf8(snapFile));
+        JSONObject mpHost = doc.getJSONObject("hosts").getJSONObject("mp.weixin.qq.com");
+
+        JSONObject qps = mpHost.getJSONObject("query_params");
+        assertEquals("1300_abc_token", qps.getString("appmsg_token"));
+        assertEquals("pt_live_77", qps.getString("pass_ticket"));
+        assertEquals("ek_query_88", qps.getString("exportkey"));
+        assertEquals("777", qps.getString("wxtoken"));
+        assertEquals("u_99", qps.getString("uin"));
+        assertEquals("k_100", qps.getString("key"));
+        assertFalse(qps.has("__biz"));
+        assertFalse(qps.has("f"));
+
+        JSONObject hdrs = mpHost.getJSONObject("headers");
+        assertEquals("MTIzNDU2", hdrs.getString("X-WECHAT-UIN"));
+        assertEquals("wk_live_001", hdrs.getString("X-WECHAT-KEY"));
+        assertEquals("1", hdrs.getString("X-WECHAT-ACCTMODE"));
+        assertEquals("ek_header_002", hdrs.getString("exportkey"));
+    }
+
     private static String readUtf8(File file) throws Exception {
         byte[] buf = new byte[(int) file.length()];
         try (FileInputStream fis = new FileInputStream(file)) {

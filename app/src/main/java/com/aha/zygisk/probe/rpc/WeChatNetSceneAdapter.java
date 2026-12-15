@@ -5,6 +5,7 @@ import com.aha.zygisk.bridge.ProtocolResponse;
 import com.aha.zygisk.capture.CaptureObservationScope;
 import com.aha.zygisk.runtime.AppRuntimeContext;
 import com.aha.zygisk.runtime.ChainProxySupport;
+import com.aha.zygisk.runtime.DexStaticHolderIndexer;
 import com.aha.zygisk.runtime.ObjectGraphScanner;
 import com.aha.zygisk.runtime.WeakIdentitySet;
 
@@ -15,20 +16,23 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Proxy;
 import java.lang.reflect.Type;
 import java.lang.reflect.WildcardType;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import java.util.Vector;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +61,10 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
             "com.tencent.mm.modelbase.NetSceneQueue",
             "com.tencent.mm.modelbase.NetSceneBase",
             "com.tencent.mm.modelbase.CommReqResp",
+            "com.tencent.mm.modelbase.s1",
+            "com.tencent.mm.modelbase.u0",
+            "com.tencent.mm.modelbase.n1",
+            "com.tencent.mm.modelbase.o",
     };
 
     /**
@@ -150,10 +158,16 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
         if (forceEnvironmentPresent) {
             return true;
         }
-        if (context == null || context.getClassLoader() == null) {
+        if (context == null) {
             return false;
         }
+        if ("com.tencent.mm".equals(context.getPackageName())) {
+            return true;
+        }
         ClassLoader cl = context.getClassLoader();
+        if (cl == null) {
+            return false;
+        }
         for (String clsName : ENV_PROBE_CLASSES) {
             if (AppRuntimeContext.findClassOrNull(clsName, cl) != null) {
                 return true;
@@ -168,13 +182,32 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
             return Collections.emptyList();
         }
         List<ObjectGraphScanner.NamedRoot> roots = new ArrayList<>();
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         ClassLoader cl = context.getClassLoader();
+        boolean foundVerifiedQueue = false;
+
+        // 1. Structural check on known obfuscated NetSceneQueue candidate (WeChat 8.0.79: modelbase.s1)
+        Class<?> s1Cls = DexStaticHolderIndexer.findLoadedClassDefault(cl, "com.tencent.mm.modelbase.s1");
+        if (s1Cls == null && context.isMainProcess()) {
+            s1Cls = AppRuntimeContext.findClassOrNull("com.tencent.mm.modelbase.s1", cl);
+        }
+        if (s1Cls != null && looksLikeNetSceneQueueClass(s1Cls)) {
+            if (collectQueueStaticSingletons(s1Cls, roots, seen)) {
+                foundVerifiedQueue = true;
+            }
+        }
+
+        // 2. Un-obfuscated NetSceneQueue & kernel singleton holders
         String[] holders = {
                 "com.tencent.mm.modelbase.NetSceneQueue",
                 "com.tencent.mm.kernel.g",
+                "com.tencent.mm.kernel.j1",
         };
         for (String holderName : holders) {
-            Class<?> cls = AppRuntimeContext.findClassOrNull(holderName, cl);
+            Class<?> cls = DexStaticHolderIndexer.findLoadedClassDefault(cl, holderName);
+            if (cls == null && context.isMainProcess()) {
+                cls = AppRuntimeContext.findClassOrNull(holderName, cl);
+            }
             if (cls == null) {
                 continue;
             }
@@ -185,15 +218,84 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
                     }
                     f.setAccessible(true);
                     Object val = f.get(null);
-                    if (val != null) {
+                    if (val != null && seen.add(val)) {
                         roots.add(new ObjectGraphScanner.NamedRoot(
                                 "netscene:" + cls.getSimpleName() + "." + f.getName(), val));
+                        if (matchesQueue(val)) {
+                            foundVerifiedQueue = true;
+                        }
                     }
                 }
             } catch (Throwable ignored) {
             }
         }
+
+        // 3. Cross-version zero-<clinit> scan of already-loaded com.tencent.mm.modelbase.* classes
+        if (!foundVerifiedQueue) {
+            List<Class<?>> loadedModelbase = DexStaticHolderIndexer.findLoadedClassesWithPrefix(
+                    cl, "com.tencent.mm.modelbase.", 128, 150L);
+            for (Class<?> cls : loadedModelbase) {
+                if (cls != null && cls != s1Cls && looksLikeNetSceneQueueClass(cls)) {
+                    if (collectQueueStaticSingletons(cls, roots, seen)) {
+                        break;
+                    }
+                }
+            }
+        }
         return roots;
+    }
+
+    private boolean collectQueueStaticSingletons(
+            Class<?> queueCls,
+            List<ObjectGraphScanner.NamedRoot> roots,
+            Set<Object> seen
+    ) {
+        boolean found = false;
+        try {
+            for (Field f : queueCls.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers()) || f.isSynthetic() || f.getType().isPrimitive()) {
+                    continue;
+                }
+                if (!f.getType().isAssignableFrom(queueCls) && !queueCls.isAssignableFrom(f.getType())) {
+                    continue;
+                }
+                f.setAccessible(true);
+                Object val = f.get(null);
+                if (val != null && seen.add(val)) {
+                    roots.add(new ObjectGraphScanner.NamedRoot(
+                            "netscene:" + queueCls.getSimpleName() + "." + f.getName(), val));
+                    found = true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return found;
+    }
+
+    private static boolean looksLikeNetSceneQueueClass(Class<?> cls) {
+        if (cls == null || cls.isInterface() || Modifier.isAbstract(cls.getModifiers())
+                || isFrameworkClass(cls.getName())) {
+            return false;
+        }
+        Method onSceneEnd = findOnSceneEndMethod(cls);
+        if (onSceneEnd == null) {
+            return false;
+        }
+        Class<?> sceneBaseType = onSceneEnd.getParameterTypes()[3];
+        if (!isValidSceneBaseType(sceneBaseType)) {
+            return false;
+        }
+        boolean hasMap = false;
+        boolean hasQueueCol = false;
+        for (Field f : collectInstanceFields(cls)) {
+            Class<?> ft = f.getType();
+            if (Map.class.isAssignableFrom(ft)) {
+                hasMap = true;
+            } else if (isQueueCollectionType(ft)) {
+                hasQueueCol = true;
+            }
+        }
+        return hasMap && hasQueueCol && hasSceneAcceptingMethod(cls, sceneBaseType);
     }
 
     @Override
@@ -203,17 +305,29 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
         }
         Class<?> cls = candidate.getClass();
         String name = cls.getName();
-        if (isFrameworkClass(name)) {
+        if (isFrameworkClass(name) || Proxy.isProxyClass(cls)) {
             return false;
         }
         if (name.contains("NetSceneQueue")) {
             return true;
         }
-        // Structural check: has addSceneEndListener(int, iface) or onSceneEnd(int, int, String, NetScene)
-        // combined with a Map<Integer, Set<...>> listener table.
-        boolean hasListenerApi = findAddSceneEndListenerMethod(cls) != null
-                || findOnSceneEndMethod(cls) != null;
-        return hasListenerApi && findListenerMapField(candidate) != null;
+        if (findExplicitAddSceneEndListenerMethod(cls) != null && findListenerMapField(candidate) != null) {
+            return true;
+        }
+        // Structural check (covers obfuscated WeChat 8.0.79 com.tencent.mm.modelbase.s1):
+        // has onSceneEnd(int, int, String, <SceneBase>) + Map<Integer, Set<...>> listener table
+        // + Vector/List/Queue collection field + method accepting <SceneBase>.
+        Method onSceneEnd = findOnSceneEndMethod(cls);
+        if (onSceneEnd == null) {
+            return false;
+        }
+        Class<?> sceneBaseType = onSceneEnd.getParameterTypes()[3];
+        if (!isValidSceneBaseType(sceneBaseType)) {
+            return false;
+        }
+        return hasQueueCollectionField(cls)
+                && hasSceneAcceptingMethod(cls, sceneBaseType)
+                && findListenerMapField(candidate) != null;
     }
 
     @Override
@@ -254,8 +368,9 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
 
         boolean attached = false;
 
-        // 1. Register on global wildcard scene type (-1) if addSceneEndListener(int, IOnSceneEnd) exists
-        Method addMethod = findAddSceneEndListenerMethod(queue.getClass());
+        // Strategy A: Use explicit addSceneEndListener(int, iface) when plaintext name is present.
+        // Never blindly invoke obfuscated (int, iface) methods to avoid calling removeSceneEndListener!
+        Method addMethod = findExplicitAddSceneEndListenerMethod(queue.getClass());
         if (addMethod != null) {
             try {
                 addMethod.setAccessible(true);
@@ -265,12 +380,15 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
             }
         }
 
-        // 2. Inject into every existing type's Set in Map<Integer, Set<IOnSceneEnd>> AND wrap the map
-        //    so future scene types registered later also include our read-only observer proxy.
-        Field listenerMapField = findListenerMapField(queue);
-        if (listenerMapField != null) {
-            if (attachToListenerMap(queue, listenerMapField, observerProxy)) {
-                attached = true;
+        // Strategy B: Inject read-only observer proxy directly into key -1 global bucket of the
+        // queue's Map<Integer, Set<IOnSceneEnd>> field under synchronized(listenerMap) without
+        // replacing the Map reference (preserves host synchronization semantics 100%).
+        if (!attached) {
+            Field listenerMapField = findListenerMapField(queue);
+            if (listenerMapField != null) {
+                if (injectGlobalBucketListener(queue, listenerMapField, observerProxy)) {
+                    attached = true;
+                }
             }
         }
 
@@ -555,9 +673,13 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
                 f.setAccessible(true);
                 Object val = f.get(scene);
                 if (val == null || isFrameworkClass(val.getClass().getName())) continue;
-                String cn = val.getClass().getName();
-                if (cn.contains("CommReqResp") || cn.contains("IReqResp")
-                        || AppRuntimeContext.findMethodOrNull(val.getClass(), "getUri") != null) {
+                Class<?> vc = val.getClass();
+                String cn = vc.getName();
+                if (cn.contains("CommReqResp")
+                        || cn.contains("IReqResp")
+                        || AppRuntimeContext.findMethodOrNull(vc, "getUri") != null
+                        || (AppRuntimeContext.findMethodOrNull(vc, "getReqObj") != null
+                            && AppRuntimeContext.findMethodOrNull(vc, "getRespObj") != null)) {
                     return val;
                 }
             } catch (Throwable ignored) {
@@ -661,7 +783,9 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
         if (direct != null) return direct;
         direct = AppRuntimeContext.invokeNoArg(holder, "getProtoBuf");
         if (direct != null) return direct;
-        // WeChat CommReqResp$Req / $Resp wraps the protobuf POJO in a single non-framework field
+        // Pass 1: Prefer explicit WeChat / Protobuf POJO subclass (e.g., com.tencent.mm.protobuf.f on m.a / n.a)
+        // so base Req/Resp metadata objects (like RSAInfo) are not mistaken for the business payload.
+        Object fallback = null;
         for (Field f : collectInstanceFields(holder.getClass())) {
             try {
                 f.setAccessible(true);
@@ -670,63 +794,81 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
                         || val instanceof Number || val instanceof Boolean) {
                     continue;
                 }
-                if (!isFrameworkClass(val.getClass().getName())) {
+                if (isWeChatProtobufObject(val.getClass())) {
                     return val;
+                }
+                if (fallback == null
+                        && !isFrameworkClass(val.getClass().getName())
+                        && !(val instanceof Collection)
+                        && !(val instanceof Map)
+                        && !val.getClass().isArray()) {
+                    fallback = val;
                 }
             } catch (Throwable ignored) {
             }
         }
-        return null;
+        return fallback;
+    }
+
+    private static boolean isWeChatProtobufObject(Class<?> cls) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            String cn = c.getName();
+            if (cn.startsWith("com.tencent.mm.protobuf.")
+                    || cn.startsWith("com.tencent.mm.wxpb.")
+                    || cn.startsWith("com.google.protobuf.")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ---------------- Listener Map Attachment & Dynamic Discovery ----------------
 
+    /**
+     * Safely registers {@code observerProxy} into the {@code -1} global wildcard listener bucket
+     * under {@code synchronized (liveMap)} without replacing the host {@link Map} instance.
+     */
     @SuppressWarnings("unchecked")
-    private boolean attachToListenerMap(Object queue, Field mapField, Object observerProxy) {
+    private boolean injectGlobalBucketListener(Object queue, Field mapField, Object observerProxy) {
         try {
             mapField.setAccessible(true);
             Object raw = mapField.get(queue);
             if (!(raw instanceof Map)) {
                 return false;
             }
-            if (raw instanceof ObservingListenerHashMap || raw instanceof ObservingListenerConcurrentMap) {
-                return false;
-            }
             Map<Object, Object> liveMap = (Map<Object, Object>) raw;
-            boolean injectedAny = false;
             synchronized (liveMap) {
-                for (Object val : liveMap.values()) {
-                    if (val instanceof Collection) {
-                        try {
-                            Collection<Object> col = (Collection<Object>) val;
-                            synchronized (col) {
-                                if (!containsIdentity(col, observerProxy)) {
-                                    col.add(observerProxy);
-                                    injectedAny = true;
-                                }
-                            }
-                        } catch (Throwable ignored) {
+                Object bucket = liveMap.get(-1);
+                if (bucket instanceof Collection) {
+                    Collection<Object> col = (Collection<Object>) bucket;
+                    synchronized (col) {
+                        if (!containsIdentity(col, observerProxy)) {
+                            col.add(observerProxy);
                         }
                     }
+                    return true;
                 }
-            }
-
-            Class<?> ft = mapField.getType();
-            if (ft.isAssignableFrom(ObservingListenerConcurrentMap.class)) {
-                mapField.set(queue, new ObservingListenerConcurrentMap(liveMap, observerProxy));
+                Set<Object> globalSet = new HashSet<>();
+                globalSet.add(observerProxy);
+                liveMap.put(-1, globalSet);
                 return true;
             }
-            if (ft.isAssignableFrom(ObservingListenerHashMap.class)) {
-                mapField.set(queue, new ObservingListenerHashMap(liveMap, observerProxy));
-                return true;
-            }
-            return injectedAny;
         } catch (Throwable ignored) {
             return false;
         }
     }
 
     private static Field findListenerMapField(Object queue) {
+        Field best = null;
+        int bestScore = -1;
+        boolean implementsSceneEnd = false;
+        for (Class<?> iface : ChainProxySupport.collectAllInterfaces(queue.getClass())) {
+            if (looksLikeSceneEndInterface(iface)) {
+                implementsSceneEnd = true;
+                break;
+            }
+        }
+
         for (Field f : collectInstanceFields(queue.getClass())) {
             if (!Map.class.isAssignableFrom(f.getType())) {
                 continue;
@@ -737,40 +879,75 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
                 if (!(raw instanceof Map)) {
                     continue;
                 }
-                // Check generic signature Map<Integer, Set<...>> or runtime entries
+                int score = -1;
                 Type g = f.getGenericType();
                 if (g instanceof ParameterizedType) {
                     Type[] args = ((ParameterizedType) g).getActualTypeArguments();
                     if (args.length == 2 && args[0] == Integer.class) {
-                        return f;
+                        score = isCollectionTypeArg(args[1]) ? 3 : 2;
                     }
                 }
                 Map<?, ?> m = (Map<?, ?>) raw;
+                boolean isEmpty;
                 synchronized (m) {
-                    for (Map.Entry<?, ?> e : m.entrySet()) {
-                        if (e.getKey() instanceof Integer && e.getValue() instanceof Collection) {
-                            return f;
+                    isEmpty = m.isEmpty();
+                    if (score < 3) {
+                        for (Map.Entry<?, ?> e : m.entrySet()) {
+                            if (e.getKey() instanceof Integer && e.getValue() instanceof Collection) {
+                                score = 3;
+                                break;
+                            }
                         }
                     }
                 }
-                String fn = f.getName().toLowerCase(Locale.US);
-                if (fn.contains("listener") || fn.contains("callback") || fn.contains("scene")) {
-                    return f;
+                if (score < 1) {
+                    String fn = f.getName().toLowerCase(Locale.US);
+                    if (fn.contains("listener") || fn.contains("callback") || fn.contains("scene")) {
+                        score = 1;
+                    } else if (isEmpty && implementsSceneEnd) {
+                        score = 0;
+                    }
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = f;
+                    if (bestScore >= 3) {
+                        return best;
+                    }
                 }
             } catch (Throwable ignored) {
             }
         }
-        return null;
+        return best;
+    }
+
+    private static boolean isCollectionTypeArg(Type type) {
+        if (type instanceof Class<?>) {
+            return Collection.class.isAssignableFrom((Class<?>) type);
+        }
+        if (type instanceof ParameterizedType) {
+            Type raw = ((ParameterizedType) type).getRawType();
+            return raw instanceof Class<?> && Collection.class.isAssignableFrom((Class<?>) raw);
+        }
+        return false;
     }
 
     private static Class<?> resolveSceneEndListenerInterface(Object queue) {
-        Method addMid = findAddSceneEndListenerMethod(queue.getClass());
+        // 1. Direct interface implemented by queue itself (WeChat 8.0.79: s1 implements u0)
+        for (Class<?> iface : ChainProxySupport.collectAllInterfaces(queue.getClass())) {
+            if (looksLikeSceneEndInterface(iface)) {
+                return iface;
+            }
+        }
+        // 2. Explicit plaintext addSceneEndListener(int, iface)
+        Method addMid = findExplicitAddSceneEndListenerMethod(queue.getClass());
         if (addMid != null) {
             Class<?> param = addMid.getParameterTypes()[1];
             if (param.isInterface()) {
                 return param;
             }
         }
+        // 3. Listener Map<Integer, Set<iface>> generic signature or live runtime elements
         Field mapField = findListenerMapField(queue);
         if (mapField != null) {
             Class<?> fromGeneric = extractNestedInterfaceFromMapField(mapField);
@@ -781,9 +958,18 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
                 mapField.setAccessible(true);
                 Object raw = mapField.get(queue);
                 if (raw instanceof Map) {
-                    for (Object val : ((Map<?, ?>) raw).values()) {
+                    Map<?, ?> m = (Map<?, ?>) raw;
+                    List<Object> values;
+                    synchronized (m) {
+                        values = new ArrayList<>(m.values());
+                    }
+                    for (Object val : values) {
                         if (val instanceof Collection) {
-                            for (Object elem : (Collection<?>) val) {
+                            List<Object> elems;
+                            synchronized (val) {
+                                elems = new ArrayList<>((Collection<?>) val);
+                            }
+                            for (Object elem : elems) {
                                 if (elem == null) continue;
                                 for (Class<?> iface : ChainProxySupport.collectAllInterfaces(elem.getClass())) {
                                     if (looksLikeSceneEndInterface(iface)) {
@@ -797,11 +983,29 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
             } catch (Throwable ignored) {
             }
         }
+        // 4. Inspect (int, iface) method parameter metadata without invoking
+        for (Class<?> c = queue.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                for (Method m : c.getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic()) continue;
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 2 && pt[0] == int.class && looksLikeSceneEndInterface(pt[1])) {
+                        return pt[1];
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        // 5. Fallback class lookup (un-obfuscated IOnSceneEnd / 8.0.79 u0)
         ClassLoader cl = queue.getClass().getClassLoader();
         if (cl != null) {
             Class<?> std = AppRuntimeContext.findClassOrNull("com.tencent.mm.modelbase.IOnSceneEnd", cl);
             if (std != null && std.isInterface()) {
                 return std;
+            }
+            Class<?> obf = AppRuntimeContext.findClassOrNull("com.tencent.mm.modelbase.u0", cl);
+            if (obf != null && looksLikeSceneEndInterface(obf)) {
+                return obf;
             }
         }
         return null;
@@ -838,7 +1042,11 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
         try {
             for (Method m : iface.getMethods()) {
                 Class<?>[] pt = m.getParameterTypes();
-                if (pt.length == 4 && pt[0] == int.class && pt[1] == int.class && pt[2] == String.class) {
+                if (pt.length == 4
+                        && pt[0] == int.class
+                        && pt[1] == int.class
+                        && pt[2] == String.class
+                        && isValidSceneBaseType(pt[3])) {
                     return true;
                 }
             }
@@ -847,18 +1055,21 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
         return false;
     }
 
-    private static Method findAddSceneEndListenerMethod(Class<?> queueCls) {
+    /**
+     * Matches ONLY explicit plaintext addSceneEndListener methods; never guesses obfuscated
+     * single-letter {@code (int, iface)} methods which may be removeSceneEndListener.
+     */
+    private static Method findExplicitAddSceneEndListenerMethod(Class<?> queueCls) {
         for (Class<?> c = queueCls; c != null && c != Object.class; c = c.getSuperclass()) {
             try {
                 for (Method m : c.getDeclaredMethods()) {
-                    if (Modifier.isStatic(m.getModifiers())) continue;
+                    if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic()) continue;
                     Class<?>[] pt = m.getParameterTypes();
                     if (pt.length == 2 && pt[0] == int.class && pt[1].isInterface()) {
                         String mn = m.getName().toLowerCase(Locale.US);
-                        if (mn.contains("add") && mn.contains("listener") || looksLikeSceneEndInterface(pt[1])) {
-                            if (!mn.contains("remove")) {
-                                return m;
-                            }
+                        if ("addsceneendlistener".equals(mn)
+                                || (mn.contains("add") && mn.contains("listener") && !mn.contains("remove"))) {
+                            return m;
                         }
                     }
                 }
@@ -868,11 +1079,11 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
         return null;
     }
 
-    private static Method findRemoveSceneEndListenerMethod(Class<?> queueCls) {
+    private static Method findExplicitRemoveSceneEndListenerMethod(Class<?> queueCls) {
         for (Class<?> c = queueCls; c != null && c != Object.class; c = c.getSuperclass()) {
             try {
                 for (Method m : c.getDeclaredMethods()) {
-                    if (Modifier.isStatic(m.getModifiers())) continue;
+                    if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic()) continue;
                     Class<?>[] pt = m.getParameterTypes();
                     if (pt.length == 2 && pt[0] == int.class && pt[1].isInterface()) {
                         String mn = m.getName().toLowerCase(Locale.US);
@@ -888,18 +1099,74 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
     }
 
     private static Method findOnSceneEndMethod(Class<?> queueCls) {
+        Method fallback = null;
         for (Class<?> c = queueCls; c != null && c != Object.class; c = c.getSuperclass()) {
             try {
                 for (Method m : c.getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic()) continue;
                     Class<?>[] pt = m.getParameterTypes();
-                    if (pt.length == 4 && pt[0] == int.class && pt[1] == int.class && pt[2] == String.class) {
-                        return m;
+                    if (pt.length == 4
+                            && pt[0] == int.class
+                            && pt[1] == int.class
+                            && pt[2] == String.class
+                            && isValidSceneBaseType(pt[3])) {
+                        if ("onSceneEnd".equals(m.getName())) {
+                            return m;
+                        }
+                        if (fallback == null) {
+                            fallback = m;
+                        }
                     }
                 }
             } catch (Throwable ignored) {
             }
         }
-        return null;
+        return fallback;
+    }
+
+    private static boolean isValidSceneBaseType(Class<?> cls) {
+        if (cls == null || cls.isPrimitive() || cls == Object.class || cls == String.class) {
+            return false;
+        }
+        return !isFrameworkClass(cls.getName());
+    }
+
+    private static boolean hasQueueCollectionField(Class<?> cls) {
+        for (Field f : collectInstanceFields(cls)) {
+            if (isQueueCollectionType(f.getType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isQueueCollectionType(Class<?> ft) {
+        return Vector.class.isAssignableFrom(ft)
+                || List.class.isAssignableFrom(ft)
+                || Queue.class.isAssignableFrom(ft);
+    }
+
+    private static boolean hasSceneAcceptingMethod(Class<?> queueCls, Class<?> sceneBaseType) {
+        for (Class<?> c = queueCls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                for (Method m : c.getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic()) continue;
+                    if ("onSceneEnd".equals(m.getName())) continue;
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 1 && pt[0].isAssignableFrom(sceneBaseType) && pt[0] != Object.class) {
+                        return true;
+                    }
+                    if (pt.length == 2
+                            && pt[0].isAssignableFrom(sceneBaseType)
+                            && pt[0] != Object.class
+                            && pt[1] == int.class) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     private static Method findDoSceneMethod(Class<?> queueCls, Class<?> sceneCls) {
@@ -931,7 +1198,7 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
 
     @SuppressWarnings("unchecked")
     private void addTempListener(Object queue, int type, Object listener) {
-        Method addMid = findAddSceneEndListenerMethod(queue.getClass());
+        Method addMid = findExplicitAddSceneEndListenerMethod(queue.getClass());
         if (addMid != null) {
             try {
                 addMid.setAccessible(true);
@@ -949,11 +1216,16 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
                     Map<Object, Object> m = (Map<Object, Object>) raw;
                     synchronized (m) {
                         Object setObj = m.get(type);
-                        if (!(setObj instanceof Set)) {
-                            setObj = new HashSet<>();
-                            m.put(type, setObj);
+                        if (setObj instanceof Collection) {
+                            Collection<Object> col = (Collection<Object>) setObj;
+                            synchronized (col) {
+                                col.add(listener);
+                            }
+                        } else {
+                            Set<Object> newSet = new HashSet<>();
+                            newSet.add(listener);
+                            m.put(type, newSet);
                         }
-                        ((Set<Object>) setObj).add(listener);
                     }
                 }
             } catch (Throwable ignored) {
@@ -963,7 +1235,7 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
 
     @SuppressWarnings("unchecked")
     private void removeTempListener(Object queue, int type, Object listener) {
-        Method remMid = findRemoveSceneEndListenerMethod(queue.getClass());
+        Method remMid = findExplicitRemoveSceneEndListenerMethod(queue.getClass());
         if (remMid != null) {
             try {
                 remMid.setAccessible(true);
@@ -982,7 +1254,10 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
                     synchronized (m) {
                         Object setObj = m.get(type);
                         if (setObj instanceof Collection) {
-                            ((Collection<Object>) setObj).remove(listener);
+                            Collection<Object> col = (Collection<Object>) setObj;
+                            synchronized (col) {
+                                col.remove(listener);
+                            }
                         }
                     }
                 }
@@ -1158,51 +1433,5 @@ public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
 
     private static long elapsedMs(long startNs) {
         return Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void injectObserverIntoCollection(Object value, Object observerProxy) {
-        if (!(value instanceof Collection)) return;
-        try {
-            Collection<Object> col = (Collection<Object>) value;
-            synchronized (col) {
-                if (!containsIdentity(col, observerProxy)) {
-                    col.add(observerProxy);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private static final class ObservingListenerHashMap extends HashMap<Object, Object> {
-        private static final long serialVersionUID = 1L;
-        private final Object observerProxy;
-
-        ObservingListenerHashMap(Map<Object, Object> initial, Object observerProxy) {
-            super(initial);
-            this.observerProxy = observerProxy;
-        }
-
-        @Override
-        public Object put(Object key, Object value) {
-            injectObserverIntoCollection(value, observerProxy);
-            return super.put(key, value);
-        }
-    }
-
-    private static final class ObservingListenerConcurrentMap extends ConcurrentHashMap<Object, Object> {
-        private static final long serialVersionUID = 1L;
-        private final Object observerProxy;
-
-        ObservingListenerConcurrentMap(Map<Object, Object> initial, Object observerProxy) {
-            super(initial);
-            this.observerProxy = observerProxy;
-        }
-
-        @Override
-        public Object put(Object key, Object value) {
-            injectObserverIntoCollection(value, observerProxy);
-            return super.put(key, value);
-        }
     }
 }

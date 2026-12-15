@@ -43,15 +43,18 @@ _SAFE_AUTH_HEADER_EXACT = frozenset({
     "app-token",
     "auth-token",
     "session-id",
+    "exportkey",
 })
 
 _AUTH_QUERY_PARAM_NAMES = frozenset({
     "access_key",
     "access_token",
+    "appmsg_token",
     "auth",
     "auth_token",
     "bili_jct",
     "csrf",
+    "exportkey",
     "key",
     "pass_ticket",
     "sessdata",
@@ -61,6 +64,7 @@ _AUTH_QUERY_PARAM_NAMES = frozenset({
     "token",
     "uin",
     "wxsid",
+    "wxtoken",
     "wxuin",
 })
 

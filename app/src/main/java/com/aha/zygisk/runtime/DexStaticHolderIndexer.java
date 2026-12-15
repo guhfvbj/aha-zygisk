@@ -1769,6 +1769,84 @@ public final class DexStaticHolderIndexer {
         return null;
     }
 
+    /**
+     * Bounded, strictly zero-{@code <clinit>} lookup of already-loaded classes whose binary name
+     * begins with {@code packagePrefix}, by inspecting {@code BaseDexClassLoader.pathList}
+     * {@code dexElements[].dexFile.entries()} and checking {@link #findLoadedClassDefault}.
+     */
+    public static List<Class<?>> findLoadedClassesWithPrefix(
+            ClassLoader rootCl,
+            String packagePrefix,
+            int maxResults,
+            long maxTimeMs
+    ) {
+        if (rootCl == null || packagePrefix == null || packagePrefix.isEmpty() || maxResults <= 0) {
+            return Collections.emptyList();
+        }
+        Set<ClassLoader> loaders = Collections.newSetFromMap(new IdentityHashMap<>());
+        loaders.add(rootCl);
+        List<Object> elements = collectDexElements(loaders);
+        if (elements.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        List<Object> dexFiles = new ArrayList<>();
+        Set<Object> seenDexFiles = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Object elem : elements) {
+            Object df = AppRuntimeContext.getFieldValue(elem, "dexFile");
+            if (df != null && seenDexFiles.add(df)) {
+                dexFiles.add(df);
+            }
+        }
+        if (dexFiles.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        List<Class<?>> out = new ArrayList<>();
+        Set<Class<?>> seenClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+        long deadlineNs = maxTimeMs > 0L ? (System.nanoTime() + maxTimeMs * 1_000_000L) : 0L;
+        int entriesScanned = 0;
+
+        for (Object dexFile : dexFiles) {
+            if (out.size() >= maxResults || entriesScanned >= MAX_INMEM_ENTRIES
+                    || (deadlineNs > 0L && System.nanoTime() >= deadlineNs)) {
+                break;
+            }
+            Object rawEnum = AppRuntimeContext.invokeNoArg(dexFile, "entries");
+            if (!(rawEnum instanceof Enumeration<?>)) {
+                continue;
+            }
+            Enumeration<?> en = (Enumeration<?>) rawEnum;
+            try {
+                while (en.hasMoreElements()) {
+                    if (out.size() >= maxResults || entriesScanned >= MAX_INMEM_ENTRIES
+                            || (deadlineNs > 0L && System.nanoTime() >= deadlineNs)) {
+                        break;
+                    }
+                    entriesScanned++;
+                    Object rawName = en.nextElement();
+                    if (!(rawName instanceof String)) {
+                        continue;
+                    }
+                    String clsName = (String) rawName;
+                    if (!clsName.startsWith(packagePrefix)) {
+                        continue;
+                    }
+                    Class<?> loaded = findLoadedAcrossLoaders(
+                            loaders,
+                            clsName,
+                            DexStaticHolderIndexer::findLoadedClassDefault
+                    );
+                    if (loaded != null && seenClasses.add(loaded)) {
+                        out.add(loaded);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
     public static Class<?> findLoadedClassDefault(ClassLoader cl, String binaryName) {
         if (cl == null || binaryName == null || binaryName.isEmpty()) {
             return null;

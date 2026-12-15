@@ -16,6 +16,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * Lightweight foreground Activity tracker using {@link Application.ActivityLifecycleCallbacks}.
@@ -48,9 +49,14 @@ public final class PageContextTracker implements Application.ActivityLifecycleCa
     private volatile String currentActivityName = "";
     private volatile long lastTransitionMs = 0L;
     private volatile Runnable onNewActivityObserved;
+    private volatile Consumer<String> onActivityResumedCallback;
 
     public void setOnNewActivityObserved(Runnable callback) {
         this.onNewActivityObserved = callback;
+    }
+
+    public void setOnActivityResumed(Consumer<String> callback) {
+        this.onActivityResumedCallback = callback;
     }
 
     public void attach(Application application) {
@@ -262,8 +268,16 @@ public final class PageContextTracker implements Application.ActivityLifecycleCa
     @Override
     public void onActivityResumed(Activity activity) {
         if (activity != null) {
+            String clsName = activity.getClass().getName();
             recordActivityInstance(activity);
-            recordActivityResumed(activity.getClass().getName(), System.currentTimeMillis());
+            recordActivityResumed(clsName, System.currentTimeMillis());
+            Consumer<String> cb = this.onActivityResumedCallback;
+            if (cb != null) {
+                try {
+                    cb.accept(clsName);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 

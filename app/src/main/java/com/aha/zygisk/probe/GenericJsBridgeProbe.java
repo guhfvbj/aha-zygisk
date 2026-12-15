@@ -30,6 +30,10 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
 
     private static final int MAX_REQUEST_BODY_CHARS = 64 * 1024;
     private static final int MAX_RESPONSE_BODY_CHARS = 128 * 1024;
+    private static final int JSBRIDGE_MAX_DEPTH = 10;
+    private static final int JSBRIDGE_MAX_NODES = 6000;
+    private static final int JSBRIDGE_MAX_MATCHES = 64;
+    private static final long JSBRIDGE_MAX_TIME_MS = 350L;
 
     private final CopyOnWriteArrayList<JsBridgeAdapter> adapters = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<ObjectGraphScanner.RootProvider> rootProviders =
@@ -142,8 +146,12 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
             return new AttachResult(0, 0, lastScanSummary);
         }
 
-        ObjectGraphScanner.ScanBudget budget = ObjectGraphScanner.ScanBudget.defaults()
-                .withAllNonFrameworkStatics(ObjectGraphScanner.ScanBudget.DEFAULT_MAX_STATIC_CLASSES);
+        ObjectGraphScanner.ScanBudget budget = new ObjectGraphScanner.ScanBudget(
+                JSBRIDGE_MAX_DEPTH,
+                JSBRIDGE_MAX_NODES,
+                JSBRIDGE_MAX_MATCHES,
+                JSBRIDGE_MAX_TIME_MS
+        ).withAllNonFrameworkStatics(ObjectGraphScanner.ScanBudget.DEFAULT_MAX_STATIC_CLASSES);
         ObjectGraphScanner.ScanResult scan = ObjectGraphScanner.scanRoots(
                 roots,
                 candidate -> matchesAnyAdapter(activeAdapters, candidate),
@@ -164,6 +172,7 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
         }
 
         lastScanSummary = "adapters=" + activeAdapters.size()
+                + "/roots=" + roots.size()
                 + "/visited=" + scan.visitedNodes
                 + "/matched=" + matchedCount
                 + "/attached=" + newlyAttached;
@@ -190,7 +199,7 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
             AppRuntimeContext context,
             CapturePipeline pipeline
     ) {
-        if (target == null || attachedTargets.contains(target)) {
+        if (target == null) {
             return false;
         }
         for (JsBridgeAdapter adapter : candidates) {

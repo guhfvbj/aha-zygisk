@@ -83,7 +83,8 @@ public final class AuthSnapshotVault {
             "origin",
             "referer",
             "accept-language",
-            "x-requested-with"
+            "x-requested-with",
+            "exportkey"
     )));
 
     private static final String[] AUTH_HEADER_KEYWORDS = {
@@ -109,7 +110,10 @@ public final class AuthSnapshotVault {
             "uid",
             "mid",
             "appkey",
+            "appmsg_token",
             "pass_ticket",
+            "exportkey",
+            "wxtoken",
             "uin",
             "key"
     )));

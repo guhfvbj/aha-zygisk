@@ -40,10 +40,12 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -71,7 +73,9 @@ public final class TrafficProbePlugin implements HostPlugin {
     private static final int MAX_QUEUE_SNAPSHOT_TASKS = 16;
     private static final int MAX_FRAGMENT_DEPTH = 2;
     private static final int MAX_ACTIVITY_TRIGGERED_SCANS = 6;
+    private static final int MAX_APPBRAND_TRIGGERED_SCANS = 64;
     private static final long ACTIVITY_RESCAN_DEBOUNCE_MS = 3000L;
+    private static final long APPBRAND_RESCAN_DEBOUNCE_MS = 3000L;
 
     private static final String[] WELL_KNOWN_SDK_HOLDERS = {
             "com.facebook.react.modules.network.OkHttpClientProvider",
@@ -122,8 +126,13 @@ public final class TrafficProbePlugin implements HostPlugin {
     private final CaptureRecordProcessor recordProcessor;
     private final AtomicBoolean detached = new AtomicBoolean(false);
     private final AtomicInteger activityTriggeredScans = new AtomicInteger(0);
+    private final AtomicInteger appBrandTriggeredScans = new AtomicInteger(0);
     private final AtomicLong lastActivityScanMs = new AtomicLong(0L);
+    private final AtomicLong lastAppBrandScanMs = new AtomicLong(0L);
     private final AtomicBoolean activityScanRunning = new AtomicBoolean(false);
+    private final AtomicInteger completedScanPasses = new AtomicInteger(0);
+    private final ConcurrentHashMap<String, String> lastProbeSummaries = new ConcurrentHashMap<>();
+    private final Object scanLock = new Object();
 
     private volatile CapturePipeline pipeline;
     private volatile SettledEndpointRegistry settledRegistry;
@@ -134,6 +143,7 @@ public final class TrafficProbePlugin implements HostPlugin {
     private volatile AppRuntimeContext currentContext;
     private volatile Thread rescanThread;
     private volatile String captureDirLabel = "none";
+    private volatile String lastResumedActivityClass = "";
     private volatile RootCollectionStats lastRootStats = new RootCollectionStats();
     private volatile List<ObjectGraphScanner.NamedRoot> activePassRoots;
 
@@ -183,6 +193,7 @@ public final class TrafficProbePlugin implements HostPlugin {
         this.rpcSceneProbe.addRootProvider(runtimeRootsProvider);
 
         this.pageTracker.setOnNewActivityObserved(this::scheduleActivityTriggeredRescan);
+        this.pageTracker.setOnActivityResumed(this::onActivityResumedObserved);
 
         // Order matters: Retrofit first so extracted OkHttp clients register before OkHttp scan.
         this.probes.add(retrofitProbe);
@@ -192,6 +203,9 @@ public final class TrafficProbePlugin implements HostPlugin {
         this.probes.add(jsBridgeProbe);
         this.probes.add(rpcSceneProbe);
         this.probes.add(jsseProbe);
+        for (NetworkProbe p : this.probes) {
+            this.lastProbeSummaries.put(summaryKeyForProbe(p), "idle");
+        }
     }
 
     /**
@@ -646,11 +660,36 @@ public final class TrafficProbePlugin implements HostPlugin {
     public void registerProbe(NetworkProbe probe) {
         if (probe != null) {
             probes.addIfAbsent(probe);
+            lastProbeSummaries.putIfAbsent(summaryKeyForProbe(probe), "idle");
         }
     }
 
     public List<NetworkProbe> getProbes() {
         return Collections.unmodifiableList(new ArrayList<>(probes));
+    }
+
+    public Map<String, String> getProbeSummariesSnapshot() {
+        Map<String, String> ordered = new LinkedHashMap<>();
+        for (NetworkProbe p : probes) {
+            String key = summaryKeyForProbe(p);
+            String val = lastProbeSummaries.get(key);
+            ordered.put(key, val != null ? val : "idle");
+        }
+        return Collections.unmodifiableMap(ordered);
+    }
+
+    public int getCompletedScanPasses() {
+        return completedScanPasses.get();
+    }
+
+    public int triggerManualRescan() {
+        AppRuntimeContext ctx = currentContext;
+        if (detached.get() || ctx == null || pipeline == null) {
+            return 0;
+        }
+        int newlyAttached = runProbesOnce(ctx);
+        logScanSummary("bridge-rescan", ctx, newlyAttached);
+        return newlyAttached;
     }
 
     public HostClientRegistry getClientRegistry() {
@@ -738,6 +777,9 @@ public final class TrafficProbePlugin implements HostPlugin {
         }
         detached.set(false);
         activityTriggeredScans.set(0);
+        appBrandTriggeredScans.set(0);
+        completedScanPasses.set(0);
+        lastResumedActivityClass = "";
         currentContext = context;
         pageTracker.attach(context.getApplication());
 
@@ -800,6 +842,22 @@ public final class TrafficProbePlugin implements HostPlugin {
                     capIdx,
                     policy
             );
+            srv.setProbeDiagnosticsProvider(new HostBridgeServer.ProbeDiagnosticsProvider() {
+                @Override
+                public Map<String, String> getProbeSummaries() {
+                    return getProbeSummariesSnapshot();
+                }
+
+                @Override
+                public int getScanPasses() {
+                    return getCompletedScanPasses();
+                }
+
+                @Override
+                public int triggerRescan() {
+                    return triggerManualRescan();
+                }
+            });
             if (srv.start()) {
                 this.bridgeServer = srv;
                 pipeline.setSubAppObserver(srv::registerSubAppId);
@@ -863,23 +921,63 @@ public final class TrafficProbePlugin implements HostPlugin {
         if (context == null || activePipeline == null) {
             return 0;
         }
-        int totalNewlyAttached = 0;
-        activePassRoots = collectRuntimeDiscoveryRoots(context);
-        try {
-            for (NetworkProbe probe : probes) {
-                try {
-                    NetworkProbe.AttachResult res = probe.scanAndAttach(context, activePipeline, clientRegistry);
-                    if (res != null) {
-                        totalNewlyAttached += res.newlyAttachedClients;
+        synchronized (scanLock) {
+            int totalNewlyAttached = 0;
+            activePassRoots = collectRuntimeDiscoveryRoots(context);
+            try {
+                for (NetworkProbe probe : probes) {
+                    String key = summaryKeyForProbe(probe);
+                    try {
+                        NetworkProbe.AttachResult res = probe.scanAndAttach(context, activePipeline, clientRegistry);
+                        if (res != null) {
+                            totalNewlyAttached += res.newlyAttachedClients;
+                        }
+                        lastProbeSummaries.put(key, formatProbeSummary(probe, res));
+                    } catch (Throwable t) {
+                        lastProbeSummaries.put(key, "error:" + t.getClass().getSimpleName());
+                        RuntimeLogger.w("NetworkProbe failed: " + probe.name(), t);
                     }
-                } catch (Throwable t) {
-                    RuntimeLogger.w("NetworkProbe failed: " + probe.name(), t);
                 }
+            } finally {
+                activePassRoots = null;
             }
-        } finally {
-            activePassRoots = null;
+            completedScanPasses.incrementAndGet();
+            return totalNewlyAttached;
         }
-        return totalNewlyAttached;
+    }
+
+    private static String summaryKeyForProbe(NetworkProbe probe) {
+        String name = probe != null && probe.name() != null ? probe.name() : "unknown";
+        if ("jsse-tls".equals(name)) {
+            return "jsse";
+        }
+        if ("rpc-scene".equals(name)) {
+            return "rpc";
+        }
+        return name;
+    }
+
+    private String formatProbeSummary(NetworkProbe probe, NetworkProbe.AttachResult res) {
+        if (probe == retrofitProbe) {
+            return retrofitProbe.getLastScanSummary();
+        }
+        if (probe == okHttpProbe) {
+            return okHttpProbe.getLastScanSummary();
+        }
+        if (probe == jsBridgeProbe) {
+            return jsBridgeProbe.getLastScanSummary();
+        }
+        if (probe == rpcSceneProbe) {
+            return rpcSceneProbe.getLastScanSummary();
+        }
+        if (probe == jsseProbe) {
+            return jsseProbe.formatStatusSummary();
+        }
+        if (res == null) {
+            return "no-result";
+        }
+        String base = !res.detail.isEmpty() ? res.detail : summaryKeyForProbe(probe);
+        return base + "(discovered=" + res.discoveredClients + ",attached=" + res.newlyAttachedClients + ")";
     }
 
     private void logScanSummary(String trigger, AppRuntimeContext context, int newlyAttached) {
@@ -923,6 +1021,78 @@ public final class TrafficProbePlugin implements HostPlugin {
                 + ", bridgePort=" + (bridgeServer != null && bridgeServer.isRunning() ? bridgeServer.getPort() : 0)
                 + ", liveClients=" + clientRegistry.totalAliveCount()
                 + ", captureDir=" + captureDirLabel + ")");
+    }
+
+    private void onActivityResumedObserved(String activityClassName) {
+        if (detached.get() || activityClassName == null || activityClassName.isEmpty()) {
+            return;
+        }
+        boolean isAppBrand = activityClassName.contains("AppBrand");
+        boolean switched = !activityClassName.equals(lastResumedActivityClass);
+        lastResumedActivityClass = activityClassName;
+        if (isAppBrand) {
+            scheduleAppBrandRescan();
+        } else if (switched) {
+            scheduleActivityTriggeredRescan();
+        }
+    }
+
+    private void scheduleAppBrandRescan() {
+        if (detached.get() || pipeline == null || currentContext == null) {
+            return;
+        }
+        if (appBrandTriggeredScans.get() >= MAX_APPBRAND_TRIGGERED_SCANS) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long prev = lastAppBrandScanMs.get();
+        if (now - prev < APPBRAND_RESCAN_DEBOUNCE_MS) {
+            return;
+        }
+        if (!activityScanRunning.compareAndSet(false, true)) {
+            return;
+        }
+        lastAppBrandScanMs.set(now);
+        appBrandTriggeredScans.incrementAndGet();
+
+        Thread worker = new Thread(() -> {
+            try {
+                try {
+                    Thread.sleep(400L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (detached.get()) {
+                    return;
+                }
+                AppRuntimeContext ctx = currentContext;
+                if (ctx != null) {
+                    int newlyAttached = runProbesOnce(ctx);
+                    if (newlyAttached > 0) {
+                        logScanSummary("appbrand-resume", ctx, newlyAttached);
+                        return;
+                    }
+                    // Cold-launching MiniApps often initialize AppBrandService ~1-2s after Activity resume.
+                    try {
+                        Thread.sleep(1500L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (!detached.get() && currentContext != null) {
+                        int followUp = runProbesOnce(currentContext);
+                        if (followUp > 0 || appBrandTriggeredScans.get() == 1) {
+                            logScanSummary("appbrand-resume-followup", currentContext, followUp);
+                        }
+                    }
+                }
+            } finally {
+                activityScanRunning.set(false);
+            }
+        }, "aha-appbrand-rescan");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private void scheduleActivityTriggeredRescan() {

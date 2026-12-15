@@ -44,11 +44,14 @@ class CaptureImporterTest(unittest.TestCase):
                             "time": 125.4,
                             "request": {
                                 "method": "GET",
-                                "url": "https://mp.weixin.qq.com/mp/getappmsgext?__biz=MzA1&mid=12345&pass_ticket=pt_har_01&uin=u123&key=k456",
+                                "url": "https://mp.weixin.qq.com/mp/getappmsgext?__biz=MzA1&mid=12345&appmsg_token=amt_har_01&pass_ticket=pt_har_01&exportkey=ek_har_01&wxtoken=wxt_har_01&uin=u123&key=k456",
                                 "headers": [
                                     {"name": "Cookie", "value": "wap_sid2=sid_har_val; wxuin=999"},
                                     {"name": "User-Agent", "value": "MicroMessenger/8.0.79"},
                                     {"name": "X-WeChat-Uin", "value": "999"},
+                                    {"name": "X-WeChat-Key", "value": "wk_har_01"},
+                                    {"name": "X-WeChat-AcctMode", "value": "1"},
+                                    {"name": "exportkey", "value": "ek_hdr_01"},
                                 ],
                             },
                             "response": {
@@ -95,9 +98,15 @@ class CaptureImporterTest(unittest.TestCase):
             mp_host = snap["hosts"]["mp.weixin.qq.com"]
             self.assertEqual("MicroMessenger/8.0.79", mp_host["headers"]["User-Agent"])
             self.assertEqual("999", mp_host["headers"]["X-WeChat-Uin"])
+            self.assertEqual("wk_har_01", mp_host["headers"]["X-WeChat-Key"])
+            self.assertEqual("1", mp_host["headers"]["X-WeChat-AcctMode"])
+            self.assertEqual("ek_hdr_01", mp_host["headers"]["exportkey"])
             self.assertEqual("sid_har_val", mp_host["cookies"]["wap_sid2"])
             self.assertEqual("rw_01", mp_host["cookies"]["rewardsn"])
+            self.assertEqual("amt_har_01", mp_host["query_params"]["appmsg_token"])
             self.assertEqual("pt_har_01", mp_host["query_params"]["pass_ticket"])
+            self.assertEqual("ek_har_01", mp_host["query_params"]["exportkey"])
+            self.assertEqual("wxt_har_01", mp_host["query_params"]["wxtoken"])
             self.assertEqual("u123", mp_host["query_params"]["uin"])
             self.assertEqual("k456", mp_host["query_params"]["key"])
 

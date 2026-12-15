@@ -26,7 +26,10 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -212,6 +215,94 @@ public class HostBridgeServerTest {
         }
         assertFalse(server.isRunning());
         assertFalse(new File(capDir, HostBridgeServer.ENDPOINT_FILENAME).exists());
+    }
+
+    @Test
+    public void pingExposesProbeSummariesAndRescanTriggersOnDemandScan() throws Exception {
+        File capDir = tempFolder.newFolder("bridge_rescan");
+        SettledEndpointRegistry settled = SettledEndpointRegistry.forCaptureDir(capDir);
+        HostClientRegistry registry = new HostClientRegistry();
+        CompositeProtocolExecutor executor = new CompositeProtocolExecutor();
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.tencent.mm:appbrand0", "com.tencent.mm");
+
+        HostBridgeServer server = new HostBridgeServer(
+                capDir, "com.tencent.mm", registry, executor, ctx, settled);
+
+        AtomicInteger scanPasses = new AtomicInteger(1);
+        Map<String, String> summaries = new LinkedHashMap<>();
+        summaries.put("retrofit", "skipped");
+        summaries.put("okhttp", "visited=12/attached=0");
+        summaries.put("ttnet", "ttnet-scan(discovered=0,attached=0)");
+        summaries.put("mtop", "no-mtop-instances(discovered=0,attached=0)");
+        summaries.put("jsse", "installed=true");
+        summaries.put("jsbridge", "adapters=1/roots=4/visited=200/matched=0/attached=0");
+        summaries.put("rpc", "skipped(env-absent)");
+
+        server.setProbeDiagnosticsProvider(new HostBridgeServer.ProbeDiagnosticsProvider() {
+            @Override
+            public Map<String, String> getProbeSummaries() {
+                synchronized (summaries) {
+                    return new LinkedHashMap<>(summaries);
+                }
+            }
+
+            @Override
+            public int getScanPasses() {
+                return scanPasses.get();
+            }
+
+            @Override
+            public int triggerRescan() {
+                scanPasses.incrementAndGet();
+                server.registerSubAppId("wx8079rescan000001");
+                registry.register(HostClientRegistry.ClientType.RPC_QUEUE, "wechat-netscene", new Object());
+                synchronized (summaries) {
+                    summaries.put("jsbridge", "adapters=1/roots=6/visited=320/matched=1/attached=1");
+                    summaries.put("rpc", "adapters=1/roots=3/visited=40/matched=1/attached=1");
+                }
+                return 2;
+            }
+        });
+
+        assertTrue(server.start());
+        try {
+            int port = server.getPort();
+            String token = server.getAuthToken();
+
+            // 1. Initial ping exposes probe_summaries and scan_passes
+            JSONObject ping1 = rpc(port, new JSONObject().put("token", token).put("action", "ping"));
+            assertTrue(ping1.getBoolean("ok"));
+            assertEquals(1, ping1.getInt("scan_passes"));
+            JSONObject ps1 = ping1.getJSONObject("probe_summaries");
+            assertEquals("adapters=1/roots=4/visited=200/matched=0/attached=0", ps1.getString("jsbridge"));
+            assertEquals("skipped(env-absent)", ps1.getString("rpc"));
+            assertEquals("installed=true", ps1.getString("jsse"));
+
+            // 2. On-demand rescan runs provider, updates summaries/sub_app_ids/clients, and returns them
+            JSONObject rescan = rpc(port, new JSONObject().put("token", token).put("action", "rescan"));
+            assertTrue(rescan.getBoolean("ok"));
+            assertTrue(rescan.getBoolean("rescan_supported"));
+            assertEquals(2, rescan.getInt("newly_attached"));
+            assertEquals(2, rescan.getInt("scan_passes"));
+            assertEquals("wx8079rescan000001", rescan.getJSONArray("sub_app_ids").getString(0));
+            assertEquals(1, rescan.getJSONObject("clients").getInt("rpc_queue"));
+            assertEquals(
+                    "adapters=1/roots=6/visited=320/matched=1/attached=1",
+                    rescan.getJSONObject("probe_summaries").getString("jsbridge")
+            );
+
+            // 3. Subsequent ping reflects updated scan_passes and probe_summaries
+            JSONObject ping2 = rpc(port, new JSONObject().put("token", token).put("action", "ping"));
+            assertTrue(ping2.getBoolean("ok"));
+            assertEquals(2, ping2.getInt("scan_passes"));
+            assertEquals(
+                    "adapters=1/roots=3/visited=40/matched=1/attached=1",
+                    ping2.getJSONObject("probe_summaries").getString("rpc")
+            );
+        } finally {
+            server.stop();
+        }
     }
 
     private static JSONObject rpc(int port, JSONObject req) throws Exception {

@@ -59,6 +59,17 @@ public final class HostBridgeServer {
     private static final int MAX_WORKERS = 4;
     private static final int WORKER_QUEUE_CAPACITY = 16;
 
+    /**
+     * Read-only diagnostic & on-demand rescan hook wired by {@code TrafficProbePlugin}.
+     */
+    public interface ProbeDiagnosticsProvider {
+        Map<String, String> getProbeSummaries();
+
+        int getScanPasses();
+
+        int triggerRescan();
+    }
+
     private final File endpointFile;
     private final File processEndpointFile;
     private final String packageName;
@@ -78,6 +89,7 @@ public final class HostBridgeServer {
     private final Set<String> activeSubAppIds = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final Object metaWriteLock = new Object();
 
+    private volatile ProbeDiagnosticsProvider diagnosticsProvider;
     private volatile ServerSocket serverSocket;
     private volatile Thread acceptThread;
     private volatile ExecutorService workerPool;
@@ -279,6 +291,10 @@ public final class HostBridgeServer {
         return Collections.unmodifiableList(list);
     }
 
+    public void setProbeDiagnosticsProvider(ProbeDiagnosticsProvider provider) {
+        this.diagnosticsProvider = provider;
+    }
+
     private void acceptLoop() {
         while (running.get()) {
             ServerSocket ss = this.serverSocket;
@@ -341,6 +357,8 @@ public final class HostBridgeServer {
         switch (action) {
             case "ping":
                 return handlePing();
+            case "rescan":
+                return handleRescan();
             case "reload_settled":
                 return handleReloadSettled();
             case "reload_policy":
@@ -367,15 +385,9 @@ public final class HostBridgeServer {
             out.put("pid", resolvePid());
             out.put("port", boundPort);
             out.put("sub_app_ids", new JSONArray(getActiveSubAppIds()));
-            JSONObject clients = new JSONObject();
-            if (registry != null) {
-                clients.put("okhttp", registry.countAlive(HostClientRegistry.ClientType.OKHTTP));
-                clients.put("retrofit", registry.countAlive(HostClientRegistry.ClientType.RETROFIT));
-                clients.put("mtop", registry.countAlive(HostClientRegistry.ClientType.MTOP));
-                clients.put("ttnet", registry.countAlive(HostClientRegistry.ClientType.TTNET));
-                clients.put("rpc_queue", registry.countAlive(HostClientRegistry.ClientType.RPC_QUEUE));
-            }
-            out.put("clients", clients);
+            out.put("clients", buildClientsJson());
+            out.put("probe_summaries", buildProbeSummariesJson());
+            out.put("scan_passes", resolveScanPasses());
             out.put("settled_rules", settledRegistry != null ? settledRegistry.getRuleCount() : 0);
             out.put("settled_skipped", settledRegistry != null ? settledRegistry.getSuppressedCount() : 0L);
             out.put("captured_index_count", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
@@ -397,6 +409,84 @@ public final class HostBridgeServer {
         } catch (Throwable ignored) {
         }
         return out;
+    }
+
+    private JSONObject handleRescan() {
+        ProbeDiagnosticsProvider provider = this.diagnosticsProvider;
+        int newlyAttached = 0;
+        String rescanError = "";
+        if (provider != null) {
+            try {
+                newlyAttached = provider.triggerRescan();
+            } catch (Throwable t) {
+                rescanError = t.getClass().getSimpleName() + ": " + t.getMessage();
+            }
+        }
+        JSONObject out = new JSONObject();
+        try {
+            out.put("ok", rescanError.isEmpty());
+            if (!rescanError.isEmpty()) {
+                out.put("error", rescanError);
+            }
+            out.put("package", packageName);
+            out.put("process", processName);
+            out.put("pid", resolvePid());
+            out.put("rescan_supported", provider != null);
+            out.put("newly_attached", newlyAttached);
+            out.put("scan_passes", resolveScanPasses());
+            out.put("sub_app_ids", new JSONArray(getActiveSubAppIds()));
+            out.put("clients", buildClientsJson());
+            out.put("probe_summaries", buildProbeSummariesJson());
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private JSONObject buildClientsJson() {
+        JSONObject clients = new JSONObject();
+        try {
+            if (registry != null) {
+                clients.put("okhttp", registry.countAlive(HostClientRegistry.ClientType.OKHTTP));
+                clients.put("retrofit", registry.countAlive(HostClientRegistry.ClientType.RETROFIT));
+                clients.put("mtop", registry.countAlive(HostClientRegistry.ClientType.MTOP));
+                clients.put("ttnet", registry.countAlive(HostClientRegistry.ClientType.TTNET));
+                clients.put("rpc_queue", registry.countAlive(HostClientRegistry.ClientType.RPC_QUEUE));
+            }
+        } catch (Throwable ignored) {
+        }
+        return clients;
+    }
+
+    private JSONObject buildProbeSummariesJson() {
+        JSONObject obj = new JSONObject();
+        ProbeDiagnosticsProvider provider = this.diagnosticsProvider;
+        if (provider == null) {
+            return obj;
+        }
+        try {
+            Map<String, String> summaries = provider.getProbeSummaries();
+            if (summaries != null) {
+                for (Map.Entry<String, String> e : summaries.entrySet()) {
+                    if (e.getKey() != null && !e.getKey().isEmpty()) {
+                        obj.put(e.getKey(), e.getValue() != null ? e.getValue() : "");
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return obj;
+    }
+
+    private int resolveScanPasses() {
+        ProbeDiagnosticsProvider provider = this.diagnosticsProvider;
+        if (provider == null) {
+            return 0;
+        }
+        try {
+            return Math.max(0, provider.getScanPasses());
+        } catch (Throwable ignored) {
+            return 0;
+        }
     }
 
     private JSONObject handleAuthSnapshot() {

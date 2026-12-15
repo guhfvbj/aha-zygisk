@@ -30,6 +30,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class GenericRpcSceneProbe implements NetworkProbe {
 
     private static final int MAX_RPC_JSON_CHARS = 128 * 1024;
+    private static final int RPC_MAX_DEPTH = 8;
+    private static final int RPC_MAX_NODES = 4096;
+    private static final int RPC_MAX_MATCHES = 32;
+    private static final long RPC_MAX_TIME_MS = 250L;
 
     private final CopyOnWriteArrayList<RpcQueueAdapter> adapters = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<ObjectGraphScanner.RootProvider> rootProviders =
@@ -137,8 +141,12 @@ public final class GenericRpcSceneProbe implements NetworkProbe {
             return new AttachResult(0, 0, lastScanSummary);
         }
 
-        ObjectGraphScanner.ScanBudget budget = ObjectGraphScanner.ScanBudget.defaults()
-                .withAllNonFrameworkStatics(ObjectGraphScanner.ScanBudget.DEFAULT_MAX_STATIC_CLASSES);
+        ObjectGraphScanner.ScanBudget budget = new ObjectGraphScanner.ScanBudget(
+                RPC_MAX_DEPTH,
+                RPC_MAX_NODES,
+                RPC_MAX_MATCHES,
+                RPC_MAX_TIME_MS
+        ).withAllNonFrameworkStatics(ObjectGraphScanner.ScanBudget.DEFAULT_MAX_STATIC_CLASSES);
         ObjectGraphScanner.ScanResult scan = ObjectGraphScanner.scanRoots(
                 roots,
                 candidate -> matchesAnyAdapter(activeAdapters, candidate),
@@ -159,6 +167,7 @@ public final class GenericRpcSceneProbe implements NetworkProbe {
         }
 
         lastScanSummary = "adapters=" + activeAdapters.size()
+                + "/roots=" + roots.size()
                 + "/visited=" + scan.visitedNodes
                 + "/matched=" + matched
                 + "/attached=" + newlyAttached;

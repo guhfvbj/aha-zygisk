@@ -56,6 +56,14 @@ public interface JsBridgeAdapter {
     boolean attachTarget(Object target, AppRuntimeContext context, EventReporter reporter);
 
     /**
+     * Optional live diagnostics fragment appended to {@code GenericJsBridgeProbe}'s summary
+     * (e.g. {@code "jsRuntimeAttached=1/jsCaptured=4"}). Empty string when not applicable.
+     */
+    default String getDiagnosticsSuffix() {
+        return "";
+    }
+
+    /**
      * Callback sink through which adapters publish observed sub-apps and HTTP exchanges.
      */
     interface EventReporter {
@@ -77,10 +85,12 @@ public interface JsBridgeAdapter {
         public final Map<String, String> requestHeaders;
         public final String requestContentType;
         public final String requestBody;
+        public final boolean requestBodyTruncated;
         public final int statusCode;
         public final Map<String, String> responseHeaders;
         public final String responseContentType;
         public final String responseBody;
+        public final boolean responseBodyTruncated;
         public final long durationMs;
         public final String error;
 
@@ -96,12 +106,14 @@ public interface JsBridgeAdapter {
                     : Collections.unmodifiableMap(new LinkedHashMap<>(b.requestHeaders));
             this.requestContentType = b.requestContentType != null ? b.requestContentType : "";
             this.requestBody = b.requestBody != null ? b.requestBody : "";
+            this.requestBodyTruncated = b.requestBodyTruncated;
             this.statusCode = b.statusCode;
             this.responseHeaders = b.responseHeaders.isEmpty()
                     ? Collections.emptyMap()
                     : Collections.unmodifiableMap(new LinkedHashMap<>(b.responseHeaders));
             this.responseContentType = b.responseContentType != null ? b.responseContentType : "";
             this.responseBody = b.responseBody != null ? b.responseBody : "";
+            this.responseBodyTruncated = b.responseBodyTruncated;
             this.durationMs = Math.max(0L, b.durationMs);
             this.error = b.error != null ? b.error : "";
         }
@@ -120,10 +132,12 @@ public interface JsBridgeAdapter {
             private final Map<String, String> requestHeaders = new LinkedHashMap<>();
             private String requestContentType = "";
             private String requestBody = "";
+            private boolean requestBodyTruncated = false;
             private int statusCode = 0;
             private final Map<String, String> responseHeaders = new LinkedHashMap<>();
             private String responseContentType = "";
             private String responseBody = "";
+            private boolean responseBodyTruncated = false;
             private long durationMs = 0L;
             private String error = "";
 
@@ -143,6 +157,7 @@ public interface JsBridgeAdapter {
             }
             public Builder requestContentType(String v) { this.requestContentType = v; return this; }
             public Builder requestBody(String v) { this.requestBody = v; return this; }
+            public Builder requestBodyTruncated(boolean v) { this.requestBodyTruncated = v; return this; }
             public Builder statusCode(int v) { this.statusCode = v; return this; }
             public Builder responseHeaders(Map<String, String> v) {
                 if (v != null) this.responseHeaders.putAll(v);
@@ -154,6 +169,7 @@ public interface JsBridgeAdapter {
             }
             public Builder responseContentType(String v) { this.responseContentType = v; return this; }
             public Builder responseBody(String v) { this.responseBody = v; return this; }
+            public Builder responseBodyTruncated(boolean v) { this.responseBodyTruncated = v; return this; }
             public Builder durationMs(long v) { this.durationMs = v; return this; }
             public Builder error(String v) { this.error = v; return this; }
 

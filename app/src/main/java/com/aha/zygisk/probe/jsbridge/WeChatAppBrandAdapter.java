@@ -174,6 +174,7 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
     }
 
     private final boolean forceEnvironmentPresent;
+    private final AppBrandJsRuntimeObserver jsRuntimeObserver;
     private final WeakIdentitySet<Object> attachedObjects = new WeakIdentitySet<>();
     private final ConcurrentHashMap<String, String> knownSubAppNames = new ConcurrentHashMap<>();
     private final Object pendingLock = new Object();
@@ -201,7 +202,7 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
     private final AtomicLong syntheticTaskSeq = new AtomicLong(1L);
 
     public WeChatAppBrandAdapter() {
-        this(false);
+        this(false, new AppBrandJsRuntimeObserver());
     }
 
     /**
@@ -209,7 +210,29 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
      * simulated AppBrand component/network doubles.
      */
     public WeChatAppBrandAdapter(boolean forceEnvironmentPresent) {
+        this(forceEnvironmentPresent, new AppBrandJsRuntimeObserver());
+    }
+
+    WeChatAppBrandAdapter(boolean forceEnvironmentPresent, AppBrandJsRuntimeObserver jsRuntimeObserver) {
         this.forceEnvironmentPresent = forceEnvironmentPresent;
+        this.jsRuntimeObserver = jsRuntimeObserver != null ? jsRuntimeObserver : new AppBrandJsRuntimeObserver();
+    }
+
+    @Override
+    public String getDiagnosticsSuffix() {
+        return jsRuntimeObserver.formatDiagnosticsSuffix();
+    }
+
+    public int getJsRuntimeAttachedCount() {
+        return jsRuntimeObserver.getAttachedRuntimeCount();
+    }
+
+    public long getJsCapturedExchangeCount() {
+        return jsRuntimeObserver.getCapturedExchangeCount();
+    }
+
+    public AppBrandJsRuntimeObserver getJsRuntimeObserver() {
+        return jsRuntimeObserver;
     }
 
     @Override
@@ -494,10 +517,9 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
                 if (val == null || val == runtime) {
                     continue;
                 }
-                if (findInterceptorSlot(val) != null) {
+                if (isPromotableAppBrandComponent(val)) {
                     if (seen.add(val)) {
-                        roots.add(0, new ObjectGraphScanner.NamedRoot(
-                                "appbrand:component:" + val.getClass().getSimpleName(), val));
+                        addComponentRootPrioritized(val, roots);
                     }
                 } else if (val instanceof Collection) {
                     List<Object> snap;
@@ -507,14 +529,47 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
                     int checked = 0;
                     for (Object item : snap) {
                         if (++checked > 32) break;
-                        if (item != null && findInterceptorSlot(item) != null && seen.add(item)) {
-                            roots.add(0, new ObjectGraphScanner.NamedRoot(
-                                    "appbrand:component:" + item.getClass().getSimpleName(), item));
+                        if (item != null && isPromotableAppBrandComponent(item) && seen.add(item)) {
+                            addComponentRootPrioritized(item, roots);
                         }
                     }
                 }
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    private static boolean isPromotableAppBrandComponent(Object obj) {
+        if (obj == null) {
+            return false;
+        }
+        if (findInterceptorSlot(obj) != null) {
+            return true;
+        }
+        Class<?> cls = obj.getClass();
+        return AppRuntimeContext.findMethodOrNull(cls, "getAppId") != null
+                && AppBrandJsRuntimeObserver.hasJsRuntimeGetter(cls);
+    }
+
+    private static void addComponentRootPrioritized(
+            Object component,
+            List<ObjectGraphScanner.NamedRoot> roots
+    ) {
+        String clsName = component.getClass().getName();
+        String lower = clsName.toLowerCase(Locale.US);
+        boolean isService = lower.contains(".service.") || clsName.contains("AppBrandService");
+        ObjectGraphScanner.NamedRoot namedRoot = new ObjectGraphScanner.NamedRoot(
+                (isService ? "appbrand:service:" : "appbrand:component:") + component.getClass().getSimpleName(),
+                component
+        );
+        if (isService) {
+            roots.add(0, namedRoot);
+        } else {
+            int insertIdx = 0;
+            while (insertIdx < roots.size() && roots.get(insertIdx).name.startsWith("appbrand:service:")) {
+                insertIdx++;
+            }
+            roots.add(insertIdx, namedRoot);
         }
     }
 
@@ -544,6 +599,11 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
         }
         // Strategy 0 structural match: any AppBrand component exposing getAppId() + 4-method Interceptor
         if (findInterceptorSlot(candidate) != null) {
+            return true;
+        }
+        // Structural V8 JsRuntime component match: getAppId() + getJsRuntime()
+        if (AppRuntimeContext.findMethodOrNull(cls, "getAppId") != null
+                && AppBrandJsRuntimeObserver.hasJsRuntimeGetter(cls)) {
             return true;
         }
         if (name.contains("AppBrandComponent")
@@ -580,27 +640,32 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
         }
 
         // Strategy 0 (highest priority, structural): Wrap 4-method AppBrandComponent.Interceptor
-        // (covers obfuscated WeChat 8.0.79 com.tencent.mm.plugin.appbrand.jsapi.l/m/k).
+        // (covers obfuscated WeChat 8.0.79 com.tencent.mm.plugin.appbrand.jsapi.l/m/k) and
+        // attach the V8 JsRuntime transparent observer if getJsRuntime() is ready.
         // Checked before attachedObjects so that if WeChat later replaces a null/pre-warmed
-        // interceptor via setInterceptor(realInterceptor), a subsequent rescan safely re-wraps it.
+        // interceptor via setInterceptor(realInterceptor) or creates JsRuntime lazily, a
+        // subsequent rescan safely re-wraps / attaches it.
         InterceptorSlot interceptorSlot = findInterceptorSlot(target);
         if (interceptorSlot != null) {
             Object current = readCurrentInterceptor(target, interceptorSlot);
             if (current != null && ChainProxySupport.isManagedProxy(current)) {
+                boolean jsNewlyAttached = ensureJsRuntimeAttached(target, identity, reporter);
                 attachedObjects.add(target);
-                return false;
+                return jsNewlyAttached;
             }
             if (attachInterceptorSlot(target, interceptorSlot, identity, fallbackCl, reporter)) {
+                ensureJsRuntimeAttached(target, identity, reporter);
                 attachedObjects.add(target);
                 return true;
             }
         }
 
+        boolean jsNewlyAttached = ensureJsRuntimeAttached(target, identity, reporter);
         if (attachedObjects.contains(target)) {
-            return false;
+            return jsNewlyAttached;
         }
 
-        boolean anyAttached = false;
+        boolean anyAttached = jsNewlyAttached;
 
         // Strategy 1: Wrap Map<String, JsApi> field (createRequestTask / operateRequestTask / request)
         Field jsApiMapField = findJsApiMapField(target);
@@ -749,6 +814,13 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
             Object[] args,
             EventReporter reporter
     ) {
+        if (component != null && reporter != null) {
+            try {
+                ensureJsRuntimeAttached(component, fallbackIdentity, reporter);
+            } catch (Throwable ignored) {
+                // Strictly fail-open and non-blocking on preInvoke hot path.
+            }
+        }
         if (args == null || args.length < 4) {
             return;
         }
@@ -964,6 +1036,38 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
                 || payload.has("data")) {
             completePendingTaskFromJson(pending, payload, reporter);
         }
+    }
+
+    private boolean ensureJsRuntimeAttached(
+            Object component,
+            SubAppIdentity fallbackIdentity,
+            EventReporter reporter
+    ) {
+        if (component == null || reporter == null) {
+            return false;
+        }
+        return jsRuntimeObserver.ensureAttached(
+                component,
+                liveComp -> {
+                    SubAppIdentity resolved = liveComp != null
+                            ? resolveLiveSubAppIdentity(liveComp, fallbackIdentity)
+                            : resolveFallbackSubAppIdentity(fallbackIdentity);
+                    return new AppBrandJsRuntimeObserver.SubAppInfo(resolved.appId, resolved.appName);
+                },
+                reporter
+        );
+    }
+
+    private SubAppIdentity resolveFallbackSubAppIdentity(SubAppIdentity fallbackIdentity) {
+        String appId = fallbackIdentity != null ? fallbackIdentity.appId : "";
+        String appName = fallbackIdentity != null ? fallbackIdentity.appName : "";
+        if (!appId.isEmpty() && appName.isEmpty()) {
+            String cachedName = knownSubAppNames.get(appId);
+            if (cachedName != null) {
+                appName = cachedName;
+            }
+        }
+        return new SubAppIdentity(appId, appName);
     }
 
     private SubAppIdentity resolveLiveSubAppIdentity(Object component, SubAppIdentity fallbackIdentity) {
@@ -1464,10 +1568,18 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
         return lower.startsWith("https://") || lower.startsWith("http://");
     }
 
-    private static boolean isFailureErrMsg(String errMsg) {
-        if (errMsg == null || errMsg.isEmpty()) return false;
-        String lower = errMsg.toLowerCase(Locale.US);
-        return !lower.endsWith(":ok") && !"ok".equals(lower);
+    static boolean isFailureErrMsg(String errMsg) {
+        if (errMsg == null || errMsg.isEmpty()) {
+            return false;
+        }
+        String lower = errMsg.trim().toLowerCase(Locale.US);
+        if (lower.isEmpty() || lower.endsWith(":ok") || "ok".equals(lower)) {
+            return false;
+        }
+        return lower.contains("fail")
+                || lower.contains("error")
+                || lower.contains("cancel")
+                || lower.contains("abort");
     }
 
     private static String optNonNullString(JSONObject obj, String key) {

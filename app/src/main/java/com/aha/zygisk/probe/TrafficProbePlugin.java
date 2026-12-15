@@ -673,6 +673,9 @@ public final class TrafficProbePlugin implements HostPlugin {
         for (NetworkProbe p : probes) {
             String key = summaryKeyForProbe(p);
             String val = lastProbeSummaries.get(key);
+            if (p == jsBridgeProbe && val != null && !"idle".equals(val)) {
+                val = jsBridgeProbe.getLastScanSummary();
+            }
             ordered.put(key, val != null ? val : "idle");
         }
         return Collections.unmodifiableMap(ordered);

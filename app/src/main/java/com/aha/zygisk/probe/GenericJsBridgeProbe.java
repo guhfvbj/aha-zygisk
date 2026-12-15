@@ -40,6 +40,7 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
             new CopyOnWriteArrayList<>();
     private final WeakIdentitySet<Object> attachedTargets = new WeakIdentitySet<>();
     private volatile Consumer<String> subAppObserver;
+    private volatile String lastScanBaseSummary = "idle";
     private volatile String lastScanSummary = "idle";
 
     public GenericJsBridgeProbe() {
@@ -77,6 +78,10 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
     }
 
     public String getLastScanSummary() {
+        String base = this.lastScanBaseSummary;
+        if (base != null && base.startsWith("adapters=")) {
+            return appendAdapterDiagnostics(base);
+        }
         return lastScanSummary;
     }
 
@@ -105,7 +110,8 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
             }
         }
         if (activeAdapters.isEmpty()) {
-            lastScanSummary = "skipped(env-absent)";
+            lastScanBaseSummary = "skipped(env-absent)";
+            lastScanSummary = lastScanBaseSummary;
             return new AttachResult(0, 0, lastScanSummary);
         }
 
@@ -144,7 +150,8 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
         }
 
         if (roots.isEmpty()) {
-            lastScanSummary = "no-roots";
+            lastScanBaseSummary = "no-roots";
+            lastScanSummary = lastScanBaseSummary;
             return new AttachResult(0, 0, lastScanSummary);
         }
 
@@ -178,13 +185,14 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
             }
         }
 
-        lastScanSummary = "adapters=" + activeAdapters.size()
+        lastScanBaseSummary = "adapters=" + activeAdapters.size()
                 + "/roots=" + roots.size()
                 + "/visited=" + scan.visitedNodes
                 + "/matched=" + matchedCount
                 + "/attached=" + newlyAttached
                 + "/totalAttached=" + attachedTargets.size()
                 + (matchedTypes.length() > 0 ? "/types=[" + matchedTypes + "]" : "");
+        lastScanSummary = appendAdapterDiagnostics(lastScanBaseSummary);
         return new AttachResult(matchedCount, newlyAttached, lastScanSummary);
     }
 
@@ -277,12 +285,14 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
                         return;
                     }
 
-                    boolean reqTrunc = event.requestBody.length() > MAX_REQUEST_BODY_CHARS;
-                    String reqBody = reqTrunc
+                    boolean reqOver = event.requestBody.length() > MAX_REQUEST_BODY_CHARS;
+                    boolean reqTrunc = event.requestBodyTruncated || reqOver;
+                    String reqBody = reqOver
                             ? event.requestBody.substring(0, MAX_REQUEST_BODY_CHARS)
                             : event.requestBody;
-                    boolean respTrunc = event.responseBody.length() > MAX_RESPONSE_BODY_CHARS;
-                    String respBody = respTrunc
+                    boolean respOver = event.responseBody.length() > MAX_RESPONSE_BODY_CHARS;
+                    boolean respTrunc = event.responseBodyTruncated || respOver;
+                    String respBody = respOver
                             ? event.responseBody.substring(0, MAX_RESPONSE_BODY_CHARS)
                             : event.responseBody;
 
@@ -327,6 +337,20 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    private String appendAdapterDiagnostics(String baseSummary) {
+        StringBuilder sb = new StringBuilder(baseSummary);
+        for (JsBridgeAdapter adapter : adapters) {
+            try {
+                String suffix = adapter.getDiagnosticsSuffix();
+                if (suffix != null && !suffix.isEmpty()) {
+                    sb.append('/').append(suffix);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return sb.toString();
     }
 
     private static boolean matchesAnyAdapter(List<JsBridgeAdapter> list, Object candidate) {

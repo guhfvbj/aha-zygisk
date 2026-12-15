@@ -7,5 +7,8 @@
 -keep class com.aha.zygisk.sample.** { *; }
 
 -keep class org.json.** { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
 -dontoptimize

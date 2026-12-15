@@ -1,5 +1,8 @@
 package com.aha.zygisk;
 
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+
 import com.aha.zygisk.bridge.HostClientRegistry;
 import com.aha.zygisk.capture.AuthSnapshotVault;
 import com.aha.zygisk.capture.CapturePipeline;
@@ -10,6 +13,7 @@ import com.aha.zygisk.capture.PreciseRedundancySampler;
 import com.aha.zygisk.capture.TrafficNoiseFilter;
 import com.aha.zygisk.probe.GenericJsBridgeProbe;
 import com.aha.zygisk.probe.NetworkProbe;
+import com.aha.zygisk.probe.jsbridge.AppBrandJsRuntimeObserver;
 import com.aha.zygisk.probe.jsbridge.WeChatAppBrandAdapter;
 import com.aha.zygisk.runtime.AppRuntimeContext;
 import com.aha.zygisk.runtime.ObjectGraphScanner;
@@ -21,6 +25,8 @@ import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -618,6 +624,367 @@ public class GenericJsBridgeAndWeChatAppBrandTest {
         comp.setInterceptor(originalInterceptor);
         NetworkProbe.AttachResult reattach = probe.scanAndAttach(ctx, pipeline, new HostClientRegistry());
         assertEquals(1, reattach.newlyAttachedClients);
+    }
+
+    // ---- WeChat 8.0.79 V8 JsRuntime (addJavascriptInterface + evaluateJavascript) doubles ----
+
+    public static final class FakeJsRuntime implements ObfJsRuntimeB0 {
+        private final Map<String, Object> interfaces = new LinkedHashMap<>();
+        private final AtomicInteger addInterfaceCalls = new AtomicInteger(0);
+        private final AtomicInteger evaluateCalls = new AtomicInteger(0);
+        private volatile String lastEvaluatedScript = "";
+        private volatile String evalReturnValue;
+        private volatile boolean destroyed;
+
+        FakeJsRuntime(String evalReturnValue, boolean destroyed) {
+            this.evalReturnValue = evalReturnValue;
+            this.destroyed = destroyed;
+        }
+
+        public boolean isDestroyed() {
+            return destroyed;
+        }
+
+        public void addJavascriptInterface(Object obj, String name) {
+            addInterfaceCalls.incrementAndGet();
+            interfaces.put(name, obj);
+        }
+
+        public void evaluateJavascript(String script, ValueCallback<String> callback) {
+            evaluateCalls.incrementAndGet();
+            lastEvaluatedScript = script != null ? script : "";
+            if (callback != null && evalReturnValue != null) {
+                callback.onReceiveValue(evalReturnValue);
+            }
+        }
+
+        public Object getRegisteredInterface(String name) {
+            return interfaces.get(name);
+        }
+
+        public int getAddInterfaceCalls() {
+            return addInterfaceCalls.get();
+        }
+
+        public int getEvaluateCalls() {
+            return evaluateCalls.get();
+        }
+
+        public String getLastEvaluatedScript() {
+            return lastEvaluatedScript;
+        }
+    }
+
+    public static final class FakeAppBrandService {
+        private volatile String appId;
+        private final ObfRuntimeContainerHost runtime;
+        private ObfInterceptorK interceptor;
+        private volatile FakeJsRuntime jsRuntime;
+
+        FakeAppBrandService(String appId, String brandName, FakeJsRuntime jsRuntime) {
+            this.appId = appId;
+            this.runtime = new ObfRuntimeContainerHost(appId, brandName);
+            this.jsRuntime = jsRuntime;
+        }
+
+        public String getAppId() {
+            return appId;
+        }
+
+        public ObfRuntimeContainerHost getRuntime() {
+            return runtime;
+        }
+
+        public ObfInterceptorK getInterceptor() {
+            return interceptor;
+        }
+
+        public void setInterceptor(ObfInterceptorK interceptor) {
+            this.interceptor = interceptor;
+        }
+
+        public FakeJsRuntime getJsRuntime() {
+            return jsRuntime;
+        }
+
+        public void setJsRuntime(FakeJsRuntime jsRuntime) {
+            this.jsRuntime = jsRuntime;
+        }
+
+        public boolean invokeJsApi(
+                ObfJsApiL0 api,
+                String dataJson,
+                int cbId,
+                String syncRetJson,
+                ObfProceedCbJ proceedCb
+        ) {
+            ObfInterceptorK cur = this.interceptor;
+            if (cur != null && cur.c(api, dataJson, "", cbId, proceedCb)) {
+                return true;
+            }
+            if (cur != null) {
+                cur.a(api, dataJson, "", cbId, syncRetJson);
+            }
+            return false;
+        }
+    }
+
+    @Test
+    public void attachesV8JsRuntimeBridgeIdempotentlyAndCapturesPlaintextExchangeWithSubAppAuthVault() throws Exception {
+        File capDir = tempFolder.newFolder("appbrand_v8_cap");
+        List<CaptureRecord> captured = new CopyOnWriteArrayList<>();
+        CaptureSink memSink = new CaptureSink() {
+            @Override
+            public boolean offer(CaptureRecord record) {
+                captured.add(record);
+                return true;
+            }
+
+            @Override
+            public void flush(long timeoutMs) {}
+
+            @Override
+            public void close() {}
+        };
+
+        AuthSnapshotVault vault = new AuthSnapshotVault(
+                new File(capDir, AuthSnapshotVault.FILENAME),
+                "com.tencent.mm",
+                "8.0.79",
+                3200L,
+                1797200000000L,
+                0L,
+                0L,
+                System::currentTimeMillis
+        );
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(),
+                new PreciseRedundancySampler(),
+                null,
+                CaptureRecordProcessor.PASSTHROUGH,
+                memSink
+        );
+        pipeline.setAuthVault(vault);
+
+        List<String> observedSubApps = new CopyOnWriteArrayList<>();
+        WeChatAppBrandAdapter adapter = new WeChatAppBrandAdapter(true);
+        GenericJsBridgeProbe probe = new GenericJsBridgeProbe(Collections.singletonList(adapter));
+        probe.setSubAppObserver(observedSubApps::add);
+
+        FakeJsRuntime jsRuntime = new FakeJsRuntime("\"installed:wx\"", false);
+        FakeAppBrandService service = new FakeAppBrandService(
+                "wx53552447d55d6a2d", "V8MiniShop", jsRuntime);
+        probe.addRootProvider(ctx -> Collections.singletonList(
+                new ObjectGraphScanner.NamedRoot("v8-service", service)));
+
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.tencent.mm:appbrand0", "com.tencent.mm");
+        NetworkProbe.AttachResult res = probe.scanAndAttach(ctx, pipeline, new HostClientRegistry());
+        assertEquals(1, res.discoveredClients);
+        assertEquals(1, res.newlyAttachedClients);
+        assertEquals(1, jsRuntime.getAddInterfaceCalls());
+        assertEquals(1, jsRuntime.getEvaluateCalls());
+        assertEquals(1, adapter.getJsRuntimeAttachedCount());
+        assertTrue(jsRuntime.getLastEvaluatedScript().contains(AppBrandJsRuntimeObserver.JS_BRIDGE_NAME));
+        assertTrue(jsRuntime.getLastEvaluatedScript().contains("__ahaNetHooked"));
+        assertTrue(probe.getLastScanSummary().contains("jsRuntimeAttached=1/jsCaptured=0"));
+
+        // Verify bridge class and annotated methods are public + carry @JavascriptInterface
+        Object bridgeObj = jsRuntime.getRegisteredInterface(AppBrandJsRuntimeObserver.JS_BRIDGE_NAME);
+        assertNotNull(bridgeObj);
+        assertTrue("Bridge class must be public for V8 registerJavaMethod",
+                Modifier.isPublic(bridgeObj.getClass().getModifiers()));
+        Method onExchangeMethod = bridgeObj.getClass().getMethod("onExchange", String.class);
+        Method onDiagMethod = bridgeObj.getClass().getMethod("onDiag", String.class);
+        assertTrue(Modifier.isPublic(onExchangeMethod.getModifiers()));
+        assertTrue(Modifier.isPublic(onDiagMethod.getModifiers()));
+        assertTrue(onExchangeMethod.isAnnotationPresent(JavascriptInterface.class));
+        assertTrue(onDiagMethod.isAnnotationPresent(JavascriptInterface.class));
+
+        // Second scan must be strictly idempotent (no duplicate addJavascriptInterface / evaluateJavascript)
+        NetworkProbe.AttachResult res2 = probe.scanAndAttach(ctx, pipeline, new HostClientRegistry());
+        assertEquals(0, res2.newlyAttachedClients);
+        assertEquals(1, jsRuntime.getAddInterfaceCalls());
+        assertEquals(1, jsRuntime.getEvaluateCalls());
+
+        // Deliver a plaintext HTTP exchange through the registered @JavascriptInterface bridge
+        JSONObject exchangePayload = new JSONObject()
+                .put("source", "wx.request")
+                .put("url", "https://api.v8mini.test/v3/orders?scene=home")
+                .put("method", "POST")
+                .put("requestHeaders", new JSONObject()
+                        .put("Authorization", "Bearer v8-secret-token")
+                        .put("Content-Type", "application/json"))
+                .put("requestBody", "{\"tab\":\"recent\"}")
+                .put("statusCode", 200)
+                .put("responseHeaders", new JSONObject()
+                        .put("Content-Type", "application/json; charset=utf-8")
+                        .put("Set-Cookie", "v8_sid=abc999; Path=/"))
+                .put("responseBody", "{\"code\":0,\"orders\":[{\"id\":\"o-1\"}]}")
+                .put("durationMs", 43)
+                .put("errMsg", "request:ok")
+                .put("failed", false);
+        onExchangeMethod.invoke(bridgeObj, exchangePayload.toString());
+
+        assertEquals(1, captured.size());
+        assertEquals(1L, adapter.getJsCapturedExchangeCount());
+        assertTrue(probe.getLastScanSummary().contains("jsRuntimeAttached=1/jsCaptured=1"));
+        assertTrue(observedSubApps.contains("wx53552447d55d6a2d"));
+
+        CaptureRecord rec = captured.get(0);
+        assertEquals("appbrand-jsapi", rec.stack);
+        assertEquals("wx53552447d55d6a2d", rec.subAppId);
+        assertEquals("V8MiniShop", rec.subAppName);
+        assertEquals("POST", rec.method);
+        assertEquals("https://api.v8mini.test/v3/orders?scene=home", rec.url);
+        assertEquals("Bearer v8-secret-token", rec.requestHeaders.get("Authorization"));
+        assertEquals("{\"tab\":\"recent\"}", rec.requestBody);
+        assertEquals(200, rec.statusCode);
+        assertEquals("application/json; charset=utf-8", rec.responseContentType);
+        assertTrue(rec.responseBody.contains("\"o-1\""));
+        assertEquals(43L, rec.durationMs);
+        assertEquals("", rec.error);
+        assertFalse(rec.responseBodyTruncated);
+
+        // Verify AuthSnapshotVault isolated this MiniApp's auth header under hosts.<host>.sub_apps.<appId>
+        vault.flushNow();
+        JSONObject snap = new JSONObject(readFileUtf8(vault.getSnapshotFile()));
+        JSONObject subBucket = snap.getJSONObject("hosts")
+                .getJSONObject("api.v8mini.test")
+                .getJSONObject("sub_apps")
+                .getJSONObject("wx53552447d55d6a2d");
+        assertEquals("Bearer v8-secret-token", subBucket.getJSONObject("headers").getString("Authorization"));
+
+        // Verify failure & truncation propagation and tightened errMsg handling (:ok never treated as error)
+        JSONObject failedTruncatedPayload = new JSONObject()
+                .put("source", "wx.request")
+                .put("url", "https://api.v8mini.test/v3/export")
+                .put("method", "GET")
+                .put("statusCode", 502)
+                .put("responseBody", "partial-body")
+                .put("responseTruncated", true)
+                .put("failed", true)
+                .put("error", "request:fail timeout");
+        onExchangeMethod.invoke(bridgeObj, failedTruncatedPayload.toString());
+
+        assertEquals(2, captured.size());
+        CaptureRecord errRec = captured.get(1);
+        assertEquals(502, errRec.statusCode);
+        assertEquals("request:fail timeout", errRec.error);
+        assertTrue(errRec.responseBodyTruncated);
+
+        // Non-failure custom errMsg must not be misclassified as failure
+        JSONObject okCustomPayload = new JSONObject()
+                .put("source", "wx.request")
+                .put("url", "https://api.v8mini.test/v3/status")
+                .put("method", "GET")
+                .put("statusCode", 200)
+                .put("errMsg", "request:queued")
+                .put("responseBody", "{\"ready\":true}");
+        onExchangeMethod.invoke(bridgeObj, okCustomPayload.toString());
+        assertEquals(3, captured.size());
+        assertEquals("", captured.get(2).error);
+
+        // Verify onDiag is strictly fail-open and bounded
+        for (int i = 0; i < 20; i++) {
+            onDiagMethod.invoke(bridgeObj, "diag-sample-" + i);
+        }
+        assertTrue(adapter.getJsRuntimeObserver().getDiagLogCount() >= AppBrandJsRuntimeObserver.MAX_DIAG_LOGS);
+    }
+
+    @Test
+    public void triggersLateV8JsRuntimeAttachOnFirstPreInvokeAndSkipsDestroyedOrNoWxRuntimes() throws Exception {
+        List<CaptureRecord> captured = new CopyOnWriteArrayList<>();
+        CaptureSink memSink = new CaptureSink() {
+            @Override
+            public boolean offer(CaptureRecord record) {
+                captured.add(record);
+                return true;
+            }
+
+            @Override
+            public void flush(long timeoutMs) {}
+
+            @Override
+            public void close() {}
+        };
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(),
+                new PreciseRedundancySampler(),
+                null,
+                CaptureRecordProcessor.PASSTHROUGH,
+                memSink
+        );
+
+        WeChatAppBrandAdapter adapter = new WeChatAppBrandAdapter(true);
+        GenericJsBridgeProbe probe = new GenericJsBridgeProbe(Collections.singletonList(adapter));
+
+        // 1. Service initially has null JsRuntime during first scan; Interceptor wraps first
+        FakeAppBrandService service = new FakeAppBrandService("wx8079late00000001", "LateV8Mini", null);
+        // 2. Destroyed runtime and rendering-layer "no-wx" runtime must not remain counted as attached
+        FakeJsRuntime destroyedRt = new FakeJsRuntime("\"installed:wx\"", true);
+        FakeAppBrandService destroyedComp = new FakeAppBrandService("wx8079dead00000001", "DeadMini", destroyedRt);
+        FakeJsRuntime pageWebViewRt = new FakeJsRuntime("\"no-wx\"", false);
+        FakeAppBrandService pageComp = new FakeAppBrandService("wx8079page00000001", "PageMini", pageWebViewRt);
+
+        List<Object> holder = new ArrayList<>();
+        holder.add(service);
+        holder.add(destroyedComp);
+        holder.add(pageComp);
+        probe.addRootProvider(ctx -> Collections.singletonList(
+                new ObjectGraphScanner.NamedRoot("v8-mixed", holder)));
+
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.tencent.mm:appbrand0", "com.tencent.mm");
+        NetworkProbe.AttachResult res = probe.scanAndAttach(ctx, pipeline, new HostClientRegistry());
+        assertEquals(3, res.discoveredClients);
+        assertEquals(3, res.newlyAttachedClients);
+        assertEquals(0, destroyedRt.getAddInterfaceCalls());
+        assertEquals(0, destroyedRt.getEvaluateCalls());
+        assertEquals(1, pageWebViewRt.getEvaluateCalls());
+        assertEquals("no-wx page runtime must not inflate attached count", 0, adapter.getJsRuntimeAttachedCount());
+
+        // Subsequent scan does not re-evaluate terminal no-wx rendering runtime
+        probe.scanAndAttach(ctx, pipeline, new HostClientRegistry());
+        assertEquals(1, pageWebViewRt.getEvaluateCalls());
+
+        // Now V8 JsRuntime becomes available on service before its first JsApi call
+        FakeJsRuntime lateRuntime = new FakeJsRuntime("\"installed:wx\"", false);
+        service.setJsRuntime(lateRuntime);
+
+        ObfProceedCbJ noopProceed = new ObfProceedCbJ() {
+            @Override
+            public void a() {}
+
+            @Override
+            public void b(String err) {}
+        };
+        boolean blocked = service.invokeJsApi(
+                new ObfJsApiL0("getSystemInfo"), "{}", 11, "{\"errMsg\":\"getSystemInfo:ok\"}", noopProceed);
+        assertFalse(blocked);
+        assertEquals("First preInvoke must attach V8 bridge immediately", 1, lateRuntime.getAddInterfaceCalls());
+        assertEquals(1, lateRuntime.getEvaluateCalls());
+        assertEquals(1, adapter.getJsRuntimeAttachedCount());
+
+        // Subsequent preInvoke calls hit O(1) installed guard and do not re-inject
+        service.invokeJsApi(
+                new ObfJsApiL0("getNetworkType"), "{}", 12, "{\"errMsg\":\"getNetworkType:ok\"}", noopProceed);
+        assertEquals(1, lateRuntime.getAddInterfaceCalls());
+        assertEquals(1, lateRuntime.getEvaluateCalls());
+
+        // Verify bridge attached via preInvoke delivers exchanges end-to-end
+        Object lateBridge = lateRuntime.getRegisteredInterface(AppBrandJsRuntimeObserver.JS_BRIDGE_NAME);
+        assertNotNull(lateBridge);
+        Method onExchange = lateBridge.getClass().getMethod("onExchange", String.class);
+        onExchange.invoke(lateBridge, new JSONObject()
+                .put("url", "https://api.late.test/v1/init")
+                .put("method", "GET")
+                .put("statusCode", 200)
+                .put("responseBody", "{\"ready\":true}")
+                .toString());
+        assertEquals(1, captured.size());
+        assertEquals("wx8079late00000001", captured.get(0).subAppId);
+        assertEquals("LateV8Mini", captured.get(0).subAppName);
     }
 
     private static String readFileUtf8(File file) throws Exception {

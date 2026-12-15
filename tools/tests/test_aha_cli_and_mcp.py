@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline end-to-end tests for tools/aha_cli.py and tools/aha_mcp.py."""
 
+import contextlib
 import gzip
 import http.server
 import io
@@ -2236,6 +2237,375 @@ class AhaCliAndMcpTest(unittest.TestCase):
             main_srv.server_close()
             child_srv.shutdown()
             child_srv.server_close()
+
+    def test_wechat_netscene_rpc_forces_bridge_passes_headers_and_never_stops_wechat(self) -> None:
+        pkg = "com.tencent.mm"
+        cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "aha_captures"
+        ep_dir = cap_dir / ".bridge_endpoints"
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        seen_requests: list[dict] = []
+
+        class _RpcBridgeHandler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                raw = self.rfile.readline()
+                req = json.loads(raw.decode("utf-8"))
+                action = req.get("action")
+                if action == "rpc_catalog":
+                    resp = {
+                        "ok": True,
+                        "count": 1,
+                        "read_only_count": 1,
+                        "blueprints": [{"uri": "/cgi-bin/micromsg-bin/mmwebsearch", "scene_type": 719, "unsafe": False}],
+                    }
+                elif action == "execute":
+                    seen_requests.append(req.get("request") or {})
+                    nested = json.dumps({"data": [{"items": [{"title": "AI芯片进展", "source": "极客公园"}]}]}, ensure_ascii=False)
+                    resp = {
+                        "ok": True,
+                        "response": {
+                            "success": True,
+                            "status_code": 200,
+                            "body": json.dumps({"BaseResponse": {"Ret": 0}, "Offset": 10, "Json": nested}, ensure_ascii=False),
+                            "headers": {"X-Rpc-Type": "719", "X-Rpc-Mode": "runcgi"},
+                            "executed_by": "wechat-netscene",
+                        },
+                    }
+                else:
+                    resp = {"ok": True, "rpc_blueprints": 1, "clients": {"rpc_queue": 1}}
+                self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _RpcBridgeHandler)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            port = srv.server_address[1]
+            (ep_dir / f"{pkg}.json").write_text(
+                json.dumps({"port": port, "token": "wx-tok", "pid": 0, "package": pkg, "process": pkg}),
+                encoding="utf-8",
+            )
+            contract = {
+                "schema_version": "aha.contract.v1",
+                "package_name": pkg,
+                "app_name": "微信",
+                "tools": [
+                    {
+                        "name": "wechat_web_search",
+                        "description": "微信搜一搜",
+                        "method": "RPC",
+                        "stack": "wechat-netscene",
+                        "endpoint_key": "RPC wechat-netscene/cgi-bin/micromsg-bin/mmwebsearch",
+                        "headers": {"X-Rpc-Type": "719"},
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "Keyword": {"type": "string", "in": "body"},
+                                "Offset": {"type": "integer", "in": "body", "default": 0},
+                            },
+                            "required": ["Keyword"],
+                        },
+                        "response_format": {
+                            "mode": "projected",
+                            "json_parse_fields": ["Json"],
+                            "items_path": "Json.data[].items[]",
+                            "fields": {"title": "title", "source": "source"},
+                            "markdown_template": "- **{title}**（{source}）",
+                        },
+                    }
+                ],
+            }
+            (self.tools_dir / f"{pkg}.json").write_text(json.dumps(contract, ensure_ascii=False), encoding="utf-8")
+            cfg = dict(self.cfg)
+
+            # Verify stop_after_headless is always forced False for com.tencent.mm
+            tools_idx = {t["name"]: t for t in aha_cli.load_all_tools(cfg=cfg)}
+            entry = tools_idx.get("wechat_web_search")
+            self.assertIsNotNone(entry)
+            self.assertFalse(aha_cli._resolve_auth_spec(entry)["stop_after_headless"])
+
+            # Verify rpc_catalog works via CLI helper
+            cat = aha_cli.get_rpc_catalog(pkg, cfg=cfg, read_only_only=True)
+            self.assertTrue(cat["ok"])
+            self.assertEqual(1, cat["read_only_count"])
+
+            # Verify even mode="snapshot" forces RPC_QUEUE through live bridge & parses Json field
+            res = aha_cli.call_tool(
+                "wechat_web_search",
+                params={"Keyword": "AI芯片"},
+                mode="snapshot",
+                format_mode="markdown",
+                cfg=cfg,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(1, len(seen_requests))
+            self.assertEqual("RPC_QUEUE", seen_requests[0]["preferred_client"])
+            self.assertEqual("719", seen_requests[0]["headers"].get("X-Rpc-Type"))
+            self.assertIn("AI芯片进展", res["format"]["text"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_wechat_netscene_forces_rpc_queue_forwards_default_headers_and_rpc_cli_subcommands(self) -> None:
+        pkg = "com.tencent.mm"
+        bridge_requests: list[dict] = []
+
+        search_json_str = json.dumps({
+            "data": [
+                {
+                    "items": [
+                        {"title": "文章A", "docUrl": "https://mp.weixin.qq.com/s/xxx"},
+                    ]
+                }
+            ]
+        }, ensure_ascii=False)
+
+        class _WeChatRpcBridgeHandler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                raw = self.rfile.readline().decode("utf-8").strip()
+                req = json.loads(raw)
+                bridge_requests.append(req)
+                action = req.get("action")
+                if req.get("token") != "tok_wx_rpc":
+                    resp = {"ok": False, "error": "unauthorized"}
+                elif action == "ping":
+                    resp = {
+                        "ok": True,
+                        "package": pkg,
+                        "process": pkg,
+                        "pid": 3001,
+                        "clients": {"okhttp": 0, "rpc_queue": 1},
+                        "rpc_blueprints": 2,
+                    }
+                elif action == "execute":
+                    resp = {
+                        "ok": True,
+                        "response": {
+                            "success": True,
+                            "status_code": 200,
+                            "headers": {"X-Rpc-Type": "719", "X-Rpc-Mode": "runcgi"},
+                            "body": json.dumps({
+                                "BaseResponse": {"Ret": 0},
+                                "Json": search_json_str,
+                            }, ensure_ascii=False),
+                            "duration_ms": 9,
+                            "error": "",
+                            "executed_by": "rpc-executor",
+                        },
+                    }
+                elif action == "rpc_catalog":
+                    read_only_only = bool(req.get("read_only_only", False))
+                    all_bps = [
+                        {
+                            "adapter": "wechat-netscene",
+                            "uri": "/cgi-bin/micromsg-bin/mmwebsearch",
+                            "scene_type": 719,
+                            "req_proto_class": "com.tencent.mm.protocal.protobuf.SearchReq",
+                            "resp_proto_class": "com.tencent.mm.protocal.protobuf.SearchResp",
+                            "has_template": True,
+                            "unsafe": False,
+                        },
+                        {
+                            "adapter": "wechat-netscene",
+                            "uri": "/cgi-bin/micromsg-bin/newsendmsg",
+                            "scene_type": 522,
+                            "req_proto_class": "com.tencent.mm.protocal.protobuf.SendMsgReq",
+                            "resp_proto_class": "com.tencent.mm.protocal.protobuf.SendMsgResp",
+                            "has_template": False,
+                            "unsafe": True,
+                        },
+                    ]
+                    items = [bp for bp in all_bps if not (read_only_only and bp["unsafe"])]
+                    resp = {
+                        "ok": True,
+                        "package": pkg,
+                        "process": pkg,
+                        "pid": 3001,
+                        "count": len(items),
+                        "read_only_count": 1,
+                        "blueprints": items,
+                    }
+                elif action == "rpc_schema":
+                    uri = str(req.get("uri") or "")
+                    scene_type = int(req.get("scene_type") or 0)
+                    if "newsendmsg" in uri or scene_type == 522:
+                        resp = {"ok": False, "error": f"blocked-unsafe-rpc:{uri or f'type={scene_type}'}"}
+                    else:
+                        resp = {
+                            "ok": True,
+                            "package": pkg,
+                            "process": pkg,
+                            "pid": 3001,
+                            "schema": {
+                                "adapter": "wechat-netscene",
+                                "uri": uri or "/cgi-bin/micromsg-bin/mmwebsearch",
+                                "scene_type": scene_type or 719,
+                                "has_template": True,
+                                "unsafe": False,
+                                "fields": [
+                                    {"name": "Keyword", "obfuscated_field": "d", "type": "String"},
+                                    {"name": "Offset", "obfuscated_field": "e", "type": "int"},
+                                ],
+                            },
+                        }
+                else:
+                    resp = {"ok": False, "error": f"unsupported-action:{action}"}
+                self.wfile.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                self.wfile.flush()
+
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _WeChatRpcBridgeHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "aha_captures"
+            ep_dir = cap_dir / ".bridge_endpoints"
+            ep_dir.mkdir(parents=True, exist_ok=True)
+            (ep_dir / f"{pkg}.json").write_text(
+                json.dumps({
+                    "port": srv.server_address[1],
+                    "token": "tok_wx_rpc",
+                    "pid": 3001,
+                    "package": pkg,
+                    "process": pkg,
+                    "sub_app_ids": [],
+                }),
+                encoding="utf-8",
+            )
+            # Even when an auth_snapshot.json exists, stack="wechat-netscene" must NEVER try HTTP snapshot direct replay
+            (cap_dir / "auth_snapshot.json").write_text(
+                json.dumps({
+                    "schema_version": "aha.auth_snapshot.v1",
+                    "package_name": pkg,
+                    "hosts": {
+                        "wechat-netscene": {
+                            "updated_at_ms": 1797242485000,
+                            "headers": {"Cookie": "dummy=1"},
+                            "cookies": {"dummy": "1"},
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            wx_contract = {
+                "package_name": pkg,
+                "app_name": "微信",
+                "tools": [
+                    {
+                        "name": "wx_websearch_default_hdrs",
+                        "description": "微信搜一搜",
+                        "method": "RPC",
+                        "stack": "wechat-netscene",
+                        "endpoint_key": "RPC wechat-netscene/cgi-bin/micromsg-bin/mmwebsearch",
+                        "default_headers": {
+                            "X-Rpc-Type": "719",
+                            "X-Rpc-Req-Class": "com.tencent.mm.protocal.protobuf.SearchReq",
+                            "X-Rpc-Resp-Class": "com.tencent.mm.protocal.protobuf.SearchResp",
+                        },
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "Keyword": {"type": "string"},
+                                "Offset": {"type": "integer", "default": 0},
+                            },
+                            "required": ["Keyword"],
+                        },
+                        "response_format": {
+                            "mode": "markdown",
+                            "json_parse_fields": ["Json"],
+                            "items_path": "Json.data[].items[]",
+                            "fields": {
+                                "title": "title",
+                                "url": "docUrl",
+                            },
+                            "markdown_template": "- [{title}]({url})",
+                        },
+                    }
+                ],
+            }
+            (self.adb_tools_dir / f"{pkg}.json").write_text(
+                json.dumps(wx_contract, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+            # 1. Both mode="auto" and mode="snapshot" MUST route through RPC_QUEUE bridge and skip HTTP snapshot
+            for call_mode in ("auto", "snapshot"):
+                with mock.patch.object(aha_cli, "_execute_http_out_of_process") as mock_http:
+                    res = aha_cli.call_tool(
+                        "wx_websearch_default_hdrs",
+                        params={"Keyword": "AI芯片", "Offset": 20},
+                        mode=call_mode,
+                        cfg=self.cfg,
+                        _save_sample=False,
+                    )
+                    mock_http.assert_not_called()
+                self.assertTrue(res["ok"], f"mode={call_mode} failed: {res}")
+                self.assertEqual("host_bridge", res["execution_mode"])
+                self.assertEqual("markdown", res["format"]["mode"])
+                self.assertEqual("- [文章A](https://mp.weixin.qq.com/s/xxx)", res["format"]["text"])
+
+                exec_req = [r for r in bridge_requests if r.get("action") == "execute"][-1]["request"]
+                self.assertEqual("RPC_QUEUE", exec_req["preferred_client"])
+                self.assertEqual("wechat-netscene", exec_req["client_tag"])
+                self.assertEqual("/cgi-bin/micromsg-bin/mmwebsearch", exec_req["api_name"])
+                self.assertEqual("719", exec_req["headers"]["X-Rpc-Type"])
+                self.assertEqual(
+                    "com.tencent.mm.protocal.protobuf.SearchReq",
+                    exec_req["headers"]["X-Rpc-Req-Class"],
+                )
+                self.assertEqual(
+                    "com.tencent.mm.protocal.protobuf.SearchResp",
+                    exec_req["headers"]["X-Rpc-Resp-Class"],
+                )
+                body_obj = json.loads(exec_req["body"])
+                self.assertEqual({"Keyword": "AI芯片", "Offset": 20}, body_obj)
+
+            # 2. Verify CLI subcommands `aha rpc-catalog` and `aha rpc-schema` routing and JSON output
+            def _run_cli(argv: list[str]) -> tuple[int, dict]:
+                buf = io.StringIO()
+                with mock.patch.object(aha_cli, "get_config", return_value=self.cfg), \
+                        contextlib.redirect_stdout(buf):
+                    rc = aha_cli.main(argv)
+                return rc, json.loads(buf.getvalue())
+
+            rc_all, out_all = _run_cli(["rpc-catalog", pkg, "--json"])
+            self.assertEqual(0, rc_all)
+            self.assertTrue(out_all["ok"])
+            self.assertEqual(2, out_all["count"])
+            self.assertEqual(1, out_all["read_only_count"])
+            self.assertFalse(bridge_requests[-1]["read_only_only"])
+
+            rc_ro, out_ro = _run_cli(["rpc-catalog", pkg, "--read-only", "--process", pkg, "--json"])
+            self.assertEqual(0, rc_ro)
+            self.assertTrue(out_ro["ok"])
+            self.assertEqual(1, out_ro["count"])
+            self.assertEqual("/cgi-bin/micromsg-bin/mmwebsearch", out_ro["blueprints"][0]["uri"])
+            self.assertTrue(bridge_requests[-1]["read_only_only"])
+
+            rc_sc, out_sc = _run_cli([
+                "rpc-schema",
+                pkg,
+                "--uri",
+                "/cgi-bin/micromsg-bin/mmwebsearch",
+                "--scene-type",
+                "719",
+                "--process",
+                pkg,
+                "--json",
+            ])
+            self.assertEqual(0, rc_sc)
+            self.assertTrue(out_sc["ok"])
+            self.assertEqual("rpc_schema", bridge_requests[-1]["action"])
+            self.assertEqual("/cgi-bin/micromsg-bin/mmwebsearch", bridge_requests[-1]["uri"])
+            self.assertEqual(719, bridge_requests[-1]["scene_type"])
+            field_names = {f["name"]: f["obfuscated_field"] for f in out_sc["schema"]["fields"]}
+            self.assertEqual({"Keyword": "d", "Offset": "e"}, field_names)
+
+            rc_blk, out_blk = _run_cli(["rpc-schema", pkg, "--uri", "/cgi-bin/micromsg-bin/newsendmsg", "--json"])
+            self.assertEqual(1, rc_blk)
+            self.assertFalse(out_blk["ok"])
+            self.assertTrue(out_blk["error"].startswith("blocked-unsafe-rpc:"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

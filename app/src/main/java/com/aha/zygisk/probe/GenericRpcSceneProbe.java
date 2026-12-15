@@ -29,7 +29,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 public final class GenericRpcSceneProbe implements NetworkProbe {
 
-    private static final int MAX_RPC_JSON_CHARS = 128 * 1024;
+    private static final int MAX_RPC_JSON_CHARS = 256 * 1024;
     private static final int RPC_MAX_DEPTH = 8;
     private static final int RPC_MAX_NODES = 4096;
     private static final int RPC_MAX_MATCHES = 32;
@@ -256,6 +256,12 @@ public final class GenericRpcSceneProbe implements NetworkProbe {
                 reqHeaders.put("X-Rpc-Type", String.valueOf(event.sceneType));
                 if (!event.sceneClass.isEmpty()) {
                     reqHeaders.put("X-Rpc-Scene-Class", event.sceneClass);
+                }
+                if (!event.reqProtoClass.isEmpty()) {
+                    reqHeaders.put("X-Rpc-Req-Class", event.reqProtoClass);
+                }
+                if (!event.respProtoClass.isEmpty()) {
+                    reqHeaders.put("X-Rpc-Resp-Class", event.respProtoClass);
                 }
                 reqHeaders.put("X-Rpc-Unsafe", String.valueOf(adapter.isUnsafeOperation(event.uri, event.sceneType)));
 

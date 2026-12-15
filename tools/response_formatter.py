@@ -13,6 +13,7 @@ Zero external dependencies (Python 3 standard library only). Supports:
 
 from __future__ import annotations
 
+import copy
 import html
 import json
 import re
@@ -59,6 +60,98 @@ def _truncate_recursive(value: Any, max_chars: int, max_items: int, depth: int =
     if isinstance(value, dict):
         return {k: _truncate_recursive(v, max_chars, max_items, depth + 1) for k, v in value.items()}
     return value
+
+
+def _maybe_parse_json_string(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    trimmed = value.strip()
+    if not (trimmed.startswith("{") or trimmed.startswith("[")):
+        return value
+    try:
+        return json.loads(trimmed)
+    except Exception:
+        return value
+
+
+def _expand_json_path_in_place(cur: Any, parts: Sequence[str], idx: int) -> None:
+    if cur is None or idx >= len(parts):
+        return
+    part = parts[idx]
+    is_array = part.endswith("[]")
+    key = part[:-2] if is_array else part
+    is_last = idx == len(parts) - 1
+
+    if key:
+        if isinstance(cur, dict):
+            if key not in cur:
+                return
+            if is_last and not is_array:
+                cur[key] = _maybe_parse_json_string(cur[key])
+                return
+            nxt = cur[key]
+        elif isinstance(cur, list) and key.isdigit():
+            pos = int(key)
+            if not (0 <= pos < len(cur)):
+                return
+            if is_last and not is_array:
+                cur[pos] = _maybe_parse_json_string(cur[pos])
+                return
+            nxt = cur[pos]
+        else:
+            return
+    else:
+        nxt = cur
+
+    if is_array:
+        if not isinstance(nxt, list):
+            return
+        if is_last:
+            for i, elem in enumerate(nxt):
+                nxt[i] = _maybe_parse_json_string(elem)
+            return
+        for elem in nxt:
+            _expand_json_path_in_place(elem, parts, idx + 1)
+        return
+
+    _expand_json_path_in_place(nxt, parts, idx + 1)
+
+
+def expand_json_fields(obj: Any, field_paths: Sequence[str]) -> Any:
+    """Expands nested JSON-encoded string fields (e.g. ``["Json"]`` or ``["Json.data[].ext"]``)
+    in-order on a defensive copy without mutating caller data. Fail-open on non-JSON strings."""
+    if not field_paths or not isinstance(obj, (dict, list)):
+        return obj
+    cloned = copy.deepcopy(obj)
+    for raw_path in field_paths:
+        path = str(raw_path or "").strip()
+        if not path:
+            continue
+        parts = [p for p in path.split(".") if p]
+        if parts:
+            _expand_json_path_in_place(cloned, parts, 0)
+    return cloned
+
+
+def _flatten_nested_lists(items: List[Any]) -> List[Any]:
+    out: List[Any] = []
+    for elem in items:
+        if elem is None:
+            continue
+        if isinstance(elem, list):
+            out.extend(_flatten_nested_lists(elem))
+        else:
+            out.append(elem)
+    return out
+
+
+def resolve_items_path(obj: Any, path: str) -> Any:
+    """Resolves ``items_path`` and flattens nested array fan-outs (e.g. ``Json.data[].items[]``)."""
+    resolved = resolve_dot_path(obj, path)
+    if "[]" in (path or "") and isinstance(resolved, list):
+        if any(isinstance(x, list) or x is None for x in resolved):
+            return _flatten_nested_lists(resolved)
+    return resolved
 
 
 def resolve_dot_path(obj: Any, path: str) -> Any:
@@ -166,7 +259,7 @@ def project_by_paths(
         p = str(raw or "").strip()
         if not p:
             continue
-        arr_idx = p.find("[]")
+        arr_idx = p.rfind("[]")
         if arr_idx >= 0:
             prefix = p[:arr_idx]
             rest = p[arr_idx + 2 :]
@@ -184,7 +277,7 @@ def project_by_paths(
             _set_nested(out, sp, _truncate_recursive(val, max_field_chars, max_items))
 
     for prefix, subpaths in array_groups.items():
-        arr = resolve_dot_path(data, prefix) if prefix else data
+        arr = resolve_items_path(data, prefix) if prefix else data
         if not isinstance(arr, list):
             continue
         sliced = arr[:max_items] if max_items > 0 else arr
@@ -314,11 +407,20 @@ def format_response(
             except Exception:
                 parsed = raw_body
 
+    raw_json_parse_fields = resp_format.get("json_parse_fields")
+    if not isinstance(raw_json_parse_fields, list):
+        raw_json_parse_fields = contract.get("json_parse_fields")
+    json_parse_fields = (
+        [str(x).strip() for x in raw_json_parse_fields if str(x).strip()]
+        if isinstance(raw_json_parse_fields, list)
+        else []
+    )
+
     req_mode = (format_mode or "auto").strip().lower()
     if req_mode == "auto":
         if resp_format.get("mode"):
             effective_mode = str(resp_format["mode"]).strip().lower()
-        elif resp_format.get("fields") or resp_projection:
+        elif resp_format.get("fields") or resp_projection or json_parse_fields:
             effective_mode = "projected"
         else:
             effective_mode = "raw"
@@ -332,6 +434,9 @@ def format_response(
             "truncated": False,
         }
 
+    if json_parse_fields:
+        parsed = expand_json_fields(parsed, json_parse_fields)
+
     if max_items_override is not None:
         max_items = max(0, int(max_items_override))
     else:
@@ -342,7 +447,7 @@ def format_response(
 
     if resp_format.get("fields") and isinstance(resp_format["fields"], dict):
         items_path = str(resp_format.get("items_path") or "").strip()
-        target = resolve_dot_path(parsed, items_path) if items_path else parsed
+        target = resolve_items_path(parsed, items_path) if items_path else parsed
         filt = resp_format.get("filter") if isinstance(resp_format.get("filter"), dict) else {}
         strip_fields = (
             resp_format.get("strip_html_fields")

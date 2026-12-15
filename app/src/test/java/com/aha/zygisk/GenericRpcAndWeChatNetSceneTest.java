@@ -508,4 +508,346 @@ public class GenericRpcAndWeChatNetSceneTest {
         assertTrue(rec.responseBody.contains("Deep Dive"));
         assertTrue(rec.responseBody.contains("9876"));
     }
+
+    // ---- WeChat 8.0.79 RunCgi (modelbase.l / o / a3 / d3) & Semantic toJSON() doubles ----
+
+    public static final class FakeWeChatSearchReqProto {
+        public String e = "old_keyword";
+        public int f = 0;
+        public int g = 3;
+        public String h = "device_ctx_8079";
+        public byte[] __initialProtobufBytes = new byte[]{1, 2, 3};
+        public boolean __includeUnKnownField = false;
+
+        public Object toJSON() throws Exception {
+            JSONObject obj = new JSONObject();
+            obj.put("Keyword", e != null ? e : "");
+            obj.put("Offset", f);
+            obj.put("Scene", g);
+            obj.put("DeviceCtx", h != null ? h : "");
+            return obj;
+        }
+
+        public byte[] toByteArray() {
+            return (e + "|" + f + "|" + g + "|" + h).getBytes(StandardCharsets.UTF_8);
+        }
+
+        public FakeWeChatSearchReqProto parseFrom(byte[] data) {
+            String s = new String(data, StandardCharsets.UTF_8);
+            String[] parts = s.split("\\|", -1);
+            if (parts.length >= 4) {
+                this.e = parts[0];
+                this.f = Integer.parseInt(parts[1]);
+                this.g = Integer.parseInt(parts[2]);
+                this.h = parts[3];
+            }
+            return this;
+        }
+    }
+
+    public static final class FakeWeChatSearchRespProto {
+        public int d = 0;
+        public int e = 20;
+        public String f = "";
+
+        public Object toJSON() throws Exception {
+            JSONObject obj = new JSONObject();
+            obj.put("UpdateCode", d);
+            obj.put("Offset", e);
+            obj.put("Json", f != null ? f : "");
+            return obj;
+        }
+    }
+
+    public static final class FakeRunCgiM {
+        public final Object a;
+        public final int b;
+
+        public FakeRunCgiM(Object proto, int cmdId) {
+            this.a = proto;
+            this.b = cmdId;
+        }
+
+        public int getCmdId() {
+            return b;
+        }
+    }
+
+    public static final class FakeRunCgiN {
+        public final Object a;
+        public final int b;
+
+        public FakeRunCgiN(Object proto, int cmdId) {
+            this.a = proto;
+            this.b = cmdId;
+        }
+
+        public int getCmdId() {
+            return b;
+        }
+    }
+
+    public static final class FakeRunCgiCommReqRespO {
+        public final FakeRunCgiM a;
+        public final FakeRunCgiN b;
+        public final String c;
+        public final int d;
+
+        public FakeRunCgiCommReqRespO(Object req, Object resp, String uri, int type, int reqCmdId, int respCmdId) {
+            this.a = new FakeRunCgiM(req, reqCmdId);
+            this.b = new FakeRunCgiN(resp, respCmdId);
+            this.c = uri;
+            this.d = type;
+        }
+
+        public String getUri() {
+            return c;
+        }
+
+        public int getType() {
+            return d;
+        }
+    }
+
+    public static final class FakeRunCgiBuilderL {
+        public Object a;
+        public Object b;
+        public String c;
+        public int d;
+        public int e;
+        public int f;
+
+        public FakeRunCgiCommReqRespO a() {
+            return new FakeRunCgiCommReqRespO(a, b, c, d, e, f);
+        }
+    }
+
+    public interface FakeRunCgiCallbackF3 {
+        int callback(int errType, int errCode, String errMsg, FakeRunCgiCommReqRespO rr, FakeRunCgiN1 scene);
+    }
+
+    public static abstract class FakeRunCgiN1 {
+        public abstract int getType();
+        public abstract FakeRunCgiCommReqRespO getReqResp();
+    }
+
+    public interface FakeRunCgiU0 {
+        void onSceneEnd(int errType, int errCode, String errMsg, FakeRunCgiN1 scene);
+    }
+
+    public static final class FakeParameterizedSearchScene extends FakeRunCgiN1 {
+        private final FakeRunCgiCommReqRespO rr;
+
+        public FakeParameterizedSearchScene(FakeRunCgiCommReqRespO rr) {
+            this.rr = rr;
+        }
+
+        @Override
+        public int getType() {
+            return rr.getType();
+        }
+
+        @Override
+        public FakeRunCgiCommReqRespO getReqResp() {
+            return rr;
+        }
+    }
+
+    public static final class FakeRunCgiD3 extends FakeRunCgiN1 {
+        public final FakeRunCgiCommReqRespO m;
+        public final java.util.concurrent.Executor n;
+        public final FakeRunCgiCallbackF3 o;
+
+        public FakeRunCgiD3(FakeRunCgiCommReqRespO rr, java.util.concurrent.Executor exec, FakeRunCgiCallbackF3 cb) {
+            this.m = rr;
+            this.n = exec;
+            this.o = cb;
+        }
+
+        @Override
+        public int getType() {
+            return m.getType();
+        }
+
+        @Override
+        public FakeRunCgiCommReqRespO getReqResp() {
+            return m;
+        }
+    }
+
+    public static final class FakeRunCgiA3 {
+        static volatile FakeRunCgiQueueS1 activeQueue;
+        static final AtomicInteger runCgiCalls = new AtomicInteger(0);
+
+        public static FakeRunCgiN1 d(FakeRunCgiCommReqRespO rr, FakeRunCgiCallbackF3 cb, boolean onCallbackThread) {
+            runCgiCalls.incrementAndGet();
+            FakeRunCgiD3 d3 = new FakeRunCgiD3(rr, Runnable::run, cb);
+            FakeRunCgiQueueS1 q = activeQueue;
+            if (q != null) {
+                q.h(d3, 0);
+            }
+            return d3;
+        }
+    }
+
+    public static final class FakeRunCgiQueueS1 implements FakeRunCgiU0 {
+        final Vector<FakeRunCgiN1> g = new Vector<>();
+        final Map<Integer, Set<FakeRunCgiU0>> i = new HashMap<>();
+        final AtomicInteger voidCancelCalls = new AtomicInteger(0);
+        final AtomicInteger booleanDoSceneCalls = new AtomicInteger(0);
+        volatile FakeWeChatSearchReqProto lastExecutedReq;
+
+        public void d(FakeRunCgiN1 scene) {
+            voidCancelCalls.incrementAndGet();
+        }
+
+        public boolean h(FakeRunCgiN1 scene, int delay) {
+            booleanDoSceneCalls.incrementAndGet();
+            if (scene instanceof FakeRunCgiD3) {
+                FakeRunCgiD3 d3 = (FakeRunCgiD3) scene;
+                FakeWeChatSearchReqProto req = (FakeWeChatSearchReqProto) d3.m.a.a;
+                FakeWeChatSearchRespProto resp = (FakeWeChatSearchRespProto) d3.m.b.a;
+                lastExecutedReq = req;
+                StringBuilder bigPayload = new StringBuilder("{\"data\":[{\"items\":[{\"title\":\"");
+                bigPayload.append(req.e).append("\",\"ctx\":\"").append(req.h).append("\",\"pad\":\"");
+                for (int k = 0; k < 6000; k++) {
+                    bigPayload.append('A');
+                }
+                bigPayload.append("\"}]}]}");
+                resp.e = req.f + 10;
+                resp.f = bigPayload.toString();
+                d3.o.callback(0, 0, "", d3.m, d3);
+            }
+            return true;
+        }
+
+        @Override
+        public void onSceneEnd(int errType, int errCode, String errMsg, FakeRunCgiN1 scene) {
+            Set<FakeRunCgiU0> snapshot = new HashSet<>();
+            synchronized (this.i) {
+                Set<FakeRunCgiU0> global = this.i.get(-1);
+                if (global != null) snapshot.addAll(global);
+            }
+            for (FakeRunCgiU0 l : snapshot) {
+                l.onSceneEnd(errType, errCode, errMsg, scene);
+            }
+        }
+    }
+
+    @Test
+    public void observesBlueprintWithSemanticToJsonAndExecutesViaRunCgiWithoutCallingVoidCancel() throws Exception {
+        List<CaptureRecord> captured = new CopyOnWriteArrayList<>();
+        CaptureSink memSink = new CaptureSink() {
+            @Override
+            public boolean offer(CaptureRecord record) {
+                captured.add(record);
+                return true;
+            }
+
+            @Override
+            public void flush(long timeoutMs) {}
+
+            @Override
+            public void close() {}
+        };
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(),
+                new PreciseRedundancySampler(),
+                null,
+                CaptureRecordProcessor.PASSTHROUGH,
+                memSink
+        );
+
+        WeChatNetSceneAdapter adapter = new WeChatNetSceneAdapter(true);
+        List<RpcQueueAdapter> adapterList = Collections.singletonList(adapter);
+        GenericRpcSceneProbe probe = new GenericRpcSceneProbe(adapterList);
+        RpcProtocolExecutor executor = new RpcProtocolExecutor(adapterList);
+        HostClientRegistry registry = new HostClientRegistry();
+
+        FakeRunCgiQueueS1 queue = new FakeRunCgiQueueS1();
+        probe.addRootProvider(ctx -> Collections.singletonList(
+                new ObjectGraphScanner.NamedRoot("fake-runcgi-s1", queue)));
+
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.tencent.mm", "com.tencent.mm");
+        NetworkProbe.AttachResult attach = probe.scanAndAttach(ctx, pipeline, registry);
+        assertEquals(1, attach.newlyAttachedClients);
+
+        // 1. Observe a completed parameterized scene (no no-arg ctor!) with large > 6KB Json field
+        FakeWeChatSearchReqProto obsReq = new FakeWeChatSearchReqProto();
+        obsReq.e = "initial_query";
+        obsReq.f = 0;
+        obsReq.g = 3;
+        obsReq.h = "preserved_device_ctx_8079";
+        FakeWeChatSearchRespProto obsResp = new FakeWeChatSearchRespProto();
+        StringBuilder largeObsJson = new StringBuilder("{\"items\":[\"");
+        for (int i = 0; i < 6500; i++) largeObsJson.append('Z');
+        largeObsJson.append("\"]}");
+        obsResp.f = largeObsJson.toString();
+
+        FakeRunCgiCommReqRespO obsRr = new FakeRunCgiCommReqRespO(
+                obsReq, obsResp, "/cgi-bin/micromsg-bin/mmwebsearch", 719, 0, 0);
+        queue.onSceneEnd(0, 0, "", new FakeParameterizedSearchScene(obsRr));
+
+        assertEquals(1, captured.size());
+        CaptureRecord rec = captured.get(0);
+        assertEquals(FakeWeChatSearchReqProto.class.getName(), rec.requestHeaders.get("X-Rpc-Req-Class"));
+        assertEquals(FakeWeChatSearchRespProto.class.getName(), rec.requestHeaders.get("X-Rpc-Resp-Class"));
+        JSONObject reqJson = new JSONObject(rec.requestBody);
+        assertEquals("initial_query", reqJson.getString("Keyword"));
+        assertFalse(reqJson.has("__initialProtobufBytes"));
+        JSONObject respJson = new JSONObject(rec.responseBody);
+        assertTrue("Large Json string > 6KB must not be truncated at 4096",
+                respJson.getString("Json").length() > 6500);
+        assertEquals(1, adapter.getBlueprintCount());
+
+        // Verify read-only rpc_schema returns inferred semantic field names
+        JSONObject schema = adapter.describeRpcSchema("/cgi-bin/micromsg-bin/mmwebsearch", 719);
+        assertTrue(schema != null && schema.toString().contains("Keyword"));
+
+        // 2. Execute read-only RPC using semantic field overrides + template baseline preservation!
+        FakeRunCgiA3.activeQueue = queue;
+        FakeRunCgiA3.runCgiCalls.set(0);
+        ProtocolRequest execReq = ProtocolRequest.builder()
+                .preferredClient(HostClientRegistry.ClientType.RPC_QUEUE)
+                .apiName("/cgi-bin/micromsg-bin/mmwebsearch")
+                .header("X-Rpc-Type", "719")
+                .header("X-Rpc-Builder-Class", FakeRunCgiBuilderL.class.getName())
+                .header("X-Rpc-RunCgi-Class", FakeRunCgiA3.class.getName())
+                .body("{\"Keyword\":\"AI芯片\",\"Offset\":20}")
+                .timeoutMs(3000)
+                .build();
+        ProtocolResponse execResp = executor.execute(execReq, registry, ctx);
+        assertTrue("Expected success but got: " + execResp.error, execResp.success);
+        assertEquals(1, FakeRunCgiA3.runCgiCalls.get());
+        assertEquals(0, queue.voidCancelCalls.get());
+        assertEquals(1, queue.booleanDoSceneCalls.get());
+        assertEquals("AI芯片", queue.lastExecutedReq.e);
+        assertEquals(20, queue.lastExecutedReq.f);
+        assertEquals("preserved_device_ctx_8079", queue.lastExecutedReq.h);
+        JSONObject outBody = new JSONObject(execResp.body);
+        assertEquals(30, outBody.getInt("Offset"));
+        assertTrue(outBody.getString("Json").contains("AI芯片"));
+        assertTrue(outBody.getString("Json").length() > 6000);
+
+        // 3. Hard safety guardrail blocks message/like/comment/pay/follow operations
+        for (String blockedUri : new String[]{
+                "/cgi-bin/micromsg-bin/newsendmsg",
+                "/cgi-bin/micromsg-bin/mmsnscomment",
+                "/cgi-bin/micromsg-bin/thumbup",
+                "/cgi-bin/micromsg-bin/tenpay",
+                "/cgi-bin/micromsg-bin/followbiz"
+        }) {
+            ProtocolResponse blocked = executor.execute(
+                    ProtocolRequest.builder()
+                            .preferredClient(HostClientRegistry.ClientType.RPC_QUEUE)
+                            .apiName(blockedUri)
+                            .build(),
+                    registry,
+                    ctx
+            );
+            assertFalse("Must block " + blockedUri, blocked.success);
+            assertTrue(blocked.error.startsWith("blocked-unsafe-rpc:"));
+        }
+    }
 }

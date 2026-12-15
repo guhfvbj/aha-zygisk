@@ -5,6 +5,9 @@ import com.aha.zygisk.bridge.ProtocolResponse;
 import com.aha.zygisk.runtime.AppRuntimeContext;
 import com.aha.zygisk.runtime.ObjectGraphScanner;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.util.Collections;
 import java.util.List;
 
@@ -66,6 +69,28 @@ public interface RpcQueueAdapter {
     );
 
     /**
+     * Returns the number of cached CGI blueprints observed by this adapter.
+     */
+    default int getBlueprintCount() {
+        return 0;
+    }
+
+    /**
+     * Returns a read-only JSON array describing observed CGI blueprints for diagnostics.
+     */
+    default JSONArray exportRpcCatalog() {
+        return new JSONArray();
+    }
+
+    /**
+     * Returns a read-only JSON schema object describing inferred semantic request fields for a
+     * non-unsafe observed CGI, or {@code null} if unknown.
+     */
+    default JSONObject describeRpcSchema(String uri, int sceneType) {
+        return null;
+    }
+
+    /**
      * Callback sink for completed RPC exchanges.
      */
     @FunctionalInterface
@@ -82,6 +107,8 @@ public interface RpcQueueAdapter {
         public final int sceneType;
         public final String uri;
         public final String sceneClass;
+        public final String reqProtoClass;
+        public final String respProtoClass;
         public final int errType;
         public final int errCode;
         public final String errMsg;
@@ -95,6 +122,8 @@ public interface RpcQueueAdapter {
             this.sceneType = b.sceneType;
             this.uri = b.uri != null ? b.uri : "";
             this.sceneClass = b.sceneClass != null ? b.sceneClass : "";
+            this.reqProtoClass = b.reqProtoClass != null ? b.reqProtoClass : "";
+            this.respProtoClass = b.respProtoClass != null ? b.respProtoClass : "";
             this.errType = b.errType;
             this.errCode = b.errCode;
             this.errMsg = b.errMsg != null ? b.errMsg : "";
@@ -113,6 +142,8 @@ public interface RpcQueueAdapter {
             private int sceneType = 0;
             private String uri = "";
             private String sceneClass = "";
+            private String reqProtoClass = "";
+            private String respProtoClass = "";
             private int errType = 0;
             private int errCode = 0;
             private String errMsg = "";
@@ -125,6 +156,8 @@ public interface RpcQueueAdapter {
             public Builder sceneType(int v) { this.sceneType = v; return this; }
             public Builder uri(String v) { this.uri = v; return this; }
             public Builder sceneClass(String v) { this.sceneClass = v; return this; }
+            public Builder reqProtoClass(String v) { this.reqProtoClass = v; return this; }
+            public Builder respProtoClass(String v) { this.respProtoClass = v; return this; }
             public Builder errType(int v) { this.errType = v; return this; }
             public Builder errCode(int v) { this.errCode = v; return this; }
             public Builder errMsg(String v) { this.errMsg = v; return this; }

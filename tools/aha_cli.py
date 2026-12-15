@@ -13,6 +13,7 @@ import atexit
 import base64
 import collections
 import concurrent.futures
+import contextlib
 import gzip
 import http.client
 import json
@@ -414,6 +415,142 @@ def find_bridge_endpoint(
     return endpoints[0]
 
 
+_NEVER_AUTO_STOP_PACKAGES = frozenset({
+    "com.tencent.mm",
+})
+_DEFAULT_CGROUP_ROOTS = ("/sys/fs/cgroup", "/proc/1/root/sys/fs/cgroup")
+
+
+def _is_rpc_protocol_request(proto_req: Dict[str, Any]) -> bool:
+    if not isinstance(proto_req, dict):
+        return False
+    if str(proto_req.get("preferred_client") or "").strip().upper() == "RPC_QUEUE":
+        return True
+    return str(proto_req.get("url") or "").strip().lower().startswith("rpc://")
+
+
+def _pid_matches_package(pid: int, pkg: str, proc_root: Path) -> bool:
+    if not pkg:
+        return True
+    try:
+        raw = (proc_root / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    argv0 = raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+    return argv0 == pkg or argv0.startswith(pkg + ":")
+
+
+def _find_frozen_cgroup_files(
+    pid: int,
+    pkg: str = "",
+    proc_root: Optional[Path] = None,
+    cgroup_roots: Optional[Sequence[str]] = None,
+) -> List[Path]:
+    if pid <= 0 or os.environ.get("AHA_DISABLE_CGROUP_UNFREEZE") == "1":
+        return []
+    p_root = proc_root or Path(os.environ.get("AHA_PROC_ROOT", "/proc"))
+    if not _pid_matches_package(pid, pkg, p_root):
+        return []
+    cg_file = p_root / str(pid) / "cgroup"
+    try:
+        cg_text = cg_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    rel_path = ""
+    for line in cg_text.splitlines():
+        if line.startswith("0::"):
+            rel_path = line[3:].strip()
+            break
+    if not rel_path or rel_path == "/":
+        return []
+    rel_clean = rel_path.lstrip("/")
+    if not rel_clean or ".." in Path(rel_clean).parts:
+        return []
+
+    roots = list(cgroup_roots) if cgroup_roots is not None else list(_DEFAULT_CGROUP_ROOTS)
+    env_cg_root = os.environ.get("AHA_CGROUP_ROOT", "").strip()
+    if env_cg_root and env_cg_root not in roots:
+        roots.insert(0, env_cg_root)
+
+    frozen_files: List[Path] = []
+    seen = set()
+    for raw_root in roots:
+        cg_root = Path(raw_root)
+        if not cg_root.is_dir():
+            continue
+        cur = cg_root / rel_clean
+        if not cur.is_dir():
+            continue
+        # Walk up from leaf cgroup strictly below cg_root (never touch root cgroup)
+        depth = 0
+        while cur != cg_root and depth < 6:
+            freeze_path = cur / "cgroup.freeze"
+            key = str(freeze_path)
+            if key not in seen and freeze_path.is_file():
+                try:
+                    val = freeze_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if val == "1":
+                        seen.add(key)
+                        frozen_files.append(freeze_path)
+                except OSError:
+                    pass
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+            depth += 1
+        if frozen_files:
+            break
+    return frozen_files
+
+
+@contextlib.contextmanager
+def _temporary_unfreeze_pid(
+    pid: int,
+    pkg: str = "",
+    proc_root: Optional[Path] = None,
+    cgroup_roots: Optional[Sequence[str]] = None,
+):
+    """Temporarily thaws a cgroup-v2 frozen Android process (cgroup.freeze=1 -> 0) for the
+    duration of a single bridge RPC call and strictly restores cgroup.freeze=1 afterwards.
+    Completely fail-open on non-root environments or missing cgroupfs."""
+    frozen_files = _find_frozen_cgroup_files(pid, pkg=pkg, proc_root=proc_root, cgroup_roots=cgroup_roots)
+    unfrozen: List[Path] = []
+    if frozen_files:
+        # Unfreeze parent cgroups first so child cgroup actually unfreezes
+        for fpath in reversed(frozen_files):
+            try:
+                fpath.write_text("0\n", encoding="utf-8")
+                unfrozen.append(fpath)
+            except OSError:
+                continue
+        if unfrozen:
+            # Brief poll for cgroup.events frozen=0 (max 120ms) so host threads resume before recv()
+            leaf_events = frozen_files[0].parent / "cgroup.events"
+            if leaf_events.is_file():
+                deadline = time.monotonic() + 0.12
+                while time.monotonic() < deadline:
+                    try:
+                        ev = leaf_events.read_text(encoding="utf-8", errors="replace")
+                        if "frozen 0" in ev:
+                            break
+                    except OSError:
+                        break
+                    time.sleep(0.01)
+            else:
+                time.sleep(0.02)
+    try:
+        yield bool(unfrozen)
+    finally:
+        for fpath in reversed(unfrozen):
+            try:
+                fpath.write_text("1\n", encoding="utf-8")
+            except OSError:
+                pass
+
+
 def send_bridge_rpc(
     endpoint: Dict[str, Any],
     action: str,
@@ -428,18 +565,25 @@ def send_bridge_rpc(
         req_obj.update(payload)
     line = (json.dumps(req_obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
+    ep_pid = int(endpoint.get("pid") or 0)
+    ep_pkg = str(endpoint.get("package") or "").strip()
+    if not ep_pkg:
+        proc_str = str(endpoint.get("process") or "").strip()
+        ep_pkg = proc_str.split(":", 1)[0] if proc_str else ""
+
     conn_timeout = connect_timeout_s if connect_timeout_s is not None else min(1.5, timeout_s)
-    with socket.create_connection(("127.0.0.1", port), timeout=conn_timeout) as sock:
-        sock.settimeout(timeout_s)
-        sock.sendall(line)
-        chunks: List[bytes] = []
-        while True:
-            buf = sock.recv(8192)
-            if not buf:
-                break
-            chunks.append(buf)
-            if b"\n" in buf:
-                break
+    with _temporary_unfreeze_pid(ep_pid, pkg=ep_pkg):
+        with socket.create_connection(("127.0.0.1", port), timeout=conn_timeout) as sock:
+            sock.settimeout(timeout_s)
+            sock.sendall(line)
+            chunks: List[bytes] = []
+            while True:
+                buf = sock.recv(8192)
+                if not buf:
+                    break
+                chunks.append(buf)
+                if b"\n" in buf:
+                    break
     raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
     if not raw:
         raise RuntimeError("Empty response from HostBridgeServer")
@@ -485,6 +629,7 @@ def _ping_single_bridge_endpoint(
                 "jsse_early_body_skips": int(resp.get("jsse_early_body_skips", 0) or 0),
                 "probe_summaries": resp.get("probe_summaries", {}) if isinstance(resp.get("probe_summaries"), dict) else {},
                 "scan_passes": int(resp.get("scan_passes", 0) or 0),
+                "rpc_blueprints": int(resp.get("rpc_blueprints", 0) or 0),
                 "endpoint_file": ep.get("endpoint_file", ""),
             }
         return {
@@ -572,6 +717,46 @@ def rescan_bridge(
 
     any_ok = any(bool(r.get("ok")) for r in results)
     return {"ok": any_ok, "package": pkg, "processes": results}
+
+
+def get_rpc_catalog(
+    pkg: str,
+    cfg: Optional[Dict[str, str]] = None,
+    read_only_only: bool = False,
+    timeout_s: float = 4.0,
+    target_process: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Queries cached read-only RPC CgiBlueprints from the live HostBridgeServer."""
+    ep = find_bridge_endpoint(pkg, cfg, target_process=target_process)
+    if not ep:
+        return {"ok": False, "package": pkg, "error": "no_endpoint_file"}
+    try:
+        return send_bridge_rpc(ep, "rpc_catalog", {"read_only_only": bool(read_only_only)}, timeout_s=timeout_s)
+    except Exception as exc:
+        return {"ok": False, "package": pkg, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def get_rpc_schema(
+    pkg: str,
+    uri: str = "",
+    scene_type: int = 0,
+    cfg: Optional[Dict[str, str]] = None,
+    timeout_s: float = 4.0,
+    target_process: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Queries inferred semantic request field schema for a non-unsafe observed RPC CGI."""
+    ep = find_bridge_endpoint(pkg, cfg, target_process=target_process)
+    if not ep:
+        return {"ok": False, "package": pkg, "error": "no_endpoint_file"}
+    payload: Dict[str, Any] = {}
+    if uri:
+        payload["uri"] = uri
+    if scene_type > 0:
+        payload["scene_type"] = int(scene_type)
+    try:
+        return send_bridge_rpc(ep, "rpc_schema", payload, timeout_s=timeout_s)
+    except Exception as exc:
+        return {"ok": False, "package": pkg, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _broadcast_bridge_rpc(
@@ -1764,6 +1949,9 @@ def _validate_and_build_call(
     if isinstance(contract.get("default_headers"), dict):
         for hk, hv in contract["default_headers"].items():
             headers[str(hk)] = str(hv)
+    if isinstance(contract.get("headers"), dict):
+        for hk, hv in contract["headers"].items():
+            headers[str(hk)] = str(hv)
     if isinstance(contract.get("default_query"), dict):
         for qk, qv in contract["default_query"].items():
             query_params[str(qk)] = str(qv)
@@ -1780,13 +1968,20 @@ def _validate_and_build_call(
 
     final_url = _PATH_PARAM_RE.sub(_replace_path_param, raw_url)
 
+    explicit_client = str(contract.get("preferred_client") or "").strip().upper()
+    is_rpc_stack = (
+        stack in ("rpc", "wechat-netscene")
+        or final_url.lower().startswith("rpc://")
+        or explicit_client == "RPC_QUEUE"
+    )
+
     for pname, val in effective.items():
         if pname in used_in_path:
             continue
         pspec = props.get(pname) if isinstance(props.get(pname), dict) else {}
         loc = str(pspec.get("in") or "").lower()
         if not loc:
-            loc = "body" if method in ("POST", "PUT", "PATCH", "MTOP") else "query"
+            loc = "body" if (method in ("POST", "PUT", "PATCH", "MTOP", "RPC") or is_rpc_stack) else "query"
         if loc == "path":
             final_url = final_url.replace("{" + pname + "}", urllib.parse.quote(str(val), safe=""))
         elif loc == "header":
@@ -1804,9 +1999,11 @@ def _validate_and_build_call(
         else:
             body_str = json.dumps(body_fields, ensure_ascii=False)
 
-    if stack == "mtop":
+    if explicit_client in ("OKHTTP", "MTOP", "RPC_QUEUE", "RETROFIT", "TTNET", "CUSTOM"):
+        preferred_client = explicit_client
+    elif stack == "mtop":
         preferred_client = "MTOP"
-    elif stack in ("rpc", "wechat-netscene"):
+    elif is_rpc_stack:
         preferred_client = "RPC_QUEUE"
     else:
         preferred_client = "OKHTTP"
@@ -1819,16 +2016,17 @@ def _validate_and_build_call(
             api_name = segs[0]
         if len(segs) >= 2:
             api_version = segs[1]
-    elif stack in ("rpc", "wechat-netscene") and not api_name:
+    elif is_rpc_stack and not api_name:
         parsed = urllib.parse.urlparse(final_url)
         if parsed.path:
             api_name = parsed.path
 
     allow_unsafe_rpc = bool(effective.get("allow_unsafe_rpc", contract.get("allow_unsafe_rpc", False)))
+    client_tag = str(contract.get("client_tag") or ("wechat-netscene" if stack == "wechat-netscene" else ""))
 
     req_out: Dict[str, Any] = {
         "preferred_client": preferred_client,
-        "client_tag": str(contract.get("client_tag") or ""),
+        "client_tag": client_tag,
         "method": method,
         "url": final_url,
         "headers": headers,
@@ -1924,8 +2122,12 @@ def _resolve_auth_spec(tool_entry: Dict[str, Any]) -> Dict[str, Any]:
     else:
         auth_query_params = []
 
+    pkg = str(tool_entry.get("package_name") or "").strip()
     stop_after = merged.get("stop_after_headless")
-    stop_after_headless = True if stop_after is None else bool(stop_after)
+    if pkg in _NEVER_AUTO_STOP_PACKAGES:
+        stop_after_headless = False
+    else:
+        stop_after_headless = True if stop_after is None else bool(stop_after)
 
     return {
         "tier": tier,
@@ -2550,6 +2752,13 @@ def _resolve_pagination_spec(
     default_conc = int((transport_spec or {}).get("max_concurrency") or 6)
     max_conc = max(1, min(12, int(raw.get("max_concurrency") or default_conc)))
 
+    raw_json_parse_fields = rf.get("json_parse_fields") if isinstance(rf.get("json_parse_fields"), list) else contract.get("json_parse_fields")
+    json_parse_fields = (
+        [str(x).strip() for x in raw_json_parse_fields if str(x).strip()]
+        if isinstance(raw_json_parse_fields, list)
+        else []
+    )
+
     return {
         "strategy": strategy,
         "page_param": page_param,
@@ -2559,6 +2768,7 @@ def _resolve_pagination_spec(
         "limit_param": limit_param,
         "page_size": page_size,
         "items_path": items_path,
+        "json_parse_fields": json_parse_fields,
         "item_filter": item_filter,
         "dedup_key": dedup_key,
         "max_concurrency": max_conc,
@@ -2576,8 +2786,11 @@ def _extract_page_items(body_text: str, pag_spec: Dict[str, Any]) -> Tuple[List[
         parsed = json.loads(body_text)
     except Exception:
         return [], None
+    json_parse_fields = pag_spec.get("json_parse_fields") or []
+    if json_parse_fields:
+        parsed = response_formatter.expand_json_fields(parsed, json_parse_fields)
     items_path = pag_spec.get("items_path", "")
-    raw_items = response_formatter.resolve_dot_path(parsed, items_path) if items_path else parsed
+    raw_items = response_formatter.resolve_items_path(parsed, items_path) if items_path else parsed
     if not isinstance(raw_items, list):
         return [], parsed
     filt = pag_spec.get("item_filter") or {}
@@ -2623,6 +2836,25 @@ def _build_merged_synthetic_payload(
     if not items_path:
         return merged_items
     base: Dict[str, Any] = dict(first_parsed) if isinstance(first_parsed, dict) else {}
+    parts = [p for p in items_path.split(".") if p]
+    if any(p.endswith("[]") for p in parts[:-1]):
+        cur: Any = base
+        for p in parts[:-1]:
+            is_arr = p.endswith("[]")
+            key = p[:-2] if is_arr else p
+            if is_arr:
+                holder: Dict[str, Any] = {}
+                cur[key] = [holder]
+                cur = holder
+            else:
+                nxt = cur.get(key)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[key] = nxt
+                cur = nxt
+        last_key = parts[-1][:-2] if parts[-1].endswith("[]") else parts[-1]
+        cur[last_key] = merged_items
+        return base
     response_formatter.set_nested(base, items_path, merged_items)
     return base
 
@@ -2896,8 +3128,10 @@ def _call_tool_multipage(
         return items, parsed, new_count, ok_http
 
     try:
+        is_rpc_req = _is_rpc_protocol_request(sample_proto)
         use_bridge_only = (
-            norm_mode in ("bridge", "headless")
+            is_rpc_req
+            or norm_mode in ("bridge", "headless")
             or (norm_mode == "auto" and tier == "bridge_required")
         )
         if use_bridge_only:
@@ -3186,7 +3420,7 @@ def _call_tool_multipage(
                 if stop_after_wave:
                     break
     finally:
-        if headless_woken and auth_spec["stop_after_headless"] and not keep_alive:
+        if headless_woken and auth_spec["stop_after_headless"] and not keep_alive and pkg not in _NEVER_AUTO_STOP_PACKAGES:
             try:
                 sres = stop_headless(pkg, cfg=conf)
                 headless_stopped = bool(sres.get("ok"))
@@ -3376,7 +3610,7 @@ def call_tool(
                 return h_resp, ("headless_wake_bridge" if woken_now else "host_bridge"), ""
             return None, "", f"bridge_after_wake_failed: {h_err}"
         finally:
-            if headless_woken and auth_spec["stop_after_headless"] and not keep_alive:
+            if headless_woken and auth_spec["stop_after_headless"] and not keep_alive and pkg not in _NEVER_AUTO_STOP_PACKAGES:
                 try:
                     sres = stop_headless(pkg, cfg=conf)
                     headless_stopped = bool(sres.get("ok"))
@@ -3384,6 +3618,10 @@ def call_tool(
                     headless_stopped = False
 
     norm_mode = (mode or "auto").strip().lower()
+    is_rpc_req = _is_rpc_protocol_request(proto_req)
+    if is_rpc_req and norm_mode in ("snapshot", "replay"):
+        norm_mode = "bridge"
+
     if norm_mode in ("snapshot", "replay"):
         _sp, snap = load_auth_snapshot(pkg, conf)
         snap_headers, _ = _select_snapshot_headers(snap, target_host, sub_app_id=sub_app_id)
@@ -3443,8 +3681,8 @@ def call_tool(
     else:
         # mode == "auto": Snapshot-First -> Optional Refresh Tool -> Live Bridge / Zero-UI Headless Wake
         tier = auth_spec["tier"]
-        if tier == "bridge_required" or proto_req.get("preferred_client") == "RPC_QUEUE":
-            escalation_reason = "tier_bridge_required"
+        if tier == "bridge_required" or is_rpc_req:
+            escalation_reason = "rpc_requires_live_bridge" if is_rpc_req else "tier_bridge_required"
             raw_resp, execution_mode, bridge_error = _run_bridge_or_headless()
             if raw_resp is None:
                 return {
@@ -4935,6 +5173,17 @@ def build_parser() -> argparse.ArgumentParser:
     lg = sub.add_parser("logs", help="Fetch AhaRuntime logcat and diagnostics")
     lg.add_argument("--lines", type=int, default=120)
 
+    rcat = sub.add_parser("rpc-catalog", help="List observed RPC CGI blueprints from a live process bridge")
+    rcat.add_argument("package")
+    rcat.add_argument("--read-only", action="store_true", help="Exclude unsafe write CGIs from output")
+    rcat.add_argument("--process", default=None, help="Optional target process name or pattern")
+
+    rsch = sub.add_parser("rpc-schema", help="Inspect inferred semantic request fields for an observed read-only RPC CGI")
+    rsch.add_argument("package")
+    rsch.add_argument("--uri", default="", help="Observed CGI URI (e.g. /cgi-bin/micromsg-bin/mmwebsearch)")
+    rsch.add_argument("--scene-type", type=int, default=0, help="Optional numeric NetScene type ID")
+    rsch.add_argument("--process", default=None, help="Optional target process name or pattern")
+
     return p
 
 
@@ -5297,6 +5546,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.cmd == "logs":
             res = run_webui(["logs", str(args.lines)], cfg)
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "rpc-catalog":
+            res = get_rpc_catalog(
+                args.package,
+                cfg=cfg,
+                read_only_only=args.read_only,
+                target_process=args.process,
+            )
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "rpc-schema":
+            res = get_rpc_schema(
+                args.package,
+                uri=args.uri,
+                scene_type=args.scene_type,
+                cfg=cfg,
+                target_process=args.process,
+            )
             _print_result(res, args.json)
             return 0 if res.get("ok") else 1
 

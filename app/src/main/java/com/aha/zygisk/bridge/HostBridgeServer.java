@@ -8,6 +8,7 @@ import com.aha.zygisk.capture.CapturePolicyRegistry;
 import com.aha.zygisk.capture.CapturedEndpointIndex;
 import com.aha.zygisk.capture.SettledEndpointRegistry;
 import com.aha.zygisk.probe.JsseTlsNetworkProbe;
+import com.aha.zygisk.probe.rpc.RpcQueueAdapter;
 import com.aha.zygisk.runtime.AppRuntimeContext;
 import com.aha.zygisk.runtime.RuntimeLogger;
 
@@ -371,6 +372,10 @@ public final class HostBridgeServer {
                 return handleLockCapturedEndpoint(req.optString("endpoint_key", ""));
             case "auth_snapshot":
                 return handleAuthSnapshot();
+            case "rpc_catalog":
+                return handleRpcCatalog(req.optBoolean("read_only_only", false));
+            case "rpc_schema":
+                return handleRpcSchema(req.optString("uri", ""), req.optInt("scene_type", 0));
             case "execute":
                 return handleExecute(req.optJSONObject("request"));
             default:
@@ -405,6 +410,7 @@ public final class HostBridgeServer {
             out.put("policy_allow_binary_count", policyRegistry != null ? policyRegistry.getAllowBinaryRuleCount() : 0);
             out.put("policy_skipped", policyRegistry != null ? policyRegistry.getSuppressedCount() : 0L);
             out.put("auth_hosts", authVault != null ? authVault.getHostCount() : 0);
+            out.put("rpc_blueprints", countRpcBlueprints());
             JsseTlsNetworkProbe jsse = JsseTlsNetworkProbe.getInstance();
             out.put("jsse_passthrough", jsse.shouldBypassNewSocket());
             out.put("jsse_early_body_skips", jsse.getTotalEarlyBodySkips());
@@ -517,6 +523,86 @@ public final class HostBridgeServer {
         } catch (Throwable ignored) {
         }
         return out;
+    }
+
+    private int countRpcBlueprints() {
+        if (executor == null || executor.getRpcExecutor() == null) {
+            return 0;
+        }
+        int total = 0;
+        for (RpcQueueAdapter adapter : executor.getRpcExecutor().getAdapters()) {
+            try {
+                total += Math.max(0, adapter.getBlueprintCount());
+            } catch (Throwable ignored) {
+            }
+        }
+        return total;
+    }
+
+    private JSONObject handleRpcCatalog(boolean readOnlyOnly) {
+        JSONObject out = new JSONObject();
+        JSONArray blueprints = new JSONArray();
+        int readOnlyCount = 0;
+        try {
+            if (executor != null && executor.getRpcExecutor() != null) {
+                for (RpcQueueAdapter adapter : executor.getRpcExecutor().getAdapters()) {
+                    JSONArray part = adapter.exportRpcCatalog();
+                    if (part == null) continue;
+                    for (int i = 0; i < part.length(); i++) {
+                        JSONObject item = part.optJSONObject(i);
+                        if (item == null) continue;
+                        boolean unsafe = item.optBoolean("unsafe", false);
+                        if (!unsafe) {
+                            readOnlyCount++;
+                        }
+                        if (readOnlyOnly && unsafe) {
+                            continue;
+                        }
+                        blueprints.put(item);
+                    }
+                }
+            }
+            out.put("ok", true);
+            out.put("package", packageName);
+            out.put("process", processName);
+            out.put("pid", resolvePid());
+            out.put("count", blueprints.length());
+            out.put("read_only_count", readOnlyCount);
+            out.put("blueprints", blueprints);
+        } catch (Throwable t) {
+            return errorJson("rpc-catalog-error:" + t.getClass().getSimpleName());
+        }
+        return out;
+    }
+
+    private JSONObject handleRpcSchema(String uri, int sceneType) {
+        String trimmedUri = uri != null ? uri.trim() : "";
+        if (trimmedUri.isEmpty() && sceneType <= 0) {
+            return errorJson("missing-uri-or-scene-type");
+        }
+        if (executor == null || executor.getRpcExecutor() == null) {
+            return errorJson("rpc-executor-unavailable");
+        }
+        for (RpcQueueAdapter adapter : executor.getRpcExecutor().getAdapters()) {
+            try {
+                JSONObject schema = adapter.describeRpcSchema(trimmedUri, sceneType);
+                if (schema == null) {
+                    continue;
+                }
+                if (schema.optBoolean("blocked", false)) {
+                    return errorJson(schema.optString("error", "blocked-unsafe-rpc:" + trimmedUri));
+                }
+                JSONObject out = new JSONObject();
+                out.put("ok", true);
+                out.put("package", packageName);
+                out.put("process", processName);
+                out.put("pid", resolvePid());
+                out.put("schema", schema);
+                return out;
+            } catch (Throwable ignored) {
+            }
+        }
+        return errorJson("rpc-blueprint-not-found:" + (!trimmedUri.isEmpty() ? trimmedUri : ("type=" + sceneType)));
     }
 
     private JSONObject handleReloadSettled() {

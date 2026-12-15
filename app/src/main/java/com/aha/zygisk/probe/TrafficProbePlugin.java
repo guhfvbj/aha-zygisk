@@ -1071,16 +1071,21 @@ public final class TrafficProbePlugin implements HostPlugin {
                     int newlyAttached = runProbesOnce(ctx);
                     if (newlyAttached > 0) {
                         logScanSummary("appbrand-resume", ctx, newlyAttached);
-                        return;
                     }
-                    // Cold-launching MiniApps often initialize AppBrandService ~1-2s after Activity resume.
-                    try {
-                        Thread.sleep(1500L);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                    if (!detached.get() && currentContext != null) {
+                    // Cold-launching MiniApps often initialize AppBrandService ~1-3s after Activity resume
+                    // (and sometimes replace a pre-warmed null interceptor later), so always run a
+                    // bounded follow-up pass.
+                    long[] followUpDelays = {1500L, 3000L};
+                    for (long delay : followUpDelays) {
+                        try {
+                            Thread.sleep(delay);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                        if (detached.get() || currentContext == null) {
+                            return;
+                        }
                         int followUp = runProbesOnce(currentContext);
                         if (followUp > 0 || appBrandTriggeredScans.get() == 1) {
                             logScanSummary("appbrand-resume-followup", currentContext, followUp);

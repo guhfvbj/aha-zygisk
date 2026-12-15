@@ -359,6 +359,8 @@ public final class HostBridgeServer {
                 return handlePing();
             case "rescan":
                 return handleRescan();
+            case "logs":
+                return handleLogs(req.optInt("limit", 80));
             case "reload_settled":
                 return handleReloadSettled();
             case "reload_policy":
@@ -437,6 +439,20 @@ public final class HostBridgeServer {
             out.put("sub_app_ids", new JSONArray(getActiveSubAppIds()));
             out.put("clients", buildClientsJson());
             out.put("probe_summaries", buildProbeSummariesJson());
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private JSONObject handleLogs(int limit) {
+        int capped = Math.max(1, Math.min(limit <= 0 ? 80 : limit, 512));
+        JSONObject out = new JSONObject();
+        try {
+            out.put("ok", true);
+            out.put("package", packageName);
+            out.put("process", processName);
+            out.put("pid", resolvePid());
+            out.put("lines", new JSONArray(RuntimeLogger.snapshotTail(capped)));
         } catch (Throwable ignored) {
         }
         return out;

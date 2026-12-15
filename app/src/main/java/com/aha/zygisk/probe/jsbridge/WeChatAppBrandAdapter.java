@@ -330,6 +330,7 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
                         if (val != null && seen.add(val)) {
                             roots.add(new ObjectGraphScanner.NamedRoot(
                                     "appbrand-static:" + cls.getSimpleName() + "." + f.getName(), val));
+                            promoteRuntimesFromContainer(val, roots, seen);
                         }
                     }
                 } catch (Throwable ignored) {
@@ -435,6 +436,41 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
                 // Promote direct AppBrandComponent / AppBrandService children of AppBrandRuntime
                 // to depth-0 roots (e.g. AppBrandRuntime.q -> AppBrandService z9 extending jsapi/m)
                 // so they are always attached even under tight BFS node budgets.
+                extractDirectComponentChildren(rt, roots, seen);
+            }
+        }
+    }
+
+    private static void promoteRuntimesFromContainer(
+            Object containerVal,
+            List<ObjectGraphScanner.NamedRoot> roots,
+            Set<Object> seen
+    ) {
+        if (containerVal == null) {
+            return;
+        }
+        List<Object> candidates = new ArrayList<>();
+        try {
+            if (containerVal instanceof Map) {
+                synchronized (containerVal) {
+                    candidates.addAll(((Map<?, ?>) containerVal).values());
+                }
+            } else if (containerVal instanceof Collection) {
+                synchronized (containerVal) {
+                    candidates.addAll((Collection<?>) containerVal);
+                }
+            }
+        } catch (Throwable ignored) {
+            return;
+        }
+        int checked = 0;
+        for (Object rt : candidates) {
+            if (++checked > 32) break;
+            if (rt != null && looksLikeAppBrandRuntimeOrComponent(rt)) {
+                if (seen.add(rt)) {
+                    roots.add(0, new ObjectGraphScanner.NamedRoot(
+                            "appbrand:static-rt:" + rt.getClass().getSimpleName(), rt));
+                }
                 extractDirectComponentChildren(rt, roots, seen);
             }
         }

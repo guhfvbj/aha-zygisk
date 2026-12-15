@@ -1,0 +1,1208 @@
+package com.aha.zygisk.probe.rpc;
+
+import com.aha.zygisk.bridge.ProtocolRequest;
+import com.aha.zygisk.bridge.ProtocolResponse;
+import com.aha.zygisk.capture.CaptureObservationScope;
+import com.aha.zygisk.runtime.AppRuntimeContext;
+import com.aha.zygisk.runtime.ChainProxySupport;
+import com.aha.zygisk.runtime.ObjectGraphScanner;
+import com.aha.zygisk.runtime.WeakIdentitySet;
+
+import org.json.JSONObject;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.WildcardType;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Pure-Java zero-ART-hook {@link RpcQueueAdapter} for WeChat {@code NetSceneQueue} /
+ * {@code NetSceneBase} / {@code CommReqResp} / {@code IOnSceneEnd}.
+ *
+ * <p>Attaches a strictly read-only {@link java.lang.reflect.Proxy} listener implementing
+ * {@code IOnSceneEnd} to observe completed scenes and serialize their request/response Protobuf
+ * POJOs via {@link ReflectiveObjectSerializer}.
+ *
+ * <p>Includes a mandatory built-in safety guardrail blocking state-mutating, sync-critical, or
+ * account/payment CGIs (such as {@code newsync}, {@code newsendmsg}, {@code sendmsg},
+ * {@code uploadmsgimg}, {@code oplog}, auth/payment CGIs) from bridge execution unless
+ * {@link ProtocolRequest#allowUnsafeRpc} is explicitly set to {@code true}.
+ */
+public final class WeChatNetSceneAdapter implements RpcQueueAdapter {
+
+    public static final String ADAPTER_ID = "wechat-netscene";
+    public static final String STACK_NAME = "wechat-netscene";
+    private static final String EXECUTOR_NAME = "rpc-executor";
+
+    private static final String[] ENV_PROBE_CLASSES = {
+            "com.tencent.mm.modelbase.NetSceneQueue",
+            "com.tencent.mm.modelbase.NetSceneBase",
+            "com.tencent.mm.modelbase.CommReqResp",
+    };
+
+    /**
+     * CGI URI substrings that mutate sync state, send messages/media, alter account auth, or
+     * initiate financial transactions. Blocked by default during bridge RPC replay.
+     */
+    private static final List<String> UNSAFE_URI_SUBSTRINGS = Collections.unmodifiableList(Arrays.asList(
+            "newsync",
+            "synccheck",
+            "newinit",
+            "oplog",
+            "newsendmsg",
+            "sendmsg",
+            "sendappmsg",
+            "uploadmsgimg",
+            "uploadvideo",
+            "uploadvoice",
+            "revokemsg",
+            "sendpat",
+            "verifyuser",
+            "manualauth",
+            "autoauth",
+            "logout",
+            "bindopmobile",
+            "setpwd",
+            "moduser",
+            "tenpay",
+            "wcpay",
+            "offlinepay",
+            "f2fpay",
+            "transfer",
+            "hongbao"
+    ));
+
+    /**
+     * Known state-mutating / sync-critical WeChat NetScene type IDs blocked by default.
+     */
+    private static final Set<Integer> UNSAFE_SCENE_TYPES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            110,  // uploadmsgimg
+            138,  // newsync
+            139,  // newinit
+            237,  // sendmsg
+            252,  // manualauth
+            522,  // newsendmsg
+            681,  // oplog
+            701,  // manualauth (legacy)
+            702,  // autoauth
+            763   // autoauth (newer)
+    )));
+
+    private static final int MAX_DEDUP_ENTRIES = 128;
+
+    private final boolean forceEnvironmentPresent;
+    private final WeakIdentitySet<Object> attachedQueues = new WeakIdentitySet<>();
+    private final WeakIdentitySet<Object> activeBridgeScenes = new WeakIdentitySet<>();
+    private final ConcurrentHashMap<String, Class<?>> observedSceneClassByUri = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, Class<?>> observedSceneClassByType = new ConcurrentHashMap<>();
+
+    private final Object dedupLock = new Object();
+    private final LinkedHashMap<String, Long> recentSceneCompletions =
+            new LinkedHashMap<String, Long>(32, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+                    return size() > MAX_DEDUP_ENTRIES;
+                }
+            };
+
+    public WeChatNetSceneAdapter() {
+        this(false);
+    }
+
+    /**
+     * Test-friendly constructor allowing offline JUnit tests to run with mock NetScene doubles.
+     */
+    public WeChatNetSceneAdapter(boolean forceEnvironmentPresent) {
+        this.forceEnvironmentPresent = forceEnvironmentPresent;
+    }
+
+    @Override
+    public String adapterId() {
+        return ADAPTER_ID;
+    }
+
+    @Override
+    public String stackName() {
+        return STACK_NAME;
+    }
+
+    @Override
+    public boolean isEnvironmentPresent(AppRuntimeContext context) {
+        if (forceEnvironmentPresent) {
+            return true;
+        }
+        if (context == null || context.getClassLoader() == null) {
+            return false;
+        }
+        ClassLoader cl = context.getClassLoader();
+        for (String clsName : ENV_PROBE_CLASSES) {
+            if (AppRuntimeContext.findClassOrNull(clsName, cl) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public List<ObjectGraphScanner.NamedRoot> collectExtraRoots(AppRuntimeContext context) {
+        if (context == null || context.getClassLoader() == null) {
+            return Collections.emptyList();
+        }
+        List<ObjectGraphScanner.NamedRoot> roots = new ArrayList<>();
+        ClassLoader cl = context.getClassLoader();
+        String[] holders = {
+                "com.tencent.mm.modelbase.NetSceneQueue",
+                "com.tencent.mm.kernel.g",
+        };
+        for (String holderName : holders) {
+            Class<?> cls = AppRuntimeContext.findClassOrNull(holderName, cl);
+            if (cls == null) {
+                continue;
+            }
+            try {
+                for (Field f : cls.getDeclaredFields()) {
+                    if (!Modifier.isStatic(f.getModifiers()) || f.isSynthetic() || f.getType().isPrimitive()) {
+                        continue;
+                    }
+                    f.setAccessible(true);
+                    Object val = f.get(null);
+                    if (val != null) {
+                        roots.add(new ObjectGraphScanner.NamedRoot(
+                                "netscene:" + cls.getSimpleName() + "." + f.getName(), val));
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return roots;
+    }
+
+    @Override
+    public boolean matchesQueue(Object candidate) {
+        if (candidate == null) {
+            return false;
+        }
+        Class<?> cls = candidate.getClass();
+        String name = cls.getName();
+        if (isFrameworkClass(name)) {
+            return false;
+        }
+        if (name.contains("NetSceneQueue")) {
+            return true;
+        }
+        // Structural check: has addSceneEndListener(int, iface) or onSceneEnd(int, int, String, NetScene)
+        // combined with a Map<Integer, Set<...>> listener table.
+        boolean hasListenerApi = findAddSceneEndListenerMethod(cls) != null
+                || findOnSceneEndMethod(cls) != null;
+        return hasListenerApi && findListenerMapField(candidate) != null;
+    }
+
+    @Override
+    public boolean attachObserver(
+            Object queue,
+            AppRuntimeContext context,
+            RpcEventReporter reporter
+    ) {
+        if (queue == null || reporter == null) {
+            return false;
+        }
+        if (attachedQueues.contains(queue)) {
+            return false;
+        }
+
+        ClassLoader fallbackCl = context != null ? context.getClassLoader() : queue.getClass().getClassLoader();
+        Class<?> listenerIface = resolveSceneEndListenerInterface(queue);
+        if (listenerIface == null || !listenerIface.isInterface()) {
+            return false;
+        }
+
+        Object observerProxy = ChainProxySupport.wrapWithInterfaces(
+                new Object(),
+                new Class<?>[]{listenerIface},
+                (delegate, method, args) -> {
+                    try {
+                        handleSceneEndCallback(args, reporter);
+                    } catch (Throwable ignored) {
+                        // Fail-open: observer errors must never break NetSceneQueue dispatch.
+                    }
+                    return null;
+                },
+                fallbackCl
+        );
+        if (observerProxy == null) {
+            return false;
+        }
+
+        boolean attached = false;
+
+        // 1. Register on global wildcard scene type (-1) if addSceneEndListener(int, IOnSceneEnd) exists
+        Method addMethod = findAddSceneEndListenerMethod(queue.getClass());
+        if (addMethod != null) {
+            try {
+                addMethod.setAccessible(true);
+                addMethod.invoke(queue, -1, observerProxy);
+                attached = true;
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // 2. Inject into every existing type's Set in Map<Integer, Set<IOnSceneEnd>> AND wrap the map
+        //    so future scene types registered later also include our read-only observer proxy.
+        Field listenerMapField = findListenerMapField(queue);
+        if (listenerMapField != null) {
+            if (attachToListenerMap(queue, listenerMapField, observerProxy)) {
+                attached = true;
+            }
+        }
+
+        if (attached) {
+            attachedQueues.add(queue);
+        }
+        return attached;
+    }
+
+    @Override
+    public boolean isUnsafeOperation(String uri, int sceneType) {
+        if (sceneType > 0 && UNSAFE_SCENE_TYPES.contains(sceneType)) {
+            return true;
+        }
+        if (uri != null && !uri.isEmpty()) {
+            String lower = uri.trim().toLowerCase(Locale.US);
+            for (String kw : UNSAFE_URI_SUBSTRINGS) {
+                if (lower.contains(kw)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public ProtocolResponse executeReadOnlyRpc(
+            Object queue,
+            ProtocolRequest request,
+            AppRuntimeContext context
+    ) {
+        long startNs = System.nanoTime();
+        if (queue == null || request == null) {
+            return ProtocolResponse.failure(EXECUTOR_NAME, "invalid-rpc-queue-or-request", 0L);
+        }
+
+        String uri = resolveTargetUri(request);
+        int sceneType = resolveTargetSceneType(request);
+        if (uri.isEmpty() && sceneType <= 0) {
+            return ProtocolResponse.failure(EXECUTOR_NAME, "missing-rpc-uri-or-type", elapsedMs(startNs));
+        }
+
+        // Mandatory safety guardrail: block state-mutating / sync-critical CGIs unless explicitly overridden.
+        if (!request.allowUnsafeRpc && isUnsafeOperation(uri, sceneType)) {
+            return ProtocolResponse.failure(
+                    EXECUTOR_NAME,
+                    "blocked-unsafe-rpc:" + (!uri.isEmpty() ? uri : ("type=" + sceneType))
+                            + " (set allow_unsafe_rpc=true to override)",
+                    elapsedMs(startNs)
+            );
+        }
+
+        ClassLoader cl = queue.getClass().getClassLoader();
+        if (cl == null && context != null) {
+            cl = context.getClassLoader();
+        }
+        Class<?> sceneClass = resolveSceneClassForRequest(request, uri, sceneType, cl);
+        if (sceneClass == null) {
+            return ProtocolResponse.failure(
+                    EXECUTOR_NAME,
+                    "scene-class-not-resolved:" + (!uri.isEmpty() ? uri : ("type=" + sceneType)),
+                    elapsedMs(startNs)
+            );
+        }
+
+        Method doSceneMethod = findDoSceneMethod(queue.getClass(), sceneClass);
+        if (doSceneMethod == null) {
+            return ProtocolResponse.failure(EXECUTOR_NAME, "doScene-method-not-found", elapsedMs(startNs));
+        }
+        Class<?> listenerIface = resolveSceneEndListenerInterface(queue);
+        if (listenerIface == null) {
+            return ProtocolResponse.failure(EXECUTOR_NAME, "scene-listener-interface-not-found", elapsedMs(startNs));
+        }
+
+        Object scene;
+        try {
+            scene = instantiateScene(sceneClass, request);
+        } catch (Throwable t) {
+            return ProtocolResponse.failure(
+                    EXECUTOR_NAME,
+                    "scene-instantiate-failed:" + t.getClass().getSimpleName() + ": " + t.getMessage(),
+                    elapsedMs(startNs)
+            );
+        }
+
+        int effectiveType = sceneType > 0 ? sceneType : extractSceneType(scene);
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<ProtocolResponse> resultRef = new AtomicReference<>();
+
+        Object tempListener = ChainProxySupport.wrapWithInterfaces(
+                new Object(),
+                new Class<?>[]{listenerIface},
+                (delegate, method, args) -> {
+                    SceneEndArgs parsed = parseSceneEndArgs(args);
+                    if (parsed != null && parsed.scene == scene) {
+                        Object respProto = extractResponseProto(parsed.scene);
+                        String respJson = respProto != null
+                                ? ReflectiveObjectSerializer.toJsonString(respProto)
+                                : ReflectiveObjectSerializer.toJsonString(parsed.scene);
+                        boolean ok = parsed.errType == 0 && parsed.errCode == 0;
+                        ProtocolResponse pr = ProtocolResponse.builder()
+                                .success(ok)
+                                .statusCode(ok ? 200 : 500)
+                                .retCode(String.valueOf(parsed.errCode))
+                                .retMessage(parsed.errMsg)
+                                .header("X-Rpc-Type", String.valueOf(effectiveType))
+                                .header("X-Rpc-ErrType", String.valueOf(parsed.errType))
+                                .header("X-Rpc-ErrCode", String.valueOf(parsed.errCode))
+                                .body(respJson)
+                                .durationMs(elapsedMs(startNs))
+                                .error(ok ? "" : ("errType=" + parsed.errType + ", errCode=" + parsed.errCode))
+                                .executedBy(EXECUTOR_NAME)
+                                .build();
+                        resultRef.compareAndSet(null, pr);
+                        latch.countDown();
+                    }
+                    return null;
+                },
+                cl
+        );
+        if (tempListener == null) {
+            return ProtocolResponse.failure(EXECUTOR_NAME, "listener-proxy-creation-failed", elapsedMs(startNs));
+        }
+
+        int registerKey = effectiveType > 0 ? effectiveType : -1;
+        activeBridgeScenes.add(scene);
+        addTempListener(queue, registerKey, tempListener);
+        try {
+            CaptureObservationScope.enter();
+            try {
+                doSceneMethod.setAccessible(true);
+                Object accepted;
+                if (doSceneMethod.getParameterTypes().length == 2) {
+                    accepted = doSceneMethod.invoke(queue, scene, 0);
+                } else {
+                    accepted = doSceneMethod.invoke(queue, scene);
+                }
+                if (Boolean.FALSE.equals(accepted)) {
+                    return ProtocolResponse.failure(EXECUTOR_NAME, "doScene-returned-false", elapsedMs(startNs));
+                }
+            } finally {
+                CaptureObservationScope.exit();
+            }
+
+            boolean completed = latch.await(request.timeoutMs, TimeUnit.MILLISECONDS);
+            if (!completed) {
+                return ProtocolResponse.failure(
+                        EXECUTOR_NAME,
+                        "rpc-timeout-after-" + request.timeoutMs + "ms",
+                        elapsedMs(startNs)
+                );
+            }
+            ProtocolResponse resp = resultRef.get();
+            return resp != null
+                    ? resp
+                    : ProtocolResponse.failure(EXECUTOR_NAME, "empty-rpc-result", elapsedMs(startNs));
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            return ProtocolResponse.failure(
+                    EXECUTOR_NAME,
+                    cause.getClass().getSimpleName() + ": " + cause.getMessage(),
+                    elapsedMs(startNs)
+            );
+        } finally {
+            removeTempListener(queue, registerKey, tempListener);
+        }
+    }
+
+    // ---------------- Scene Observation & Reflective Extraction ----------------
+
+    private static final class SceneEndArgs {
+        final int errType;
+        final int errCode;
+        final String errMsg;
+        final Object scene;
+
+        SceneEndArgs(int errType, int errCode, String errMsg, Object scene) {
+            this.errType = errType;
+            this.errCode = errCode;
+            this.errMsg = errMsg != null ? errMsg : "";
+            this.scene = scene;
+        }
+    }
+
+    private void handleSceneEndCallback(Object[] args, RpcEventReporter reporter) {
+        SceneEndArgs parsed = parseSceneEndArgs(args);
+        if (parsed == null || parsed.scene == null) {
+            return;
+        }
+        if (activeBridgeScenes.contains(parsed.scene)) {
+            return;
+        }
+
+        // Deduplicate when NetSceneQueue notifies both specific sceneType and global -1 listener.
+        String dedupKey = System.identityHashCode(parsed.scene) + ":" + parsed.errType + ":" + parsed.errCode;
+        long nowMs = System.currentTimeMillis();
+        synchronized (dedupLock) {
+            Long prev = recentSceneCompletions.get(dedupKey);
+            if (prev != null && (nowMs - prev) < 2000L) {
+                return;
+            }
+            recentSceneCompletions.put(dedupKey, nowMs);
+        }
+
+        int sceneType = extractSceneType(parsed.scene);
+        Object commReqResp = extractCommReqResp(parsed.scene);
+        String uri = extractUri(commReqResp, parsed.scene);
+        String sceneClassName = parsed.scene.getClass().getName();
+
+        if (!uri.isEmpty()) {
+            observedSceneClassByUri.put(uri, parsed.scene.getClass());
+        }
+        if (sceneType > 0) {
+            observedSceneClassByType.put(sceneType, parsed.scene.getClass());
+        }
+
+        Object reqProto = extractRequestProtoFromHolder(commReqResp, parsed.scene);
+        Object respProto = extractResponseProtoFromHolder(commReqResp, parsed.scene);
+        String reqJson = reqProto != null
+                ? ReflectiveObjectSerializer.toJsonString(reqProto)
+                : "{}";
+        String respJson = respProto != null
+                ? ReflectiveObjectSerializer.toJsonString(respProto)
+                : "{}";
+
+        RpcExchangeEvent event = RpcExchangeEvent.builder()
+                .timestampMs(nowMs)
+                .stack(STACK_NAME)
+                .sceneType(sceneType)
+                .uri(uri)
+                .sceneClass(sceneClassName)
+                .errType(parsed.errType)
+                .errCode(parsed.errCode)
+                .errMsg(parsed.errMsg)
+                .requestJson(reqJson)
+                .responseJson(respJson)
+                .build();
+        reporter.onRpcCompleted(event);
+    }
+
+    private static SceneEndArgs parseSceneEndArgs(Object[] args) {
+        if (args == null || args.length < 4) {
+            return null;
+        }
+        if (!(args[0] instanceof Number) || !(args[1] instanceof Number)) {
+            return null;
+        }
+        int errType = ((Number) args[0]).intValue();
+        int errCode = ((Number) args[1]).intValue();
+        String errMsg = args[2] instanceof String ? (String) args[2] : (args[2] != null ? String.valueOf(args[2]) : "");
+        Object scene = args[3];
+        if (scene == null) {
+            return null;
+        }
+        return new SceneEndArgs(errType, errCode, errMsg, scene);
+    }
+
+    private static int extractSceneType(Object scene) {
+        if (scene == null) return 0;
+        Object val = AppRuntimeContext.invokeNoArg(scene, "getType");
+        if (val instanceof Number) {
+            return ((Number) val).intValue();
+        }
+        Object rr = extractCommReqResp(scene);
+        if (rr != null) {
+            Object rrType = AppRuntimeContext.invokeNoArg(rr, "getType");
+            if (rrType instanceof Number) {
+                return ((Number) rrType).intValue();
+            }
+        }
+        return 0;
+    }
+
+    private static Object extractCommReqResp(Object scene) {
+        if (scene == null) return null;
+        Object rr = AppRuntimeContext.invokeNoArg(scene, "getReqResp");
+        if (rr != null) {
+            return rr;
+        }
+        for (Field f : collectInstanceFields(scene.getClass())) {
+            try {
+                f.setAccessible(true);
+                Object val = f.get(scene);
+                if (val == null || isFrameworkClass(val.getClass().getName())) continue;
+                String cn = val.getClass().getName();
+                if (cn.contains("CommReqResp") || cn.contains("IReqResp")
+                        || AppRuntimeContext.findMethodOrNull(val.getClass(), "getUri") != null) {
+                    return val;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static String extractUri(Object commReqResp, Object scene) {
+        if (commReqResp != null) {
+            Object u = AppRuntimeContext.invokeNoArg(commReqResp, "getUri");
+            if (u instanceof String && !((String) u).isEmpty()) {
+                return ((String) u).trim();
+            }
+            String fieldUri = findUriStringField(commReqResp);
+            if (!fieldUri.isEmpty()) {
+                return fieldUri;
+            }
+        }
+        if (scene != null) {
+            Object u = AppRuntimeContext.invokeNoArg(scene, "getUri");
+            if (u instanceof String && !((String) u).isEmpty()) {
+                return ((String) u).trim();
+            }
+            return findUriStringField(scene);
+        }
+        return "";
+    }
+
+    private static String findUriStringField(Object obj) {
+        for (Field f : collectInstanceFields(obj.getClass())) {
+            if (f.getType() != String.class) continue;
+            try {
+                f.setAccessible(true);
+                Object val = f.get(obj);
+                if (val instanceof String) {
+                    String s = ((String) val).trim();
+                    if (s.startsWith("/cgi-bin/") || s.startsWith("/")) {
+                        return s;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return "";
+    }
+
+    private static Object extractRequestProtoFromHolder(Object commReqResp, Object scene) {
+        if (commReqResp != null) {
+            Object p = AppRuntimeContext.invokeNoArg(commReqResp, "getRequestProtoBuf");
+            if (p != null) return p;
+            Object holder = AppRuntimeContext.invokeNoArg(commReqResp, "getReqObj");
+            if (holder == null) holder = AppRuntimeContext.getFieldValue(commReqResp, "reqObj");
+            if (holder == null) holder = findSubHolderByKeyword(commReqResp, "req");
+            if (holder != null) {
+                Object inner = unwrapProtoHolder(holder);
+                return inner != null ? inner : holder;
+            }
+        }
+        return null;
+    }
+
+    private static Object extractResponseProto(Object scene) {
+        return extractResponseProtoFromHolder(extractCommReqResp(scene), scene);
+    }
+
+    private static Object extractResponseProtoFromHolder(Object commReqResp, Object scene) {
+        if (commReqResp != null) {
+            Object p = AppRuntimeContext.invokeNoArg(commReqResp, "getResponseProtoBuf");
+            if (p != null) return p;
+            Object holder = AppRuntimeContext.invokeNoArg(commReqResp, "getRespObj");
+            if (holder == null) holder = AppRuntimeContext.getFieldValue(commReqResp, "respObj");
+            if (holder == null) holder = findSubHolderByKeyword(commReqResp, "resp");
+            if (holder != null) {
+                Object inner = unwrapProtoHolder(holder);
+                return inner != null ? inner : holder;
+            }
+        }
+        return null;
+    }
+
+    private static Object findSubHolderByKeyword(Object commReqResp, String keyword) {
+        for (Field f : collectInstanceFields(commReqResp.getClass())) {
+            try {
+                f.setAccessible(true);
+                Object val = f.get(commReqResp);
+                if (val == null || isFrameworkClass(val.getClass().getName())) continue;
+                String fn = f.getName().toLowerCase(Locale.US);
+                String cn = val.getClass().getSimpleName().toLowerCase(Locale.US);
+                if (fn.contains(keyword) || cn.contains(keyword)) {
+                    return val;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Object unwrapProtoHolder(Object holder) {
+        Object direct = AppRuntimeContext.invokeNoArg(holder, "getProto");
+        if (direct != null) return direct;
+        direct = AppRuntimeContext.invokeNoArg(holder, "getProtoBuf");
+        if (direct != null) return direct;
+        // WeChat CommReqResp$Req / $Resp wraps the protobuf POJO in a single non-framework field
+        for (Field f : collectInstanceFields(holder.getClass())) {
+            try {
+                f.setAccessible(true);
+                Object val = f.get(holder);
+                if (val == null || val.getClass().isPrimitive() || val instanceof String
+                        || val instanceof Number || val instanceof Boolean) {
+                    continue;
+                }
+                if (!isFrameworkClass(val.getClass().getName())) {
+                    return val;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    // ---------------- Listener Map Attachment & Dynamic Discovery ----------------
+
+    @SuppressWarnings("unchecked")
+    private boolean attachToListenerMap(Object queue, Field mapField, Object observerProxy) {
+        try {
+            mapField.setAccessible(true);
+            Object raw = mapField.get(queue);
+            if (!(raw instanceof Map)) {
+                return false;
+            }
+            if (raw instanceof ObservingListenerHashMap || raw instanceof ObservingListenerConcurrentMap) {
+                return false;
+            }
+            Map<Object, Object> liveMap = (Map<Object, Object>) raw;
+            boolean injectedAny = false;
+            synchronized (liveMap) {
+                for (Object val : liveMap.values()) {
+                    if (val instanceof Collection) {
+                        try {
+                            Collection<Object> col = (Collection<Object>) val;
+                            synchronized (col) {
+                                if (!containsIdentity(col, observerProxy)) {
+                                    col.add(observerProxy);
+                                    injectedAny = true;
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+
+            Class<?> ft = mapField.getType();
+            if (ft.isAssignableFrom(ObservingListenerConcurrentMap.class)) {
+                mapField.set(queue, new ObservingListenerConcurrentMap(liveMap, observerProxy));
+                return true;
+            }
+            if (ft.isAssignableFrom(ObservingListenerHashMap.class)) {
+                mapField.set(queue, new ObservingListenerHashMap(liveMap, observerProxy));
+                return true;
+            }
+            return injectedAny;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Field findListenerMapField(Object queue) {
+        for (Field f : collectInstanceFields(queue.getClass())) {
+            if (!Map.class.isAssignableFrom(f.getType())) {
+                continue;
+            }
+            try {
+                f.setAccessible(true);
+                Object raw = f.get(queue);
+                if (!(raw instanceof Map)) {
+                    continue;
+                }
+                // Check generic signature Map<Integer, Set<...>> or runtime entries
+                Type g = f.getGenericType();
+                if (g instanceof ParameterizedType) {
+                    Type[] args = ((ParameterizedType) g).getActualTypeArguments();
+                    if (args.length == 2 && args[0] == Integer.class) {
+                        return f;
+                    }
+                }
+                Map<?, ?> m = (Map<?, ?>) raw;
+                synchronized (m) {
+                    for (Map.Entry<?, ?> e : m.entrySet()) {
+                        if (e.getKey() instanceof Integer && e.getValue() instanceof Collection) {
+                            return f;
+                        }
+                    }
+                }
+                String fn = f.getName().toLowerCase(Locale.US);
+                if (fn.contains("listener") || fn.contains("callback") || fn.contains("scene")) {
+                    return f;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Class<?> resolveSceneEndListenerInterface(Object queue) {
+        Method addMid = findAddSceneEndListenerMethod(queue.getClass());
+        if (addMid != null) {
+            Class<?> param = addMid.getParameterTypes()[1];
+            if (param.isInterface()) {
+                return param;
+            }
+        }
+        Field mapField = findListenerMapField(queue);
+        if (mapField != null) {
+            Class<?> fromGeneric = extractNestedInterfaceFromMapField(mapField);
+            if (fromGeneric != null && fromGeneric.isInterface()) {
+                return fromGeneric;
+            }
+            try {
+                mapField.setAccessible(true);
+                Object raw = mapField.get(queue);
+                if (raw instanceof Map) {
+                    for (Object val : ((Map<?, ?>) raw).values()) {
+                        if (val instanceof Collection) {
+                            for (Object elem : (Collection<?>) val) {
+                                if (elem == null) continue;
+                                for (Class<?> iface : ChainProxySupport.collectAllInterfaces(elem.getClass())) {
+                                    if (looksLikeSceneEndInterface(iface)) {
+                                        return iface;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        ClassLoader cl = queue.getClass().getClassLoader();
+        if (cl != null) {
+            Class<?> std = AppRuntimeContext.findClassOrNull("com.tencent.mm.modelbase.IOnSceneEnd", cl);
+            if (std != null && std.isInterface()) {
+                return std;
+            }
+        }
+        return null;
+    }
+
+    private static Class<?> extractNestedInterfaceFromMapField(Field mapField) {
+        try {
+            Type g = mapField.getGenericType();
+            if (!(g instanceof ParameterizedType)) return null;
+            Type[] mapArgs = ((ParameterizedType) g).getActualTypeArguments();
+            if (mapArgs.length != 2 || !(mapArgs[1] instanceof ParameterizedType)) return null;
+            Type[] setArgs = ((ParameterizedType) mapArgs[1]).getActualTypeArguments();
+            if (setArgs.length != 1) return null;
+            Type arg = setArgs[0];
+            if (arg instanceof WildcardType) {
+                Type[] upper = ((WildcardType) arg).getUpperBounds();
+                if (upper.length > 0) arg = upper[0];
+            }
+            if (arg instanceof Class<?> && ((Class<?>) arg).isInterface()) {
+                return (Class<?>) arg;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean looksLikeSceneEndInterface(Class<?> iface) {
+        if (iface == null || !iface.isInterface() || isFrameworkClass(iface.getName())) {
+            return false;
+        }
+        if (iface.getName().contains("OnSceneEnd")) {
+            return true;
+        }
+        try {
+            for (Method m : iface.getMethods()) {
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length == 4 && pt[0] == int.class && pt[1] == int.class && pt[2] == String.class) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static Method findAddSceneEndListenerMethod(Class<?> queueCls) {
+        for (Class<?> c = queueCls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                for (Method m : c.getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers())) continue;
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 2 && pt[0] == int.class && pt[1].isInterface()) {
+                        String mn = m.getName().toLowerCase(Locale.US);
+                        if (mn.contains("add") && mn.contains("listener") || looksLikeSceneEndInterface(pt[1])) {
+                            if (!mn.contains("remove")) {
+                                return m;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Method findRemoveSceneEndListenerMethod(Class<?> queueCls) {
+        for (Class<?> c = queueCls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                for (Method m : c.getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers())) continue;
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 2 && pt[0] == int.class && pt[1].isInterface()) {
+                        String mn = m.getName().toLowerCase(Locale.US);
+                        if (mn.contains("remove") && (mn.contains("listener") || looksLikeSceneEndInterface(pt[1]))) {
+                            return m;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Method findOnSceneEndMethod(Class<?> queueCls) {
+        for (Class<?> c = queueCls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                for (Method m : c.getDeclaredMethods()) {
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 4 && pt[0] == int.class && pt[1] == int.class && pt[2] == String.class) {
+                        return m;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Method findDoSceneMethod(Class<?> queueCls, Class<?> sceneCls) {
+        Method namedOneArg = null;
+        Method namedTwoArg = null;
+        for (Class<?> c = queueCls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                for (Method m : c.getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers())) continue;
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 1 && pt[0].isAssignableFrom(sceneCls)) {
+                        if ("doScene".equals(m.getName())) {
+                            return m;
+                        }
+                        if (namedOneArg == null && (m.getReturnType() == boolean.class || m.getReturnType() == void.class)) {
+                            namedOneArg = m;
+                        }
+                    } else if (pt.length == 2 && pt[0].isAssignableFrom(sceneCls) && pt[1] == int.class) {
+                        if ("doScene".equals(m.getName())) {
+                            namedTwoArg = m;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return namedTwoArg != null ? namedTwoArg : namedOneArg;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void addTempListener(Object queue, int type, Object listener) {
+        Method addMid = findAddSceneEndListenerMethod(queue.getClass());
+        if (addMid != null) {
+            try {
+                addMid.setAccessible(true);
+                addMid.invoke(queue, type, listener);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        Field mapField = findListenerMapField(queue);
+        if (mapField != null) {
+            try {
+                mapField.setAccessible(true);
+                Object raw = mapField.get(queue);
+                if (raw instanceof Map) {
+                    Map<Object, Object> m = (Map<Object, Object>) raw;
+                    synchronized (m) {
+                        Object setObj = m.get(type);
+                        if (!(setObj instanceof Set)) {
+                            setObj = new HashSet<>();
+                            m.put(type, setObj);
+                        }
+                        ((Set<Object>) setObj).add(listener);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void removeTempListener(Object queue, int type, Object listener) {
+        Method remMid = findRemoveSceneEndListenerMethod(queue.getClass());
+        if (remMid != null) {
+            try {
+                remMid.setAccessible(true);
+                remMid.invoke(queue, type, listener);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        Field mapField = findListenerMapField(queue);
+        if (mapField != null) {
+            try {
+                mapField.setAccessible(true);
+                Object raw = mapField.get(queue);
+                if (raw instanceof Map) {
+                    Map<Object, Object> m = (Map<Object, Object>) raw;
+                    synchronized (m) {
+                        Object setObj = m.get(type);
+                        if (setObj instanceof Collection) {
+                            ((Collection<Object>) setObj).remove(listener);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    // ---------------- Bridge Execution Helpers ----------------
+
+    private static String resolveTargetUri(ProtocolRequest request) {
+        if (!request.apiName.isEmpty()) {
+            return request.apiName.trim();
+        }
+        if (!request.url.isEmpty()) {
+            String u = request.url.trim();
+            int schemeIdx = u.indexOf("://");
+            if (schemeIdx > 0) {
+                int slash = u.indexOf('/', schemeIdx + 3);
+                if (slash >= 0) {
+                    int q = u.indexOf('?', slash);
+                    return q > slash ? u.substring(slash, q) : u.substring(slash);
+                }
+            }
+            return u;
+        }
+        return "";
+    }
+
+    private static int resolveTargetSceneType(ProtocolRequest request) {
+        String raw = findHeaderIgnoreCase(request.headers, "X-Rpc-Type");
+        if (raw.isEmpty()) {
+            raw = request.queryParams.getOrDefault("type", "");
+        }
+        if (!raw.isEmpty()) {
+            try {
+                return Integer.parseInt(raw.trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return 0;
+    }
+
+    private Class<?> resolveSceneClassForRequest(
+            ProtocolRequest request,
+            String uri,
+            int sceneType,
+            ClassLoader cl
+    ) {
+        String explicitClass = findHeaderIgnoreCase(request.headers, "X-Rpc-Scene-Class");
+        if (!explicitClass.isEmpty() && cl != null) {
+            Class<?> cls = AppRuntimeContext.findClassOrNull(explicitClass.trim(), cl);
+            if (cls != null) {
+                return cls;
+            }
+        }
+        if (!uri.isEmpty()) {
+            Class<?> cached = observedSceneClassByUri.get(uri);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        if (sceneType > 0) {
+            Class<?> cached = observedSceneClassByType.get(sceneType);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        return null;
+    }
+
+    private static Object instantiateScene(Class<?> sceneClass, ProtocolRequest request) throws Exception {
+        Object scene = null;
+        try {
+            Constructor<?> noArg = sceneClass.getDeclaredConstructor();
+            noArg.setAccessible(true);
+            scene = noArg.newInstance();
+        } catch (NoSuchMethodException ignored) {
+        }
+        if (scene == null) {
+            // Fallback: try 1-arg String constructor if JSON body provides a single value
+            Constructor<?> strCtor = sceneClass.getDeclaredConstructor(String.class);
+            strCtor.setAccessible(true);
+            scene = strCtor.newInstance(request.body != null ? request.body : "");
+        }
+        if (request.body != null && request.body.trim().startsWith("{")) {
+            try {
+                JSONObject json = new JSONObject(request.body.trim());
+                Object reqProto = extractRequestProtoFromHolder(extractCommReqResp(scene), scene);
+                applyJsonFields(reqProto != null ? reqProto : scene, json);
+            } catch (Throwable ignored) {
+            }
+        }
+        return scene;
+    }
+
+    private static void applyJsonFields(Object target, JSONObject json) {
+        if (target == null || json == null) return;
+        Iterator<String> keys = json.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            Field f = AppRuntimeContext.findFieldOrNull(target.getClass(), key);
+            if (f == null || Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
+            Object rawVal = json.opt(key);
+            if (rawVal == null || rawVal == JSONObject.NULL) {
+                continue;
+            }
+            try {
+                f.setAccessible(true);
+                Class<?> ft = f.getType();
+                if (ft == String.class) {
+                    f.set(target, String.valueOf(rawVal));
+                } else if ((ft == int.class || ft == Integer.class) && rawVal instanceof Number) {
+                    f.set(target, ((Number) rawVal).intValue());
+                } else if ((ft == long.class || ft == Long.class) && rawVal instanceof Number) {
+                    f.set(target, ((Number) rawVal).longValue());
+                } else if ((ft == boolean.class || ft == Boolean.class) && rawVal instanceof Boolean) {
+                    f.set(target, rawVal);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean containsIdentity(Collection<?> col, Object target) {
+        for (Object item : col) {
+            if (item == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String findHeaderIgnoreCase(Map<String, String> headers, String key) {
+        if (headers == null || headers.isEmpty()) return "";
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(key) && e.getValue() != null) {
+                return e.getValue();
+            }
+        }
+        return "";
+    }
+
+    private static List<Field> collectInstanceFields(Class<?> cls) {
+        List<Field> out = new ArrayList<>();
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                for (Field f : c.getDeclaredFields()) {
+                    if (!Modifier.isStatic(f.getModifiers()) && !f.isSynthetic()) {
+                        out.add(f);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static boolean isFrameworkClass(String name) {
+        return name == null
+                || name.startsWith("java.")
+                || name.startsWith("javax.")
+                || name.startsWith("android.")
+                || name.startsWith("androidx.")
+                || name.startsWith("kotlin.")
+                || name.startsWith("kotlinx.")
+                || name.startsWith("dalvik.")
+                || name.startsWith("sun.")
+                || name.startsWith("com.sun.");
+    }
+
+    private static long elapsedMs(long startNs) {
+        return Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void injectObserverIntoCollection(Object value, Object observerProxy) {
+        if (!(value instanceof Collection)) return;
+        try {
+            Collection<Object> col = (Collection<Object>) value;
+            synchronized (col) {
+                if (!containsIdentity(col, observerProxy)) {
+                    col.add(observerProxy);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final class ObservingListenerHashMap extends HashMap<Object, Object> {
+        private static final long serialVersionUID = 1L;
+        private final Object observerProxy;
+
+        ObservingListenerHashMap(Map<Object, Object> initial, Object observerProxy) {
+            super(initial);
+            this.observerProxy = observerProxy;
+        }
+
+        @Override
+        public Object put(Object key, Object value) {
+            injectObserverIntoCollection(value, observerProxy);
+            return super.put(key, value);
+        }
+    }
+
+    private static final class ObservingListenerConcurrentMap extends ConcurrentHashMap<Object, Object> {
+        private static final long serialVersionUID = 1L;
+        private final Object observerProxy;
+
+        ObservingListenerConcurrentMap(Map<Object, Object> initial, Object observerProxy) {
+            super(initial);
+            this.observerProxy = observerProxy;
+        }
+
+        @Override
+        public Object put(Object key, Object value) {
+            injectObserverIntoCollection(value, observerProxy);
+            return super.put(key, value);
+        }
+    }
+}

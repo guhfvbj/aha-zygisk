@@ -2030,6 +2030,189 @@ class AhaCliAndMcpTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_multiprocess_bridge_routing_sub_app_snapshot_isolation_and_binary_policy(self) -> None:
+        pkg = "com.tencent.mm"
+        cfg = dict(self.cfg)
+        cap_dir = self.sdcard_root / "Android" / "data" / pkg / "files" / "aha_captures"
+        ep_dir = cap_dir / ".bridge_endpoints"
+        ep_dir.mkdir(parents=True, exist_ok=True)
+
+        # Start two mock bridge TCP servers simulating main process and :appbrand1 child process
+        seen_calls = []
+
+        def _make_bridge_server(proc_name: str, sub_ids: list, token: str):
+            class _Handler(socketserver.StreamRequestHandler):
+                def handle(self) -> None:
+                    raw = self.rfile.readline().decode("utf-8").strip()
+                    req = json.loads(raw)
+                    if req.get("token") != token:
+                        resp = {"ok": False, "error": "unauthorized"}
+                    elif req.get("action") == "ping":
+                        resp = {
+                            "ok": True,
+                            "package": pkg,
+                            "process": proc_name,
+                            "sub_app_ids": sub_ids,
+                            "pid": 1234,
+                            "clients": {"okhttp": 1, "rpc_queue": 1},
+                            "allow_protobuf": True,
+                            "policy_allow_binary_count": 1,
+                        }
+                    elif req.get("action") == "execute":
+                        seen_calls.append((proc_name, req.get("request", {})))
+                        resp = {
+                            "ok": True,
+                            "response": {
+                                "success": True,
+                                "status_code": 200,
+                                "body": json.dumps({"handled_by": proc_name}),
+                                "executed_by": f"bridge-{proc_name}",
+                            },
+                        }
+                    else:
+                        resp = {"ok": True}
+                    self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+
+            srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _Handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            return srv
+
+        main_srv = _make_bridge_server(pkg, [], "tok_main_mp")
+        child_srv = _make_bridge_server(f"{pkg}:appbrand1", ["wx1111111111111111"], "tok_child_mp")
+        try:
+            (ep_dir / f"{pkg}.json").write_text(
+                json.dumps({
+                    "port": main_srv.server_address[1],
+                    "token": "tok_main_mp",
+                    "pid": 2001,
+                    "package": pkg,
+                    "process": pkg,
+                    "sub_app_ids": [],
+                }),
+                encoding="utf-8",
+            )
+            (ep_dir / f"{pkg}__appbrand1.json").write_text(
+                json.dumps({
+                    "port": child_srv.server_address[1],
+                    "token": "tok_child_mp",
+                    "pid": 2002,
+                    "package": pkg,
+                    "process": f"{pkg}:appbrand1",
+                    "sub_app_ids": ["wx1111111111111111"],
+                }),
+                encoding="utf-8",
+            )
+
+            # 1. ping_bridge reports both processes
+            ping_res = aha_cli.ping_bridge(pkg, cfg=cfg)
+            self.assertTrue(ping_res["alive"])
+            self.assertEqual(2, len(ping_res["processes"]))
+            self.assertTrue(ping_res["allow_protobuf"])
+
+            # 2. Sub-app contract filename com.tencent.mm__wx1111111111111111.json routes automatically to :appbrand1!
+            sub_contract = {
+                "package_name": pkg,
+                "sub_app_id": "wx1111111111111111",
+                "sub_app_name": "ShopMini",
+                "target_process": f"{pkg}:appbrand*",
+                "tools": [
+                    {
+                        "name": "wx_shop_feed",
+                        "description": "Get miniapp feed",
+                        "method": "GET",
+                        "endpoint_key": "GET api.mini.test/v1/feed",
+                        "input_schema": {"type": "object", "properties": {}},
+                    },
+                    {
+                        "name": "wx_rpc_profile",
+                        "method": "RPC",
+                        "stack": "wechat-netscene",
+                        "target_process": pkg,
+                        "endpoint_key": "RPC wechat-netscene/cgi-bin/micromsg-bin/getprofile",
+                        "input_schema": {"type": "object", "properties": {}},
+                    },
+                ],
+            }
+            (self.adb_tools_dir / f"{pkg}__wx1111111111111111.json").write_text(
+                json.dumps(sub_contract), encoding="utf-8"
+            )
+
+            # Call wx_shop_feed in bridge mode -> routed to :appbrand1 via sub_app_id/target_process
+            res_ab = aha_cli.call_tool("wx_shop_feed", mode="bridge", format_mode="raw", cfg=cfg, _save_sample=False)
+            self.assertTrue(res_ab["ok"])
+            self.assertEqual(f"{pkg}:appbrand1", res_ab["format"]["data"]["handled_by"])
+
+            # Call wx_rpc_profile -> preferred_client is RPC_QUEUE and routed to main process
+            res_rpc = aha_cli.call_tool("wx_rpc_profile", mode="bridge", format_mode="raw", cfg=cfg, _save_sample=False)
+            self.assertTrue(res_rpc["ok"])
+            self.assertEqual(pkg, res_rpc["format"]["data"]["handled_by"])
+            rpc_sent = seen_calls[-1][1]
+            self.assertEqual("RPC_QUEUE", rpc_sent["preferred_client"])
+            self.assertEqual("/cgi-bin/micromsg-bin/getprofile", rpc_sent["api_name"])
+
+            # Explicit process override routes wx_shop_feed to main process
+            res_override = aha_cli.call_tool(
+                "wx_shop_feed", mode="bridge", process=pkg, format_mode="raw", cfg=cfg, _save_sample=False
+            )
+            self.assertTrue(res_override["ok"])
+            self.assertEqual(pkg, res_override["format"]["data"]["handled_by"])
+
+            # 3. Sub-app isolated auth snapshot lookup + fallback to host snapshot
+            (cap_dir / "auth_snapshot.json").write_text(
+                json.dumps({
+                    "schema_version": "aha.auth_snapshot.v1",
+                    "package_name": pkg,
+                    "hosts": {
+                        "api.mini.test": {
+                            "updated_at_ms": 1000,
+                            "headers": {"Authorization": "Bearer host-fallback"},
+                            "query_params": {"key": "host_k"},
+                            "sub_apps": {
+                                "wx1111111111111111": {
+                                    "updated_at_ms": 2000,
+                                    "headers": {"Authorization": "Bearer mini-1-only"},
+                                    "query_params": {"key": "mini1_k"},
+                                }
+                            },
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            _, snap = aha_cli.load_auth_snapshot(pkg, cfg)
+            h_sub, m_sub = aha_cli._select_snapshot_headers(snap, "api.mini.test", sub_app_id="wx1111111111111111")
+            self.assertEqual("Bearer mini-1-only", h_sub["Authorization"])
+            self.assertEqual("wx1111111111111111@api.mini.test", m_sub)
+
+            h_fb, m_fb = aha_cli._select_snapshot_headers(snap, "api.mini.test", sub_app_id="wx9999999999999999")
+            self.assertEqual("Bearer host-fallback", h_fb["Authorization"])
+            self.assertEqual("api.mini.test", m_fb)
+
+            # 4. MCP dynamic tool list tags sub_app_id in description
+            mcp_srv = aha_mcp.AhaMcpServer(cfg=cfg)
+            tool_map = {t["name"]: t for t in mcp_srv.build_tools_list()}
+            self.assertIn(f"[{pkg}/wx1111111111111111]", tool_map["wx_shop_feed"]["description"])
+            self.assertIn("_process", tool_map["wx_shop_feed"]["inputSchema"]["properties"])
+
+            # 5. capture-policy CLI & MCP allow_protobuf + allow_binary
+            pol_res = aha_cli.manage_capture_policy(pkg, action="set", allow_protobuf=True, cfg=cfg)
+            self.assertTrue(pol_res["ok"])
+            self.assertTrue(pol_res["allow_protobuf"])
+            self.assertTrue(pol_res["bridge_reloaded"])
+
+            ok_bin, bin_res = mcp_srv.call_tool(
+                "aha_capture_policy",
+                {"package": pkg, "action": "allow_binary", "pattern": "POST api.mini.test/pb/*"},
+            )
+            self.assertTrue(ok_bin)
+            self.assertIn("POST api.mini.test/pb/*", bin_res["allow_binary_pattern"])
+        finally:
+            main_srv.shutdown()
+            main_srv.server_close()
+            child_srv.shutdown()
+            child_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

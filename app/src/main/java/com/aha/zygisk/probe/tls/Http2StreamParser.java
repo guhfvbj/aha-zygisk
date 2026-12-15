@@ -1,6 +1,8 @@
 package com.aha.zygisk.probe.tls;
 
+import com.aha.zygisk.capture.CapturePipeline;
 import com.aha.zygisk.capture.CaptureRecord;
+import com.aha.zygisk.capture.TrafficNoiseFilter;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -55,6 +57,8 @@ public final class Http2StreamParser {
         String path = "/";
         String fullUrl = "";
         boolean staticAssetUrl = false;
+        boolean allowBinaryRequest = false;
+        boolean allowBinaryResponse = false;
         boolean skipRequestBody = false;
         boolean skipResponseBody = false;
         boolean authNotifiedOnSkip = false;
@@ -341,9 +345,12 @@ public final class Http2StreamParser {
                 st.fullUrl = HttpBodyDecoder.buildFullUrl(st.scheme, auth, peerHost, peerPort, st.path);
                 st.staticAssetUrl = HttpBodyDecoder.isStaticAssetUrl(st.fullUrl);
                 String reqCt = HttpBodyDecoder.findHeaderIgnoreCase(st.requestHeaders, "content-type");
+                st.allowBinaryRequest = policy.isBinaryAllowed(st.method, st.fullUrl, reqCt);
+                boolean isBinaryReq = HttpBodyDecoder.isBinaryOrMediaContentType(reqCt)
+                        || TrafficNoiseFilter.isProtobufOrGrpcContentType(reqCt);
                 if (st.suppressedByClientProbe
                         || st.staticAssetUrl
-                        || HttpBodyDecoder.isBinaryOrMediaContentType(reqCt)
+                        || (isBinaryReq && !st.allowBinaryRequest)
                         || policy.isHeadersOnlyMode()
                         || policy.shouldSkipEndpoint(st.method, st.fullUrl)) {
                     st.skipRequestBody = true;
@@ -378,13 +385,15 @@ public final class Http2StreamParser {
                 }
                 if (!isInterim) {
                     String respCt = HttpBodyDecoder.findHeaderIgnoreCase(st.responseHeaders, "content-type");
-                    boolean mediaResp = HttpBodyDecoder.isBinaryOrMediaContentType(respCt);
-                    if (mediaResp) {
+                    st.allowBinaryResponse = policy.isBinaryAllowed(st.method, st.fullUrl, respCt);
+                    boolean mediaResp = HttpBodyDecoder.isBinaryOrMediaContentType(respCt)
+                            || TrafficNoiseFilter.isProtobufOrGrpcContentType(respCt);
+                    if (mediaResp && !st.allowBinaryResponse) {
                         st.skipResponseBody = true;
                     }
                     if (st.skipResponseBody && !st.suppressedByClientProbe) {
                         policy.onEarlyBodySkipped();
-                        if (!st.staticAssetUrl && !mediaResp && !st.authNotifiedOnSkip) {
+                        if (!st.staticAssetUrl && !(mediaResp && !st.allowBinaryResponse) && !st.authNotifiedOnSkip) {
                             st.authNotifiedOnSkip = true;
                             policy.onAuthHeadersObserved(st.fullUrl, st.requestHeaders, st.responseHeaders);
                         }
@@ -499,7 +508,11 @@ public final class Http2StreamParser {
             }
             target = st.responseBody;
         }
-        int maxBytes = isReq ? MAX_REQUEST_BODY_BYTES : MAX_RESPONSE_BODY_BYTES;
+        int maxBytes = isReq
+                ? MAX_REQUEST_BODY_BYTES
+                : (st.allowBinaryResponse
+                        ? Math.max(MAX_RESPONSE_BODY_BYTES, CapturePipeline.MAX_BINARY_CAPTURE_BYTES)
+                        : MAX_RESPONSE_BODY_BYTES);
         int room = maxBytes - target.size();
         if (room > 0) {
             int keep = Math.min(room, len);
@@ -543,19 +556,24 @@ public final class Http2StreamParser {
         String respContentType = HttpBodyDecoder.findHeaderIgnoreCase(st.responseHeaders, "content-type");
         String respContentEncoding = HttpBodyDecoder.findHeaderIgnoreCase(st.responseHeaders, "content-encoding");
 
+        int respMaxCap = st.allowBinaryResponse
+                ? Math.max(MAX_RESPONSE_BODY_BYTES, CapturePipeline.MAX_BINARY_CAPTURE_BYTES)
+                : MAX_RESPONSE_BODY_BYTES;
         HttpBodyDecoder.DecodedBody reqDecoded = HttpBodyDecoder.decode(
                 st.requestBody != null ? st.requestBody.toByteArray() : new byte[0],
                 st.requestBodyTruncated,
                 reqContentEncoding,
                 reqContentType,
-                MAX_REQUEST_BODY_BYTES
+                MAX_REQUEST_BODY_BYTES,
+                st.allowBinaryRequest
         );
         HttpBodyDecoder.DecodedBody respDecoded = HttpBodyDecoder.decode(
                 st.responseBody != null ? st.responseBody.toByteArray() : new byte[0],
                 st.responseBodyTruncated,
                 respContentEncoding,
                 respContentType,
-                MAX_RESPONSE_BODY_BYTES
+                respMaxCap,
+                st.allowBinaryResponse
         );
 
         long durationMs = Math.max(0L, (System.nanoTime() - st.startNs) / 1_000_000L);

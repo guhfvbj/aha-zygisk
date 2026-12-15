@@ -29,27 +29,32 @@
 - **宿主进程外（AHA Distiller / `aha` CLI / AHA MCP / AHA Console）**：承担本地流量轮转检视、确定性契约蒸馏、样本池离线格式精炼、分页探测调优与标准 MCP / CLI 能力暴露。
 
 ```text
-日常使用常用 App ──► AHA Runtime 零 ART Hook 多平面静默探测（JSSE TLS HTTP/1.1+HTTP/2 通用兜底 + OkHttp / Retrofit / TTNet / MTOP 责任链）
+日常使用常用 App ──► AHA Runtime 零 ART Hook 多进程静默探测（JSSE TLS HTTP/1.1+HTTP/2 通用兜底 + OkHttp / Retrofit / TTNet / MTOP + 通用 JsBridge / RPC 队列探针框架）
+                          │  （另支持 aha import-capture 外部 HAR / mitm-jsonl 零 Hook 导入）
+                          ▼  （热路径噪音过滤 + 二进制/Protobuf 按策略放行 + 跨进程文件锁 + 精准冗余采样 + 跨重启单调完整度索引）
+                 本地受控轮转原始 NDJSON（按进程分片 capture[-<procTag>]-<ts>-<seq>.jsonl，支持 sub_app_id 子应用维度隔离）
                           │
-                          ▼  （热路径噪音过滤 + 跨层去重 + 精准冗余采样 + 跨重启单调完整度索引）
-                 本地受控轮转原始 NDJSON（宿主私有目录 aha_captures/capture-*.jsonl，单文件与总容量硬上限自动淘汰）
-                          │
-                          ▼  （AHA Distiller tools/distill_ndjson.py 确定性归约 + 样本池离线精炼）
+                          ▼  （AHA Distiller tools/distill_ndjson.py + 无 Schema Protobuf 解包 + 样本池离线精炼）
                声明式协议契约 & 工具定义 ──► AHA MCP / aha CLI ──► 个人 AI 智能体调用
                                                     │
-                                                    ▼（快照优先，按需无头唤醒 + 本地回环 IPC 调度）
-                                        AHA Bridge 宿主执行桥（弱引用复用宿主原生客户端与会话上下文）
+                                                    ▼（子应用/主机快照优先，按需无头唤醒 + 多进程回环桥路由）
+                                        AHA Bridge 多进程宿主执行桥（弱引用复用宿主原生 HTTP / MTOP / RPC 客户端与会话上下文）
 ```
 
 ### 核心能力摘要
 
-1. **端侧通用容器底座与 AHA Console**：Zygisk API v5、`scope.hpp` 严格白名单校验、活跃目录单真源快照读取、`sealed memfd` + `SCM_RIGHTS`（含 SELinux 内联流与模块目录兜底）、移交后立即 `dlclose`、同 `.so` 哈希免重启 DEX/Console 热更新，以及完全离线的 SukiSU Ultra / KernelSU / APatch 内置管理面板（`AHA Console`）。
-2. **多平面零 ART Hook 静默探测**：
+1. **端侧通用多进程容器底座与 AHA Console**：Zygisk API v5、`scope.hpp` 严格白名单与子进程末尾前缀通配（`pkg:*` / `pkg:prefix*`）、活跃目录单真源快照读取、`sealed memfd` + `SCM_RIGHTS`（含 SELinux 内联流与模块目录兜底）、移交后立即 `dlclose`、同 `.so` 哈希免重启 DEX/Console 热更新，以及完全离线的 SukiSU Ultra / KernelSU / APatch 内置管理面板（`AHA Console`）。
+2. **多平面零 ART Hook 静默探测与可插拔容器/RPC 适配器**：
    - **通用 JSSE TLS 兜底平面**：在 `ZygiskEntry.onZygiskLoad()` 早期安装严格 Fail-Open 的优先级 1 `AhaJSSE`（`AhaJsseProvider`）并包装 `HttpsURLConnection` 默认工厂，内置纯 Java HTTP/1.1 与 HTTP/2 + RFC 7541 HPACK 明文流解析器，配合 64 条冷启缓冲与 `CaptureObservationScope` + `CapturePipeline` 跨层去重，零调优覆盖标准/混淆/临时客户端；
-   - **高层框架责任链平面**：结合 `DexStaticHolderIndexer`（APK/DEX 二进制静态持有索引与 `/proc/self/maps`+`/proc/self/mem` 三布局解包 DEX 重构）、`ObjectGraphScanner`、`ChainProxySupport` 与增量多 Activity 补扫，原生适配 OkHttp（含 R8 混淆）、Retrofit、ByteDance TTNet 与 MTOP 过滤链。
-3. **精准冗余、跨重启完整度去重与低功耗采集**：热路径零正则剔除静态资源、埋点心跳与超限包；`CapturedEndpointIndex`（`captured_endpoints.idx`）与 `CapturePolicyRegistry`（`capture_policy.conf`）按端点单调完整度去重；`PreciseRedundancySampler` 合并跨层重复观测并按 FNV-1a JSON 结构指纹保留对照、错误与变体样本；单线程阻塞休眠异步落盘 `.jsonl`。
-4. **省电 `auth_only` 模式、早丢弃与被动鉴权快照**：`Http1StreamParser`/`Http2StreamParser` 在请求/响应头解析完成后立即零分配跳过媒体/二进制与已沉淀响应体；通过 `<captureDir>/settled_endpoints.txt`（支持 `full`/`auth_only`/`errors_only` 免重启热切换）可在日常使用时切入 `auth_only` 省电态，同时通过 `AuthSnapshotVault`（`auth_snapshot.json`，含请求头、Cookie 与鉴权查询参数）持续保鲜会话与版本信息；`webui.sh sync-settled` 自动保留模式指令并对齐 FUSE/SELinux 标签。
-5. **零 UI 无头唤醒、AHA Bridge、`aha` CLI 与 AHA MCP**：端侧 `bridge/` 提供弱引用 + Host 亲和客户端注册表、OkHttp/MTOP 反射执行底座与 `127.0.0.1` 鉴权回环桥 `HostBridgeServer`；进程外提供 `tools/distill_ndjson.py`、`tools/response_formatter.py`、`tools/response_sample_store.py`（本地有界调用样本池，支持每工具保留最近 10 条样本并离线试跑格式规则）、统一 CLI `tools/aha` / `tools/aha_cli.py`（内置 HTTP Keep-Alive 连接池、`page_parallel`/`cursor_sequential`/`none` 分页、429 自适应降并发、`probe-pagination`、`fetch-media`、`samples`、默认快照优先执行与按需 `wake-headless`/`stop-headless` 零 UI 签名刷新）及零依赖 stdio MCP 服务端 `tools/aha_mcp.py`。
+   - **高层框架责任链平面**：结合 `DexStaticHolderIndexer`（APK/DEX 二进制静态持有索引与 `/proc/self/maps`+`/proc/self/mem` 三布局解包 DEX 重构）、`ObjectGraphScanner`、`ChainProxySupport` 与增量多 Activity 补扫，原生适配 OkHttp（含 R8 混淆）、Retrofit、ByteDance TTNet 与 MTOP 过滤链；
+   - **通用应用层容器 & RPC 队列观测框架**：提供面向混合/小程序容器的 `GenericJsBridgeProbe`（SPI `JsBridgeAdapter`，内置微信 `:appbrand*` 的 `WeChatAppBrandAdapter`）与面向私有 RPC 队列的 `GenericRpcSceneProbe` + `RpcProtocolExecutor`（SPI `RpcQueueAdapter` + `ReflectiveObjectSerializer`，内置微信 `NetSceneQueue` 只读观测与写操作安全护栏适配器 `WeChatNetSceneAdapter`），无相关运行环境时 O(1) 跳过零额外扫描开销。
+3. **多进程安全落盘、子应用隔离与二进制/Protobuf 通用解包**：
+   - 子进程采用按进程隔离的 NDJSON 分片名（`capture-<procTag>-<ts>-<seq>.jsonl`）、按进程独立的桥接端点（`.bridge_endpoints/<safe_proc>.json`）以及基于 `CaptureFileLock`（`FileChannel.lock()` + Reload-Merge-AtomicRename）的跨进程安全合并；
+   - `CaptureRecord`、`AuthSnapshotVault`、`distill_ndjson.py`、`aha_cli.py` 与 `aha_mcp.py` 全面支持 `sub_app_id` / `sub_app_name` 子应用维度隔离；
+   - `CapturePolicyRegistry` 新增 `allow_protobuf` 与 `allow_binary_pattern` 放行规则（有界 Base64 落盘），配合纯标准库无 Schema Protobuf/gRPC 解码器 `tools/protobuf_wire.py` 自动还原字段结构树；
+   - `tools/capture_importer.py`（`aha import-capture` / MCP `aha_import_capture`）支持将外部 HAR / `mitm-jsonl` / NDJSON 一键导入为标准 AHA 分片并同步合并 `auth_snapshot.json`。
+4. **省电 `auth_only` 模式、早丢弃与被动鉴权快照**：`Http1StreamParser`/`Http2StreamParser` 在请求/响应头解析完成后立即零分配跳过媒体/非放行二进制与已沉淀响应体；通过 `<captureDir>/settled_endpoints.txt`（支持 `full`/`auth_only`/`errors_only` 免重启热切换）可在日常使用时切入 `auth_only` 省电态，同时通过 `AuthSnapshotVault`（`auth_snapshot.json`，含请求头、Cookie、鉴权查询参数及 `sub_apps` 隔离槽）持续保鲜会话与版本信息；`webui.sh sync-settled` 自动保留模式指令并对齐 FUSE/SELinux 标签。
+5. **零 UI 无头唤醒、多进程 AHA Bridge、`aha` CLI 与 AHA MCP**：端侧 `bridge/` 提供弱引用 + Host 亲和客户端注册表（含 `RPC_QUEUE`）、OkHttp/MTOP/RPC 反射执行底座与 `127.0.0.1` 鉴权回环桥 `HostBridgeServer`；进程外提供 `tools/distill_ndjson.py`、`tools/protobuf_wire.py`、`tools/capture_importer.py`、`tools/response_formatter.py`、`tools/response_sample_store.py`、统一 CLI `tools/aha` / `tools/aha_cli.py`（支持多进程 `--process` / `target_process` / `sub_app_id` 路由、HTTP Keep-Alive 连接池、`page_parallel`/`cursor_sequential`/`none` 分页、`probe-pagination`、`fetch-media`、`samples`、`import-capture` 与默认快照优先执行）及零依赖 stdio MCP 服务端 `tools/aha_mcp.py`。
 
 ---
 
@@ -86,21 +91,23 @@ aha-zygisk/
 │       │       ├── ZygiskEntry.java            # Native 移交入口与 Application 就绪等待
 │       │       ├── RuntimeBootstrap.java       # 插件调度与 Application 替换重绑
 │       │       ├── runtime/                    # HostPlugin, PluginRegistry, ChainProxySupport, ObjectGraphScanner, DexStaticHolderIndexer, WeakIdentitySet, RuntimeLogger
-│       │       ├── probe/                      # NetworkProbe, TrafficProbePlugin, OkHttp/Retrofit/ByteDanceTtnet/Mtop/JsseTlsNetworkProbe + tls/ (AhaJsseProvider, HTTP/1.1, HTTP/2, HPACK)
-│       │       ├── capture/                    # CaptureObservationScope, CapturedEndpointIndex, CapturePolicyRegistry, SettledEndpointRegistry, AuthSnapshotVault, TrafficNoiseFilter, EndpointNormalizer, PreciseRedundancySampler, PageContextTracker, RotatingNdjsonWriter, CapturePipeline
-│       │       ├── bridge/                     # HostClientRegistry, HostBridgeServer, ProtocolRequest/Response, Composite/OkHttp/MtopProtocolExecutor
+│       │       ├── probe/                      # NetworkProbe, TrafficProbePlugin, OkHttp/Retrofit/ByteDanceTtnet/Mtop/GenericJsBridge/GenericRpcScene/JsseTlsNetworkProbe + tls/ + jsbridge/ + rpc/
+│       │       ├── capture/                    # CaptureFileLock, CaptureObservationScope, CapturedEndpointIndex, CapturePolicyRegistry, SettledEndpointRegistry, AuthSnapshotVault, TrafficNoiseFilter, EndpointNormalizer, PreciseRedundancySampler, PageContextTracker, RotatingNdjsonWriter, CapturePipeline
+│       │       ├── bridge/                     # HostClientRegistry, HostBridgeServer, ProtocolRequest/Response, Composite/OkHttp/Mtop/RpcProtocolExecutor
 │       │       └── sample/                     # SampleNoopPlugin
 │       └── test/
-│           ├── cpp/scope_test.cpp              # C++ 作用域解析离线单测
-│           └── java/com/aha/zygisk/            # 15 组离线 JUnit 4 单元测试
+│           ├── cpp/scope_test.cpp              # C++ 作用域解析与后缀通配离线单测
+│           └── java/com/aha/zygisk/            # 18 组离线 JUnit 4 单元测试
 ├── tools/
 │   ├── aha                                     # POSIX Shell 便捷入口（调用 tools/aha_cli.py）
-│   ├── aha_cli.py                              # 统一管理、蒸馏、同步、样本精炼与工具调用 CLI
+│   ├── aha_cli.py                              # 统一管理、导入、蒸馏、同步、样本精炼与多进程工具调用 CLI
 │   ├── aha_mcp.py                              # AHA MCP — 零依赖标准 MCP JSON-RPC 2.0 stdio 服务端
-│   ├── distill_ndjson.py                       # AHA Distiller — 纯标准库进程外 NDJSON 契约蒸馏引擎
+│   ├── capture_importer.py                     # 外部抓包导入引擎（HAR / mitm-jsonl / NDJSON -> AHA 分片与快照）
+│   ├── distill_ndjson.py                       # AHA Distiller — 纯标准库进程外 NDJSON 契约蒸馏引擎（含子应用分组）
+│   ├── protobuf_wire.py                        # 纯标准库无 Schema Protobuf / gRPC 帧解码器
 │   ├── response_formatter.py                   # 声明式响应裁剪与 Markdown/JSON 格式化引擎
 │   ├── response_sample_store.py                # 有界调用响应样本池与离线格式试跑诊断
-│   └── tests/                                  # 5 组离线 Python 单元测试
+│   └── tests/                                  # 7 组离线 Python 单元测试
 ├── webui-src/                                  # AHA Console Vue 3 + Vite 源码与 Node 单元测试
 └── zygisk-module/                              # module.prop, scope.conf, customize.sh, action.sh, webui.sh, webroot/, META-INF/
 ```

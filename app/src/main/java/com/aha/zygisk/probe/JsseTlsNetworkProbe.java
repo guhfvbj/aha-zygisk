@@ -75,6 +75,12 @@ public final class JsseTlsNetworkProbe implements NetworkProbe {
         }
 
         @Override
+        public boolean isBinaryAllowed(String method, String url, String contentType) {
+            CapturePipeline p = livePipeline;
+            return p != null && p.isBinaryPayloadAllowed(method, url, contentType);
+        }
+
+        @Override
         public void onAuthHeadersObserved(
                 String url,
                 Map<String, String> requestHeaders,
@@ -291,7 +297,7 @@ public final class JsseTlsNetworkProbe implements NetworkProbe {
                 return false;
             }
             long respLen = raw.responseBody != null ? raw.responseBody.length() : -1L;
-            if (p.shouldSkipResponse(raw.responseContentType, respLen)) {
+            if (p.shouldSkipResponse(raw.method, raw.url, raw.responseContentType, respLen)) {
                 return false;
             }
             CaptureRecord enriched = raw.toBuilder()

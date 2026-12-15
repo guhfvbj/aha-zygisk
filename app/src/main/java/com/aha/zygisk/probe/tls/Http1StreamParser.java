@@ -1,6 +1,8 @@
 package com.aha.zygisk.probe.tls;
 
+import com.aha.zygisk.capture.CapturePipeline;
 import com.aha.zygisk.capture.CaptureRecord;
+import com.aha.zygisk.capture.TrafficNoiseFilter;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -40,6 +42,7 @@ public final class Http1StreamParser {
         final String contentEncoding;
         final boolean suppressedByClientProbe;
         final boolean staticAssetUrl;
+        final boolean allowBinaryRequest;
         final boolean skipBodyOnRequest;
         byte[] rawBody;
         boolean rawBodyTruncated;
@@ -55,6 +58,7 @@ public final class Http1StreamParser {
                 String contentEncoding,
                 boolean suppressedByClientProbe,
                 boolean staticAssetUrl,
+                boolean allowBinaryRequest,
                 boolean skipBodyOnRequest
         ) {
             this.startMs = startMs;
@@ -66,6 +70,7 @@ public final class Http1StreamParser {
             this.contentEncoding = contentEncoding;
             this.suppressedByClientProbe = suppressedByClientProbe;
             this.staticAssetUrl = staticAssetUrl;
+            this.allowBinaryRequest = allowBinaryRequest;
             this.skipBodyOnRequest = skipBodyOnRequest;
         }
     }
@@ -113,6 +118,7 @@ public final class Http1StreamParser {
     private Map<String, String> respHeaders = new LinkedHashMap<>();
     private String respContentType = "";
     private String respContentEncoding = "";
+    private boolean respAllowBinary = false;
     private boolean respSkipBody = false;
 
     public Http1StreamParser(
@@ -296,7 +302,8 @@ public final class Http1StreamParser {
                 case STATE_BODY_FIXED: {
                     int take = (int) Math.min(respRemaining, (long) (end - idx));
                     if (!respSkipBody) {
-                        appendBounded(respBodyBuf, buf, idx, take, MAX_RESPONSE_BODY_BYTES, false);
+                        int cap = respAllowBinary ? Math.max(MAX_RESPONSE_BODY_BYTES, CapturePipeline.MAX_BINARY_CAPTURE_BYTES) : MAX_RESPONSE_BODY_BYTES;
+                        appendBounded(respBodyBuf, buf, idx, take, cap, false);
                     }
                     idx += take;
                     respRemaining -= take;
@@ -332,7 +339,8 @@ public final class Http1StreamParser {
                 case STATE_BODY_CHUNK_DATA: {
                     int take = (int) Math.min(respRemaining, (long) (end - idx));
                     if (!respSkipBody) {
-                        appendBounded(respBodyBuf, buf, idx, take, MAX_RESPONSE_BODY_BYTES, false);
+                        int cap = respAllowBinary ? Math.max(MAX_RESPONSE_BODY_BYTES, CapturePipeline.MAX_BINARY_CAPTURE_BYTES) : MAX_RESPONSE_BODY_BYTES;
+                        appendBounded(respBodyBuf, buf, idx, take, cap, false);
                     }
                     idx += take;
                     respRemaining -= take;
@@ -366,7 +374,8 @@ public final class Http1StreamParser {
                 case STATE_BODY_CLOSE_DELIMITED: {
                     int take = end - idx;
                     if (!respSkipBody) {
-                        appendBounded(respBodyBuf, buf, idx, take, MAX_RESPONSE_BODY_BYTES, false);
+                        int cap = respAllowBinary ? Math.max(MAX_RESPONSE_BODY_BYTES, CapturePipeline.MAX_BINARY_CAPTURE_BYTES) : MAX_RESPONSE_BODY_BYTES;
+                        appendBounded(respBodyBuf, buf, idx, take, cap, false);
                     }
                     idx = end;
                     break;
@@ -422,9 +431,12 @@ public final class Http1StreamParser {
         long contentLength = parseContentLength(HttpBodyDecoder.findHeaderIgnoreCase(headers, "content-length"));
 
         boolean isStaticAsset = HttpBodyDecoder.isStaticAssetUrl(url);
+        boolean allowBinReq = policy.isBinaryAllowed(method, url, contentType);
+        boolean isBinaryReq = HttpBodyDecoder.isBinaryOrMediaContentType(contentType)
+                || TrafficNoiseFilter.isProtobufOrGrpcContentType(contentType);
         boolean skipOnReq = clientProbeActive
                 || isStaticAsset
-                || HttpBodyDecoder.isBinaryOrMediaContentType(contentType)
+                || (isBinaryReq && !allowBinReq)
                 || policy.isHeadersOnlyMode()
                 || policy.shouldSkipEndpoint(method, url);
 
@@ -438,6 +450,7 @@ public final class Http1StreamParser {
                 contentEncoding,
                 clientProbeActive,
                 isStaticAsset,
+                allowBinReq,
                 skipOnReq
         );
         if (pendingRequests.size() >= MAX_PENDING_REQUESTS) {
@@ -520,12 +533,15 @@ public final class Http1StreamParser {
         respBodyTruncated = false;
 
         PendingRequest headReq = pendingRequests.peekFirst();
-        boolean mediaResp = HttpBodyDecoder.isBinaryOrMediaContentType(respContentType);
+        boolean allowBinResp = headReq != null && policy.isBinaryAllowed(headReq.method, headReq.url, respContentType);
+        boolean mediaResp = HttpBodyDecoder.isBinaryOrMediaContentType(respContentType)
+                || TrafficNoiseFilter.isProtobufOrGrpcContentType(respContentType);
         boolean reqSkip = headReq != null && headReq.skipBodyOnRequest;
-        respSkipBody = reqSkip || mediaResp;
+        respAllowBinary = allowBinResp;
+        respSkipBody = reqSkip || (mediaResp && !allowBinResp);
         if (respSkipBody && (headReq == null || !headReq.suppressedByClientProbe)) {
             policy.onEarlyBodySkipped();
-            if (headReq != null && !headReq.staticAssetUrl && !mediaResp) {
+            if (headReq != null && !headReq.staticAssetUrl && !(mediaResp && !allowBinResp)) {
                 policy.onAuthHeadersObserved(headReq.url, headReq.headers, respHeaders);
             }
         }
@@ -554,6 +570,7 @@ public final class Http1StreamParser {
     private void finishServerResponse() {
         PendingRequest req = pendingRequests.pollFirst();
         boolean skipBody = respSkipBody;
+        boolean allowBinResp = respAllowBinary;
         byte[] rawRespBytes = skipBody ? new byte[0] : respBodyBuf.toByteArray();
         boolean rawRespTruncated = respBodyTruncated;
         int code = respStatusCode;
@@ -563,6 +580,7 @@ public final class Http1StreamParser {
 
         respBodyBuf.reset();
         respBodyTruncated = false;
+        respAllowBinary = false;
         respSkipBody = false;
         respRemaining = 0L;
         respStatusCode = 0;
@@ -586,10 +604,15 @@ public final class Http1StreamParser {
 
         byte[] rawReqBytes = req.bodyComplete ? req.rawBody : reqBodyBuf.toByteArray();
         boolean rawReqTrunc = req.bodyComplete ? req.rawBodyTruncated : reqBodyTruncated;
+        int respMaxCap = allowBinResp
+                ? Math.max(MAX_RESPONSE_BODY_BYTES, CapturePipeline.MAX_BINARY_CAPTURE_BYTES)
+                : MAX_RESPONSE_BODY_BYTES;
         HttpBodyDecoder.DecodedBody reqBody = HttpBodyDecoder.decode(
-                rawReqBytes, rawReqTrunc, req.contentEncoding, req.contentType, MAX_REQUEST_BODY_BYTES);
+                rawReqBytes, rawReqTrunc, req.contentEncoding, req.contentType,
+                MAX_REQUEST_BODY_BYTES, req.allowBinaryRequest);
         HttpBodyDecoder.DecodedBody respBody = HttpBodyDecoder.decode(
-                rawRespBytes, rawRespTruncated, rContentEncoding, rContentType, MAX_RESPONSE_BODY_BYTES);
+                rawRespBytes, rawRespTruncated, rContentEncoding, rContentType,
+                respMaxCap, allowBinResp);
 
         long durationMs = Math.max(0L, (System.nanoTime() - req.startNs) / 1_000_000L);
         CaptureRecord record = CaptureRecord.builder()

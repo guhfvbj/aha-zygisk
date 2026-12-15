@@ -11,6 +11,7 @@ import com.aha.zygisk.probe.JsseTlsNetworkProbe;
 import com.aha.zygisk.runtime.AppRuntimeContext;
 import com.aha.zygisk.runtime.RuntimeLogger;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
@@ -26,9 +27,14 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -47,13 +53,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class HostBridgeServer {
 
     public static final String ENDPOINT_FILENAME = ".bridge_endpoint";
+    public static final String ENDPOINTS_DIRNAME = ".bridge_endpoints";
     private static final int MAX_REQUEST_BYTES = 256 * 1024;
     private static final int SOCKET_TIMEOUT_MS = 15_000;
     private static final int MAX_WORKERS = 4;
     private static final int WORKER_QUEUE_CAPACITY = 16;
 
     private final File endpointFile;
+    private final File processEndpointFile;
     private final String packageName;
+    private final String processName;
+    private final boolean mainProcess;
     private final HostClientRegistry registry;
     private final CompositeProtocolExecutor executor;
     private final AppRuntimeContext runtimeContext;
@@ -65,11 +75,14 @@ public final class HostBridgeServer {
     private final String authToken;
     private final byte[] authTokenBytes;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final Set<String> activeSubAppIds = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Object metaWriteLock = new Object();
 
     private volatile ServerSocket serverSocket;
     private volatile Thread acceptThread;
     private volatile ExecutorService workerPool;
     private volatile int boundPort = 0;
+    private volatile long startedAtMs = 0L;
 
     public HostBridgeServer(
             File captureDir,
@@ -118,8 +131,18 @@ public final class HostBridgeServer {
             CapturedEndpointIndex capturedIndex,
             CapturePolicyRegistry policyRegistry
     ) {
-        this.endpointFile = captureDir != null ? new File(captureDir, ENDPOINT_FILENAME) : null;
         this.packageName = packageName != null ? packageName : "";
+        String resolvedProc = (runtimeContext != null && !runtimeContext.getProcessName().isEmpty())
+                ? runtimeContext.getProcessName()
+                : this.packageName;
+        this.processName = resolvedProc;
+        this.mainProcess = resolvedProc.isEmpty()
+                || resolvedProc.equals(this.packageName)
+                || resolvedProc.indexOf(':') < 0;
+        this.endpointFile = captureDir != null ? new File(captureDir, ENDPOINT_FILENAME) : null;
+        this.processEndpointFile = captureDir != null
+                ? new File(new File(captureDir, ENDPOINTS_DIRNAME), sanitizeProcessName(resolvedProc) + ".json")
+                : null;
         this.registry = registry;
         this.executor = executor;
         this.runtimeContext = runtimeContext;
@@ -131,6 +154,29 @@ public final class HostBridgeServer {
         this.authTokenBytes = this.authToken.getBytes(StandardCharsets.UTF_8);
     }
 
+    /**
+     * Converts a concrete Android process name into a safe single-segment filename stem
+     * (for example {@code com.tencent.mm:appbrand1} -> {@code com.tencent.mm__appbrand1}).
+     */
+    public static String sanitizeProcessName(String procName) {
+        if (procName == null || procName.trim().isEmpty()) {
+            return "default";
+        }
+        String replaced = procName.trim().replace(":", "__");
+        StringBuilder sb = new StringBuilder(replaced.length());
+        for (int i = 0; i < replaced.length(); i++) {
+            char c = replaced.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        String out = sb.toString();
+        return out.isEmpty() ? "default" : out;
+    }
+
     public boolean start() {
         if (!running.compareAndSet(false, true)) {
             return true;
@@ -140,6 +186,7 @@ public final class HostBridgeServer {
             ServerSocket ss = new ServerSocket(0, 8, loopback);
             this.serverSocket = ss;
             this.boundPort = ss.getLocalPort();
+            this.startedAtMs = System.currentTimeMillis();
 
             this.workerPool = new ThreadPoolExecutor(
                     1,
@@ -163,7 +210,7 @@ public final class HostBridgeServer {
             accepter.start();
 
             RuntimeLogger.i("HostBridgeServer listening on 127.0.0.1:" + boundPort
-                    + " (package=" + packageName + ")");
+                    + " (package=" + packageName + ", process=" + processName + ")");
             return true;
         } catch (Throwable t) {
             running.set(false);
@@ -195,6 +242,41 @@ public final class HostBridgeServer {
 
     public File getEndpointFile() {
         return endpointFile;
+    }
+
+    public File getProcessEndpointFile() {
+        return processEndpointFile;
+    }
+
+    public String getProcessName() {
+        return processName;
+    }
+
+    public boolean isMainProcess() {
+        return mainProcess;
+    }
+
+    /**
+     * Dynamically advertises a hosted sub-app ID (such as a mini-app ID) in this process's
+     * endpoint metadata so out-of-process tools can route directly to this process bridge.
+     */
+    public void registerSubAppId(String subAppId) {
+        if (subAppId == null) {
+            return;
+        }
+        String trimmed = subAppId.trim();
+        if (trimmed.isEmpty() || activeSubAppIds.size() >= 64) {
+            return;
+        }
+        if (activeSubAppIds.add(trimmed) && running.get() && boundPort > 0) {
+            writeEndpointMetadata();
+        }
+    }
+
+    public List<String> getActiveSubAppIds() {
+        List<String> list = new ArrayList<>(activeSubAppIds);
+        Collections.sort(list);
+        return Collections.unmodifiableList(list);
     }
 
     private void acceptLoop() {
@@ -281,14 +363,17 @@ public final class HostBridgeServer {
         try {
             out.put("ok", true);
             out.put("package", packageName);
+            out.put("process", processName);
             out.put("pid", resolvePid());
             out.put("port", boundPort);
+            out.put("sub_app_ids", new JSONArray(getActiveSubAppIds()));
             JSONObject clients = new JSONObject();
             if (registry != null) {
                 clients.put("okhttp", registry.countAlive(HostClientRegistry.ClientType.OKHTTP));
                 clients.put("retrofit", registry.countAlive(HostClientRegistry.ClientType.RETROFIT));
                 clients.put("mtop", registry.countAlive(HostClientRegistry.ClientType.MTOP));
                 clients.put("ttnet", registry.countAlive(HostClientRegistry.ClientType.TTNET));
+                clients.put("rpc_queue", registry.countAlive(HostClientRegistry.ClientType.RPC_QUEUE));
             }
             out.put("clients", clients);
             out.put("settled_rules", settledRegistry != null ? settledRegistry.getRuleCount() : 0);
@@ -300,8 +385,10 @@ public final class HostBridgeServer {
             out.put("capture_mode", settledRegistry != null ? settledRegistry.getExternalModeName() : "full");
             out.put("dedup_mode", policyRegistry != null ? policyRegistry.getDedupModeName() : "once_complete");
             out.put("upgrade_on_new_params", policyRegistry == null || policyRegistry.isUpgradeOnNewParams());
+            out.put("allow_protobuf", policyRegistry != null && policyRegistry.isAllowProtobuf());
             out.put("policy_include_count", policyRegistry != null ? policyRegistry.getIncludeRuleCount() : 0);
             out.put("policy_exclude_count", policyRegistry != null ? policyRegistry.getExcludeRuleCount() : 0);
+            out.put("policy_allow_binary_count", policyRegistry != null ? policyRegistry.getAllowBinaryRuleCount() : 0);
             out.put("policy_skipped", policyRegistry != null ? policyRegistry.getSuppressedCount() : 0L);
             out.put("auth_hosts", authVault != null ? authVault.getHostCount() : 0);
             JsseTlsNetworkProbe jsse = JsseTlsNetworkProbe.getInstance();
@@ -342,8 +429,10 @@ public final class HostBridgeServer {
             out.put("capture_mode", settledRegistry != null ? settledRegistry.getExternalModeName() : "full");
             out.put("dedup_mode", policyRegistry != null ? policyRegistry.getDedupModeName() : "once_complete");
             out.put("upgrade_on_new_params", policyRegistry == null || policyRegistry.isUpgradeOnNewParams());
+            out.put("allow_protobuf", policyRegistry != null && policyRegistry.isAllowProtobuf());
             out.put("policy_include_count", policyRegistry != null ? policyRegistry.getIncludeRuleCount() : 0);
             out.put("policy_exclude_count", policyRegistry != null ? policyRegistry.getExcludeRuleCount() : 0);
+            out.put("policy_allow_binary_count", policyRegistry != null ? policyRegistry.getAllowBinaryRuleCount() : 0);
             out.put("captured_index_complete", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
             out.put("captured_index_partial", capturedIndex != null ? capturedIndex.getPartialCount() : 0);
             out.put("jsse_passthrough", jsse.shouldBypassNewSocket());
@@ -368,8 +457,10 @@ public final class HostBridgeServer {
             out.put("capture_mode", settledRegistry != null ? settledRegistry.getExternalModeName() : "full");
             out.put("dedup_mode", policyRegistry != null ? policyRegistry.getDedupModeName() : "once_complete");
             out.put("upgrade_on_new_params", policyRegistry == null || policyRegistry.isUpgradeOnNewParams());
+            out.put("allow_protobuf", policyRegistry != null && policyRegistry.isAllowProtobuf());
             out.put("policy_include_count", policyRegistry != null ? policyRegistry.getIncludeRuleCount() : 0);
             out.put("policy_exclude_count", policyRegistry != null ? policyRegistry.getExcludeRuleCount() : 0);
+            out.put("policy_allow_binary_count", policyRegistry != null ? policyRegistry.getAllowBinaryRuleCount() : 0);
             out.put("captured_index_complete", capturedIndex != null ? capturedIndex.getCompleteCount() : 0);
             out.put("captured_index_partial", capturedIndex != null ? capturedIndex.getPartialCount() : 0);
         } catch (Throwable ignored) {
@@ -499,6 +590,7 @@ public final class HostBridgeServer {
         b.body(json.optString("body", ""));
         b.needEcode(json.optBoolean("need_ecode", false));
         b.needSession(json.optBoolean("need_session", false));
+        b.allowUnsafeRpc(json.optBoolean("allow_unsafe_rpc", false));
         int timeoutMs = json.optInt("timeout_ms", 15000);
         if (timeoutMs > 0) {
             b.timeoutMs(timeoutMs);
@@ -538,45 +630,75 @@ public final class HostBridgeServer {
     }
 
     private void writeEndpointMetadata() {
-        if (endpointFile == null) {
+        if (processEndpointFile == null && endpointFile == null) {
             return;
         }
-        try {
-            File parent = endpointFile.getParentFile();
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs();
-            }
-            JSONObject meta = new JSONObject();
-            meta.put("port", boundPort);
-            meta.put("token", authToken);
-            meta.put("pid", resolvePid());
-            meta.put("package", packageName);
-            meta.put("started_at_ms", System.currentTimeMillis());
-            byte[] payload = (meta.toString() + "\n").getBytes(StandardCharsets.UTF_8);
+        synchronized (metaWriteLock) {
+            try {
+                JSONObject meta = new JSONObject();
+                meta.put("port", boundPort);
+                meta.put("token", authToken);
+                meta.put("pid", resolvePid());
+                meta.put("package", packageName);
+                meta.put("process", processName);
+                meta.put("sub_app_ids", new JSONArray(getActiveSubAppIds()));
+                meta.put("started_at_ms", startedAtMs > 0L ? startedAtMs : System.currentTimeMillis());
+                byte[] payload = (meta.toString() + "\n").getBytes(StandardCharsets.UTF_8);
 
-            File tmp = new File(parent, ENDPOINT_FILENAME + ".tmp." + System.nanoTime());
-            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                if (processEndpointFile != null) {
+                    writeAtomically(processEndpointFile, payload);
+                }
+                // Preserve legacy .bridge_endpoint exclusively for the main process so child
+                // processes never overwrite or delete the main process endpoint file.
+                if (mainProcess && endpointFile != null) {
+                    writeAtomically(endpointFile, payload);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void writeAtomically(File target, byte[] payload) throws IOException {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        File tmp = new File(parent, "." + target.getName() + ".tmp." + System.nanoTime());
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(payload);
+            fos.flush();
+        }
+        if (!tmp.renameTo(target)) {
+            try (FileOutputStream fos = new FileOutputStream(target)) {
                 fos.write(payload);
                 fos.flush();
             }
-            if (!tmp.renameTo(endpointFile)) {
-                try (FileOutputStream fos = new FileOutputStream(endpointFile)) {
-                    fos.write(payload);
-                    fos.flush();
-                }
-                tmp.delete();
-            }
-        } catch (Throwable ignored) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
         }
     }
 
     private void deleteEndpointFile() {
-        if (endpointFile == null) return;
-        try {
-            if (endpointFile.exists()) {
-                endpointFile.delete();
+        synchronized (metaWriteLock) {
+            if (processEndpointFile != null) {
+                try {
+                    if (processEndpointFile.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        processEndpointFile.delete();
+                    }
+                } catch (Throwable ignored) {
+                }
             }
-        } catch (Throwable ignored) {
+            if (mainProcess && endpointFile != null) {
+                try {
+                    if (endpointFile.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        endpointFile.delete();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 

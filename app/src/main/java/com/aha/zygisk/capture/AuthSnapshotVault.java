@@ -41,8 +41,10 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class AuthSnapshotVault {
 
     public static final String FILENAME = "auth_snapshot.json";
+    public static final String LOCK_FILENAME = ".auth_snapshot.lock";
     public static final String SCHEMA_VERSION = "aha.auth_snapshot.v1";
     public static final int MAX_HOSTS = 32;
+    public static final int MAX_SUB_APPS_PER_HOST = 32;
     public static final int MAX_HEADER_VALUE_LEN = 8192;
     public static final int MAX_SNAPSHOT_FILE_BYTES = 512 * 1024;
     public static final long DEFAULT_HOST_FLUSH_INTERVAL_MS = 60_000L;
@@ -106,8 +108,19 @@ public final class AuthSnapshotVault {
             "skey",
             "uid",
             "mid",
-            "appkey"
+            "appkey",
+            "pass_ticket",
+            "uin",
+            "key"
     )));
+
+    private static final class SubAppState {
+        long updatedAtMs;
+        boolean staleFromPrevVersion;
+        final LinkedHashMap<String, String> headers = new LinkedHashMap<>();
+        final LinkedHashMap<String, String> cookies = new LinkedHashMap<>();
+        final LinkedHashMap<String, String> queryParams = new LinkedHashMap<>();
+    }
 
     private static final class HostState {
         long updatedAtMs;
@@ -117,9 +130,16 @@ public final class AuthSnapshotVault {
         final LinkedHashMap<String, String> headers = new LinkedHashMap<>();
         final LinkedHashMap<String, String> cookies = new LinkedHashMap<>();
         final LinkedHashMap<String, String> queryParams = new LinkedHashMap<>();
+        final LinkedHashMap<String, SubAppState> subApps = new LinkedHashMap<String, SubAppState>(8, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, SubAppState> eldest) {
+                return size() > MAX_SUB_APPS_PER_HOST;
+            }
+        };
     }
 
     private final File snapshotFile;
+    private final File lockFile;
     private final String packageName;
     private final String appVersionName;
     private final long appVersionCode;
@@ -168,6 +188,9 @@ public final class AuthSnapshotVault {
             Clock clock
     ) {
         this.snapshotFile = snapshotFile;
+        this.lockFile = (snapshotFile != null && snapshotFile.getParentFile() != null)
+                ? new File(snapshotFile.getParentFile(), LOCK_FILENAME)
+                : null;
         this.packageName = packageName != null ? packageName : "";
         this.appVersionName = appVersionName != null ? appVersionName : "";
         this.appVersionCode = Math.max(0L, appVersionCode);
@@ -213,6 +236,20 @@ public final class AuthSnapshotVault {
      * from an observed exchange. Safe to invoke from any probe or bridge execution path; never throws.
      */
     public void observe(String url, Map<String, String> requestHeaders, Map<String, String> responseHeaders) {
+        observe(url, requestHeaders, responseHeaders, "");
+    }
+
+    /**
+     * Passively records authentication/session headers and query parameters for {@code url},
+     * optionally isolated under {@code subAppId} (e.g. a mini-app identifier) so sibling sub-apps
+     * sharing the same API host never overwrite each other's credentials.
+     */
+    public void observe(
+            String url,
+            Map<String, String> requestHeaders,
+            Map<String, String> responseHeaders,
+            String subAppId
+    ) {
         if (url == null || url.isEmpty()) {
             return;
         }
@@ -221,14 +258,14 @@ public final class AuthSnapshotVault {
             return;
         }
         Map<String, String> authQueryParams = extractAuthQueryParams(parsed.queryParams);
-        observeHost(parsed.host, requestHeaders, responseHeaders, authQueryParams);
+        observeHost(parsed.host, requestHeaders, responseHeaders, authQueryParams, subAppId);
     }
 
     /**
      * Passively records authentication/session headers directly for a known {@code host}.
      */
     public void observeHost(String rawHost, Map<String, String> requestHeaders, Map<String, String> responseHeaders) {
-        observeHost(rawHost, requestHeaders, responseHeaders, null);
+        observeHost(rawHost, requestHeaders, responseHeaders, null, "");
     }
 
     /**
@@ -240,6 +277,20 @@ public final class AuthSnapshotVault {
             Map<String, String> responseHeaders,
             Map<String, String> queryParams
     ) {
+        observeHost(rawHost, requestHeaders, responseHeaders, queryParams, "");
+    }
+
+    /**
+     * Passively records authentication/session headers and query parameters directly for a known
+     * {@code host}, optionally scoped under {@code subAppId}.
+     */
+    public void observeHost(
+            String rawHost,
+            Map<String, String> requestHeaders,
+            Map<String, String> responseHeaders,
+            Map<String, String> queryParams,
+            String rawSubAppId
+    ) {
         if (rawHost == null) {
             return;
         }
@@ -247,6 +298,7 @@ public final class AuthSnapshotVault {
         if (host.isEmpty()) {
             return;
         }
+        String subAppId = rawSubAppId != null ? rawSubAppId.trim() : "";
         boolean hasReq = requestHeaders != null && !requestHeaders.isEmpty();
         boolean hasResp = responseHeaders != null && !responseHeaders.isEmpty();
         boolean hasQuery = queryParams != null && !queryParams.isEmpty();
@@ -272,44 +324,39 @@ public final class AuthSnapshotVault {
                 if (state == null) {
                     state = new HostState();
                     hosts.put(host, state);
-                } else if (state.staleFromPrevVersion && (!filteredReq.isEmpty() || !filteredQuery.isEmpty())) {
-                    // Replace headers, cookies, and query params from an older app version once fresh request data arrives.
-                    state.headers.clear();
-                    state.cookies.clear();
-                    state.queryParams.clear();
-                    state.staleFromPrevVersion = false;
                 }
 
-                if (!filteredReq.isEmpty()) {
-                    for (Map.Entry<String, String> e : filteredReq.entrySet()) {
-                        String k = e.getKey();
-                        String v = e.getValue();
-                        if ("cookie".equalsIgnoreCase(k)) {
-                            parseCookieHeader(v, state.cookies);
-                        }
-                        putCaseInsensitive(state.headers, k, v);
+                if (subAppId.isEmpty()) {
+                    if (state.staleFromPrevVersion && (!filteredReq.isEmpty() || !filteredQuery.isEmpty())) {
+                        state.headers.clear();
+                        state.cookies.clear();
+                        state.queryParams.clear();
+                        state.staleFromPrevVersion = false;
+                    }
+                    applyAuthUpdate(state.headers, state.cookies, state.queryParams,
+                            filteredReq, setCookieRaw, filteredQuery);
+                } else {
+                    SubAppState sub = state.subApps.get(subAppId);
+                    if (sub == null) {
+                        sub = new SubAppState();
+                        state.subApps.put(subAppId, sub);
+                    } else if (sub.staleFromPrevVersion && (!filteredReq.isEmpty() || !filteredQuery.isEmpty())) {
+                        sub.headers.clear();
+                        sub.cookies.clear();
+                        sub.queryParams.clear();
+                        sub.staleFromPrevVersion = false;
+                    }
+                    applyAuthUpdate(sub.headers, sub.cookies, sub.queryParams,
+                            filteredReq, setCookieRaw, filteredQuery);
+                    if (sub.headers.isEmpty() && sub.cookies.isEmpty() && sub.queryParams.isEmpty()) {
+                        state.subApps.remove(subAppId);
+                    } else {
+                        sub.updatedAtMs = now;
                     }
                 }
 
-                if (!filteredQuery.isEmpty()) {
-                    for (Map.Entry<String, String> e : filteredQuery.entrySet()) {
-                        putCaseInsensitive(state.queryParams, e.getKey(), e.getValue());
-                    }
-                }
-
-                boolean cookiesUpdatedByResponse = false;
-                if (!setCookieRaw.isEmpty()) {
-                    cookiesUpdatedByResponse = parseSetCookieHeader(setCookieRaw, state.cookies);
-                }
-
-                if (!state.cookies.isEmpty()) {
-                    String synthesized = buildCookieHeader(state.cookies);
-                    if (!synthesized.isEmpty() && (cookiesUpdatedByResponse || !containsKeyIgnoreCase(state.headers, "cookie"))) {
-                        putCaseInsensitive(state.headers, "Cookie", capValue(synthesized));
-                    }
-                }
-
-                if (state.headers.isEmpty() && state.cookies.isEmpty() && state.queryParams.isEmpty()) {
+                if (state.headers.isEmpty() && state.cookies.isEmpty()
+                        && state.queryParams.isEmpty() && state.subApps.isEmpty()) {
                     if (isNewHost) {
                         hosts.remove(host);
                     }
@@ -338,6 +385,42 @@ public final class AuthSnapshotVault {
             }
         } catch (Throwable ignored) {
             // Strictly fail-open: never disrupt host application traffic.
+        }
+    }
+
+    private static void applyAuthUpdate(
+            Map<String, String> targetHeaders,
+            Map<String, String> targetCookies,
+            Map<String, String> targetQueryParams,
+            Map<String, String> filteredReq,
+            String setCookieRaw,
+            Map<String, String> filteredQuery
+    ) {
+        if (!filteredReq.isEmpty()) {
+            for (Map.Entry<String, String> e : filteredReq.entrySet()) {
+                String k = e.getKey();
+                String v = e.getValue();
+                if ("cookie".equalsIgnoreCase(k)) {
+                    parseCookieHeader(v, targetCookies);
+                }
+                putCaseInsensitive(targetHeaders, k, v);
+            }
+        }
+        if (!filteredQuery.isEmpty()) {
+            for (Map.Entry<String, String> e : filteredQuery.entrySet()) {
+                putCaseInsensitive(targetQueryParams, e.getKey(), e.getValue());
+            }
+        }
+        boolean cookiesUpdatedByResponse = false;
+        if (!setCookieRaw.isEmpty()) {
+            cookiesUpdatedByResponse = parseSetCookieHeader(setCookieRaw, targetCookies);
+        }
+        if (!targetCookies.isEmpty()) {
+            String synthesized = buildCookieHeader(targetCookies);
+            if (!synthesized.isEmpty()
+                    && (cookiesUpdatedByResponse || !containsKeyIgnoreCase(targetHeaders, "cookie"))) {
+                putCaseInsensitive(targetHeaders, "Cookie", capValue(synthesized));
+            }
         }
     }
 
@@ -662,6 +745,20 @@ public final class AuthSnapshotVault {
         for (Map.Entry<String, String> e : state.queryParams.entrySet()) {
             sorted.put("q:" + e.getKey().toLowerCase(Locale.US), e.getValue());
         }
+        for (Map.Entry<String, SubAppState> se : state.subApps.entrySet()) {
+            String sid = se.getKey();
+            SubAppState sub = se.getValue();
+            if (sid == null || sub == null) continue;
+            for (Map.Entry<String, String> e : sub.headers.entrySet()) {
+                sorted.put("s:" + sid + ":h:" + e.getKey().toLowerCase(Locale.US), e.getValue());
+            }
+            for (Map.Entry<String, String> e : sub.cookies.entrySet()) {
+                sorted.put("s:" + sid + ":c:" + e.getKey(), e.getValue());
+            }
+            for (Map.Entry<String, String> e : sub.queryParams.entrySet()) {
+                sorted.put("s:" + sid + ":q:" + e.getKey().toLowerCase(Locale.US), e.getValue());
+            }
+        }
         long h1 = 0xcbf29ce484222325L;
         long h2 = 0x84222325cbf29ce4L;
         int totalChars = 0;
@@ -724,44 +821,8 @@ public final class AuthSnapshotVault {
                         if (hostKey == null || hostKey.trim().isEmpty() || hObj == null) {
                             continue;
                         }
-                        HostState state = new HostState();
-                        state.updatedAtMs = hObj.optLong("updated_at_ms", 0L);
+                        HostState state = parseHostStateFromJson(hObj, changed);
                         state.lastFlushedMs = state.updatedAtMs;
-                        state.staleFromPrevVersion = changed;
-
-                        JSONObject hdrs = hObj.optJSONObject("headers");
-                        if (hdrs != null) {
-                            Iterator<String> hit = hdrs.keys();
-                            while (hit.hasNext()) {
-                                String hk = hit.next();
-                                String hv = hdrs.optString(hk, "");
-                                if (hk != null && !hv.isEmpty() && isAuthHeaderName(hk)) {
-                                    putCaseInsensitive(state.headers, hk, capValue(hv));
-                                }
-                            }
-                        }
-                        JSONObject cks = hObj.optJSONObject("cookies");
-                        if (cks != null) {
-                            Iterator<String> cit = cks.keys();
-                            while (cit.hasNext()) {
-                                String ck = cit.next();
-                                String cv = cks.optString(ck, "");
-                                if (ck != null && !ck.isEmpty()) {
-                                    state.cookies.put(ck, capValue(cv));
-                                }
-                            }
-                        }
-                        JSONObject qps = hObj.optJSONObject("query_params");
-                        if (qps != null) {
-                            Iterator<String> qit = qps.keys();
-                            while (qit.hasNext()) {
-                                String qk = qit.next();
-                                String qv = qps.optString(qk, "");
-                                if (qk != null && !qv.isEmpty() && isAuthQueryParamName(qk)) {
-                                    putCaseInsensitive(state.queryParams, qk, capValue(qv));
-                                }
-                            }
-                        }
                         state.lastFlushedFingerprint = computeFingerprint(state);
                         hosts.put(hostKey.trim().toLowerCase(Locale.US), state);
                     }
@@ -776,6 +837,173 @@ public final class AuthSnapshotVault {
             }
         } catch (Throwable ignored) {
             // Corrupt or unreadable previous snapshot is safely ignored and overwritten on next flush.
+        }
+    }
+
+    private static HostState parseHostStateFromJson(JSONObject hObj, boolean forceStale) {
+        HostState state = new HostState();
+        state.updatedAtMs = hObj.optLong("updated_at_ms", 0L);
+        state.staleFromPrevVersion = forceStale || hObj.optBoolean("stale_from_prev_version", false);
+        populateAuthMapsFromJson(hObj, state.headers, state.cookies, state.queryParams);
+
+        JSONObject subAppsObj = hObj.optJSONObject("sub_apps");
+        if (subAppsObj != null) {
+            Iterator<String> sit = subAppsObj.keys();
+            while (sit.hasNext()) {
+                String sid = sit.next();
+                JSONObject sObj = subAppsObj.optJSONObject(sid);
+                if (sid == null || sid.trim().isEmpty() || sObj == null) {
+                    continue;
+                }
+                SubAppState sub = new SubAppState();
+                sub.updatedAtMs = sObj.optLong("updated_at_ms", state.updatedAtMs);
+                sub.staleFromPrevVersion = forceStale || sObj.optBoolean("stale_from_prev_version", false);
+                populateAuthMapsFromJson(sObj, sub.headers, sub.cookies, sub.queryParams);
+                if (!sub.headers.isEmpty() || !sub.cookies.isEmpty() || !sub.queryParams.isEmpty()) {
+                    state.subApps.put(sid.trim(), sub);
+                }
+            }
+        }
+        return state;
+    }
+
+    private static void populateAuthMapsFromJson(
+            JSONObject obj,
+            Map<String, String> headersOut,
+            Map<String, String> cookiesOut,
+            Map<String, String> queryOut
+    ) {
+        JSONObject hdrs = obj.optJSONObject("headers");
+        if (hdrs != null) {
+            Iterator<String> hit = hdrs.keys();
+            while (hit.hasNext()) {
+                String hk = hit.next();
+                String hv = hdrs.optString(hk, "");
+                if (hk != null && !hv.isEmpty() && isAuthHeaderName(hk)) {
+                    putCaseInsensitive(headersOut, hk, capValue(hv));
+                }
+            }
+        }
+        JSONObject cks = obj.optJSONObject("cookies");
+        if (cks != null) {
+            Iterator<String> cit = cks.keys();
+            while (cit.hasNext()) {
+                String ck = cit.next();
+                String cv = cks.optString(ck, "");
+                if (ck != null && !ck.isEmpty()) {
+                    cookiesOut.put(ck, capValue(cv));
+                }
+            }
+        }
+        JSONObject qps = obj.optJSONObject("query_params");
+        if (qps != null) {
+            Iterator<String> qit = qps.keys();
+            while (qit.hasNext()) {
+                String qk = qit.next();
+                String qv = qps.optString(qk, "");
+                if (qk != null && !qv.isEmpty() && isAuthQueryParamName(qk)) {
+                    putCaseInsensitive(queryOut, qk, capValue(qv));
+                }
+            }
+        }
+    }
+
+    private void mergeDiskIntoMemoryLocked() {
+        if (snapshotFile == null || !snapshotFile.isFile()) {
+            return;
+        }
+        long len = snapshotFile.length();
+        if (len <= 0L || len > MAX_SNAPSHOT_FILE_BYTES) {
+            return;
+        }
+        try {
+            byte[] raw = readAllBytes(snapshotFile, MAX_SNAPSHOT_FILE_BYTES);
+            JSONObject root = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+            long storedVerCode = root.optLong("app_version_code", 0L);
+            long storedApkMtime = root.optLong("apk_mtime_ms", 0L);
+            String storedVerName = root.optString("app_version_name", "");
+            if ((appVersionCode > 0L && storedVerCode > 0L && storedVerCode != appVersionCode)
+                    || (apkMtimeMs > 0L && storedApkMtime > 0L && storedApkMtime != apkMtimeMs)
+                    || (!appVersionName.isEmpty() && !storedVerName.isEmpty() && !appVersionName.equals(storedVerName))) {
+                return;
+            }
+            JSONObject hostsObj = root.optJSONObject("hosts");
+            if (hostsObj == null) {
+                return;
+            }
+            Iterator<String> it = hostsObj.keys();
+            while (it.hasNext()) {
+                String rawKey = it.next();
+                JSONObject hObj = hostsObj.optJSONObject(rawKey);
+                if (rawKey == null || rawKey.trim().isEmpty() || hObj == null) {
+                    continue;
+                }
+                String hostKey = rawKey.trim().toLowerCase(Locale.US);
+                HostState diskState = parseHostStateFromJson(hObj, false);
+                HostState memState = hosts.get(hostKey);
+                if (memState == null) {
+                    hosts.put(hostKey, diskState);
+                    continue;
+                }
+                // Merge host-level auth by updated_at_ms without resurrecting stale pre-upgrade headers.
+                boolean memHasHostData = !memState.headers.isEmpty() || !memState.cookies.isEmpty()
+                        || !memState.queryParams.isEmpty();
+                boolean diskHasHostData = !diskState.headers.isEmpty() || !diskState.cookies.isEmpty()
+                        || !diskState.queryParams.isEmpty();
+                if (diskHasHostData && !diskState.staleFromPrevVersion) {
+                    if (!memHasHostData || memState.staleFromPrevVersion || diskState.updatedAtMs > memState.updatedAtMs) {
+                        if (memState.staleFromPrevVersion) {
+                            memState.headers.clear();
+                            memState.cookies.clear();
+                            memState.queryParams.clear();
+                            memState.staleFromPrevVersion = false;
+                        }
+                        for (Map.Entry<String, String> e : diskState.headers.entrySet()) {
+                            putCaseInsensitive(memState.headers, e.getKey(), e.getValue());
+                        }
+                        memState.cookies.putAll(diskState.cookies);
+                        for (Map.Entry<String, String> e : diskState.queryParams.entrySet()) {
+                            putCaseInsensitive(memState.queryParams, e.getKey(), e.getValue());
+                        }
+                        if (diskState.updatedAtMs > memState.updatedAtMs) {
+                            memState.updatedAtMs = diskState.updatedAtMs;
+                        }
+                    }
+                }
+                // Merge per-sub-app states independently by updated_at_ms.
+                for (Map.Entry<String, SubAppState> se : diskState.subApps.entrySet()) {
+                    String sid = se.getKey();
+                    SubAppState diskSub = se.getValue();
+                    if (diskSub == null || diskSub.staleFromPrevVersion) {
+                        continue;
+                    }
+                    SubAppState memSub = memState.subApps.get(sid);
+                    if (memSub == null || memSub.staleFromPrevVersion || diskSub.updatedAtMs > memSub.updatedAtMs) {
+                        SubAppState target = (memSub == null || memSub.staleFromPrevVersion)
+                                ? new SubAppState()
+                                : memSub;
+                        for (Map.Entry<String, String> e : diskSub.headers.entrySet()) {
+                            putCaseInsensitive(target.headers, e.getKey(), e.getValue());
+                        }
+                        target.cookies.putAll(diskSub.cookies);
+                        for (Map.Entry<String, String> e : diskSub.queryParams.entrySet()) {
+                            putCaseInsensitive(target.queryParams, e.getKey(), e.getValue());
+                        }
+                        target.updatedAtMs = Math.max(target.updatedAtMs, diskSub.updatedAtMs);
+                        target.staleFromPrevVersion = false;
+                        memState.subApps.put(sid, target);
+                        if (target.updatedAtMs > memState.updatedAtMs) {
+                            memState.updatedAtMs = target.updatedAtMs;
+                        }
+                    }
+                }
+            }
+            long diskUpdated = root.optLong("updated_at_ms", 0L);
+            if (diskUpdated > this.updatedAtMs) {
+                this.updatedAtMs = diskUpdated;
+            }
+        } catch (Throwable ignored) {
+            // Fail-open if another process wrote partial content or file disappeared.
         }
     }
 
@@ -811,6 +1039,35 @@ public final class AuthSnapshotVault {
                     qps.put(q.getKey(), q.getValue());
                 }
                 hObj.put("query_params", qps);
+                if (!st.subApps.isEmpty()) {
+                    JSONObject subAppsObj = new JSONObject();
+                    for (Map.Entry<String, SubAppState> se : st.subApps.entrySet()) {
+                        SubAppState sub = se.getValue();
+                        if (sub == null) continue;
+                        JSONObject sObj = new JSONObject();
+                        sObj.put("updated_at_ms", sub.updatedAtMs);
+                        if (sub.staleFromPrevVersion) {
+                            sObj.put("stale_from_prev_version", true);
+                        }
+                        JSONObject sHdrs = new JSONObject();
+                        for (Map.Entry<String, String> h : sub.headers.entrySet()) {
+                            sHdrs.put(h.getKey(), h.getValue());
+                        }
+                        sObj.put("headers", sHdrs);
+                        JSONObject sCks = new JSONObject();
+                        for (Map.Entry<String, String> c : sub.cookies.entrySet()) {
+                            sCks.put(c.getKey(), c.getValue());
+                        }
+                        sObj.put("cookies", sCks);
+                        JSONObject sQps = new JSONObject();
+                        for (Map.Entry<String, String> q : sub.queryParams.entrySet()) {
+                            sQps.put(q.getKey(), q.getValue());
+                        }
+                        sObj.put("query_params", sQps);
+                        subAppsObj.put(se.getKey(), sObj);
+                    }
+                    hObj.put("sub_apps", subAppsObj);
+                }
                 hostsObj.put(entry.getKey(), hObj);
             }
             root.put("hosts", hostsObj);
@@ -826,33 +1083,37 @@ public final class AuthSnapshotVault {
             return false;
         }
         try {
-            File parent = snapshotFile.getParentFile();
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs();
-            }
-            JSONObject doc = buildJsonLocked();
-            byte[] payload = (doc.toString(2) + "\n").getBytes(StandardCharsets.UTF_8);
+            return Boolean.TRUE.equals(CaptureFileLock.executeLocked(lockFile, () -> {
+                File parent = snapshotFile.getParentFile();
+                if (parent != null && !parent.exists()) {
+                    parent.mkdirs();
+                }
+                // Cross-process Reload-Merge-AtomicRename so sibling processes never clobber each other.
+                mergeDiskIntoMemoryLocked();
+                JSONObject doc = buildJsonLocked();
+                byte[] payload = (doc.toString(2) + "\n").getBytes(StandardCharsets.UTF_8);
 
-            File tmp = new File(parent, "." + FILENAME + ".tmp." + System.nanoTime());
-            try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                fos.write(payload);
-                fos.flush();
-            }
-            if (!tmp.renameTo(snapshotFile)) {
-                try (FileOutputStream fos = new FileOutputStream(snapshotFile)) {
+                File tmp = new File(parent, "." + FILENAME + ".tmp." + System.nanoTime());
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
                     fos.write(payload);
                     fos.flush();
                 }
-                tmp.delete();
-            }
-            for (HostState st : hosts.values()) {
-                st.lastFlushedMs = now;
-                st.lastFlushedFingerprint = computeFingerprint(st);
-            }
-            this.lastDiskFlushMs = now;
-            this.dirty = false;
-            flushCount.incrementAndGet();
-            return true;
+                if (!tmp.renameTo(snapshotFile)) {
+                    try (FileOutputStream fos = new FileOutputStream(snapshotFile)) {
+                        fos.write(payload);
+                        fos.flush();
+                    }
+                    tmp.delete();
+                }
+                for (HostState st : hosts.values()) {
+                    st.lastFlushedMs = now;
+                    st.lastFlushedFingerprint = computeFingerprint(st);
+                }
+                this.lastDiskFlushMs = now;
+                this.dirty = false;
+                flushCount.incrementAndGet();
+                return Boolean.TRUE;
+            }));
         } catch (Throwable ignored) {
             return false;
         }

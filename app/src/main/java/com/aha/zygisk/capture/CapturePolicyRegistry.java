@@ -93,6 +93,8 @@ public final class CapturePolicyRegistry {
         static final Snapshot DEFAULT = new Snapshot(
                 DedupMode.ONCE_COMPLETE,
                 true,
+                false,
+                Collections.emptyList(),
                 Collections.emptyList(),
                 Collections.emptyList(),
                 -1L
@@ -100,21 +102,27 @@ public final class CapturePolicyRegistry {
 
         final DedupMode dedupMode;
         final boolean upgradeOnNewParams;
+        final boolean allowProtobuf;
         final List<PatternRule> includeRules;
         final List<PatternRule> excludeRules;
+        final List<PatternRule> allowBinaryRules;
         final long fileLastModified;
 
         Snapshot(
                 DedupMode dedupMode,
                 boolean upgradeOnNewParams,
+                boolean allowProtobuf,
                 List<PatternRule> includeRules,
                 List<PatternRule> excludeRules,
+                List<PatternRule> allowBinaryRules,
                 long fileLastModified
         ) {
             this.dedupMode = dedupMode;
             this.upgradeOnNewParams = upgradeOnNewParams;
+            this.allowProtobuf = allowProtobuf;
             this.includeRules = includeRules;
             this.excludeRules = excludeRules;
+            this.allowBinaryRules = allowBinaryRules;
             this.fileLastModified = fileLastModified;
         }
     }
@@ -166,6 +174,11 @@ public final class CapturePolicyRegistry {
         return snapshot.upgradeOnNewParams;
     }
 
+    public boolean isAllowProtobuf() {
+        maybeReload();
+        return snapshot.allowProtobuf;
+    }
+
     public int getIncludeRuleCount() {
         maybeReload();
         return snapshot.includeRules.size();
@@ -174,6 +187,54 @@ public final class CapturePolicyRegistry {
     public int getExcludeRuleCount() {
         maybeReload();
         return snapshot.excludeRules.size();
+    }
+
+    public int getAllowBinaryRuleCount() {
+        maybeReload();
+        return snapshot.allowBinaryRules.size();
+    }
+
+    public List<String> getAllowBinaryPatterns() {
+        maybeReload();
+        List<PatternRule> rules = snapshot.allowBinaryRules;
+        if (rules.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<>(rules.size());
+        for (PatternRule r : rules) {
+            out.add(r.rawPattern);
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    /**
+     * Returns {@code true} if binary/Protobuf payload capture is explicitly allowed for this
+     * request/response either via a matching {@code allow_binary_pattern=} rule or via
+     * {@code allow_protobuf=true} combined with a Protobuf/gRPC/octet-stream {@code Content-Type}.
+     */
+    public boolean isBinaryAllowed(String method, String url, String contentType) {
+        maybeReload();
+        Snapshot s = this.snapshot;
+        if (s.allowProtobuf && TrafficNoiseFilter.isProtobufOrGrpcContentType(contentType)) {
+            return true;
+        }
+        if (s.allowBinaryRules.isEmpty() || url == null || url.isEmpty()) {
+            return false;
+        }
+        EndpointNormalizer.ParsedUrl parsed = EndpointNormalizer.parseUrl(url);
+        if (parsed.host.isEmpty()) {
+            return false;
+        }
+        String upperMethod = method != null ? method.trim().toUpperCase(Locale.US) : "";
+        String lowerHost = parsed.host.toLowerCase(Locale.US);
+        String rawPath = parsed.path;
+        String normPath = EndpointNormalizer.normalizePath(rawPath);
+        for (PatternRule rule : s.allowBinaryRules) {
+            if (rule.matches(upperMethod, lowerHost, rawPath, normPath)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public long getSuppressedCount() {
@@ -260,13 +321,23 @@ public final class CapturePolicyRegistry {
         long len = file.length();
         long mtime = file.lastModified();
         if (len <= 0L || len > MAX_FILE_BYTES) {
-            return new Snapshot(DedupMode.ONCE_COMPLETE, true, Collections.emptyList(), Collections.emptyList(), mtime);
+            return new Snapshot(
+                    DedupMode.ONCE_COMPLETE,
+                    true,
+                    false,
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    mtime
+            );
         }
 
         DedupMode dedupMode = DedupMode.ONCE_COMPLETE;
         boolean upgradeOnNewParams = true;
+        boolean allowProtobuf = false;
         List<PatternRule> includes = new ArrayList<>();
         List<PatternRule> excludes = new ArrayList<>();
+        List<PatternRule> allowBinary = new ArrayList<>();
 
         try (BufferedReader br = new BufferedReader(
                 new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
@@ -304,6 +375,13 @@ public final class CapturePolicyRegistry {
                     } else if ("true".equals(lowerVal) || "1".equals(lowerVal) || "on".equals(lowerVal) || "yes".equals(lowerVal)) {
                         upgradeOnNewParams = true;
                     }
+                } else if ("allow_protobuf".equals(key)) {
+                    String lowerVal = val.toLowerCase(Locale.US);
+                    if ("true".equals(lowerVal) || "1".equals(lowerVal) || "on".equals(lowerVal) || "yes".equals(lowerVal)) {
+                        allowProtobuf = true;
+                    } else if ("false".equals(lowerVal) || "0".equals(lowerVal) || "off".equals(lowerVal) || "no".equals(lowerVal)) {
+                        allowProtobuf = false;
+                    }
                 } else if ("include".equals(key)) {
                     if (includes.size() < MAX_RULES) {
                         PatternRule rule = parsePatternRule(val);
@@ -316,6 +394,13 @@ public final class CapturePolicyRegistry {
                         PatternRule rule = parsePatternRule(val);
                         if (rule != null) {
                             excludes.add(rule);
+                        }
+                    }
+                } else if ("allow_binary_pattern".equals(key)) {
+                    if (allowBinary.size() < MAX_RULES) {
+                        PatternRule rule = parsePatternRule(val);
+                        if (rule != null) {
+                            allowBinary.add(rule);
                         }
                     }
                 }
@@ -331,8 +416,10 @@ public final class CapturePolicyRegistry {
         return new Snapshot(
                 dedupMode,
                 upgradeOnNewParams,
+                allowProtobuf,
                 Collections.unmodifiableList(includes),
                 Collections.unmodifiableList(excludes),
+                Collections.unmodifiableList(allowBinary),
                 mtime
         );
     }

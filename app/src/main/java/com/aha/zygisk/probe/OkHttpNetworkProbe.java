@@ -821,7 +821,13 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         if (reqContentType.isEmpty()) {
             reqContentType = findHeaderIgnoreCase(reqHeaders, "content-type");
         }
-        BodySlice reqSlice = readRequestBodySafely(reqBodyObj, request.getClass().getClassLoader());
+        boolean reqBinaryMode = pipeline.isBinaryPayloadAllowed(methodName, url, reqContentType)
+                && CapturePipeline.isBinaryContentTypeRequiringBase64(reqContentType);
+        BodySlice reqSlice = readRequestBodySafely(
+                reqBodyObj,
+                request.getClass().getClassLoader(),
+                reqBinaryMode
+        );
 
         long startMs = System.currentTimeMillis();
         long startNs = System.nanoTime();
@@ -867,13 +873,15 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                 respContentType = findHeaderIgnoreCase(respHeaders, "content-type");
             }
             long respContentLength = extractContentLength(respBodyObj);
-            if (pipeline.shouldSkipResponse(respContentType, respContentLength)) {
+            if (pipeline.shouldSkipResponse(methodName, url, respContentType, respContentLength)) {
                 pipeline.observeAuthHeaders(url, reqHeaders, respHeaders);
                 return response;
             }
 
+            boolean respBinaryMode = pipeline.isBinaryPayloadAllowed(methodName, url, respContentType)
+                    && CapturePipeline.isBinaryContentTypeRequiringBase64(respContentType);
             // Non-destructive peekBody(long) or BufferedSource.peek(): NEVER consumes host stream.
-            BodySlice respSlice = peekResponseBodySafely(response, respBodyObj, respDesc);
+            BodySlice respSlice = peekResponseBodySafely(response, respBodyObj, respDesc, respBinaryMode);
 
             CaptureRecord record = CaptureRecord.builder()
                     .timestampMs(startMs)
@@ -1412,7 +1420,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         }
     }
 
-    private static BodySlice readRequestBodySafely(Object reqBody, ClassLoader cl) {
+    private static BodySlice readRequestBodySafely(Object reqBody, ClassLoader cl, boolean binaryMode) {
         if (reqBody == null) {
             return BodySlice.EMPTY;
         }
@@ -1430,7 +1438,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                 if (writeTo != null) {
                     Object buffer = okioBufferCls.getDeclaredConstructor().newInstance();
                     writeTo.invoke(reqBody, buffer);
-                    return readOkioBufferText(buffer, okioBufferCls, MAX_REQUEST_BODY_BYTES);
+                    return readOkioBufferText(buffer, okioBufferCls, MAX_REQUEST_BODY_BYTES, binaryMode);
                 }
             }
 
@@ -1439,17 +1447,19 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
             if (writeOs != null) {
                 ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
                 writeOs.invoke(reqBody, baos);
-                return sliceBytes(baos.toByteArray(), MAX_REQUEST_BODY_BYTES);
+                return sliceBytes(baos.toByteArray(), MAX_REQUEST_BODY_BYTES, binaryMode);
             }
 
             // 3. Direct UTF-8 string accessor fallback for test doubles
-            Object asStr = AppRuntimeContext.invokeNoArg(reqBody, "asString");
-            if (asStr instanceof String) {
-                return sliceString((String) asStr, MAX_REQUEST_BODY_BYTES);
+            if (!binaryMode) {
+                Object asStr = AppRuntimeContext.invokeNoArg(reqBody, "asString");
+                if (asStr instanceof String) {
+                    return sliceString((String) asStr, MAX_REQUEST_BODY_BYTES);
+                }
             }
 
             // 4. Obfuscated Okio Buffer fallback: find sibling concrete Buffer class implementing the sink param
-            BodySlice obfSinkSlice = readViaObfuscatedBufferSink(reqBody);
+            BodySlice obfSinkSlice = readViaObfuscatedBufferSink(reqBody, binaryMode);
             if (!obfSinkSlice.text.isEmpty()) {
                 return obfSinkSlice;
             }
@@ -1496,11 +1506,30 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         return null;
     }
 
-    private static BodySlice readOkioBufferText(Object buffer, Class<?> bufferCls, int maxBytes) {
+    private static BodySlice readOkioBufferText(
+            Object buffer,
+            Class<?> bufferCls,
+            int maxBytes,
+            boolean binaryMode
+    ) {
         try {
             Object sizeObj = AppRuntimeContext.invokeNoArg(buffer, "size");
             long size = sizeObj instanceof Number ? ((Number) sizeObj).longValue() : -1L;
             boolean truncated = size > maxBytes;
+            if (binaryMode) {
+                Method readBytesLen = AppRuntimeContext.findMethodOrNull(bufferCls, "readByteArray", long.class);
+                Object bytesObj;
+                if (readBytesLen != null && size > 0L) {
+                    bytesObj = readBytesLen.invoke(buffer, Math.min(size, (long) maxBytes));
+                } else {
+                    bytesObj = AppRuntimeContext.invokeNoArg(buffer, "readByteArray");
+                }
+                if (bytesObj instanceof byte[]) {
+                    byte[] raw = (byte[]) bytesObj;
+                    boolean tr = truncated || raw.length > maxBytes;
+                    return new BodySlice(CapturePipeline.encodeBinaryBody(raw, maxBytes), tr);
+                }
+            }
             Method readUtf8Len = AppRuntimeContext.findMethodOrNull(bufferCls, "readUtf8", long.class);
             Object textObj;
             if (readUtf8Len != null && size > 0L) {
@@ -1518,7 +1547,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         return BodySlice.EMPTY;
     }
 
-    private static BodySlice readViaObfuscatedBufferSink(Object reqBody) {
+    private static BodySlice readViaObfuscatedBufferSink(Object reqBody, boolean binaryMode) {
         try {
             List<Method> oneArg = new ArrayList<>();
             collectHierarchyMethods(reqBody.getClass(), new ArrayList<>(), oneArg);
@@ -1531,7 +1560,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                     f.setAccessible(true);
                     Object v = f.get(reqBody);
                     if (v instanceof byte[]) {
-                        return sliceBytes((byte[]) v, MAX_REQUEST_BODY_BYTES);
+                        return sliceBytes((byte[]) v, MAX_REQUEST_BODY_BYTES, binaryMode);
                     }
                 }
             }
@@ -1543,7 +1572,8 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
     private static BodySlice peekResponseBodySafely(
             Object response,
             Object respBodyObj,
-            ResponseDescriptor desc
+            ResponseDescriptor desc,
+            boolean binaryMode
     ) {
         if (response == null) {
             return BodySlice.EMPTY;
@@ -1553,7 +1583,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
             if (desc != null && desc.peekBodyMethod != null) {
                 Object peeked = desc.peekBodyMethod.invoke(response, (long) MAX_RESPONSE_BODY_BYTES + 1L);
                 if (peeked != null) {
-                    BodySlice extracted = readPeekedResponseBody(peeked);
+                    BodySlice extracted = readPeekedResponseBody(peeked, binaryMode);
                     if (!extracted.text.isEmpty()) {
                         return extracted;
                     }
@@ -1562,17 +1592,45 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
 
             // 2. Non-destructive fallback if R8 stripped peekBody(long): BufferedSource.peek()
             if (respBodyObj != null) {
-                return peekViaBufferedSource(respBodyObj);
+                return peekViaBufferedSource(respBodyObj, binaryMode);
             }
         } catch (Throwable ignored) {
         }
         return BodySlice.EMPTY;
     }
 
-    private static BodySlice readPeekedResponseBody(Object peeked) {
+    private static BodySlice readPeekedResponseBody(Object peeked, boolean binaryMode) {
+        if (binaryMode) {
+            Object rawBytes = AppRuntimeContext.invokeNoArg(peeked, "bytes");
+            if (rawBytes instanceof byte[]) {
+                return sliceBytes((byte[]) rawBytes, MAX_RESPONSE_BODY_BYTES, true);
+            }
+            List<Method> zeroArg = new ArrayList<>();
+            collectHierarchyMethods(peeked.getClass(), zeroArg, new ArrayList<>());
+            for (Method m : zeroArg) {
+                if (m.getReturnType() == byte[].class) {
+                    m.setAccessible(true);
+                    Object v = invokeMethodQuietly(peeked, m);
+                    if (v instanceof byte[]) {
+                        return sliceBytes((byte[]) v, MAX_RESPONSE_BODY_BYTES, true);
+                    }
+                }
+            }
+            Object src = AppRuntimeContext.invokeNoArg(peeked, "source");
+            if (src != null) {
+                Object srcBytes = AppRuntimeContext.invokeNoArg(src, "readByteArray");
+                if (srcBytes instanceof byte[]) {
+                    return sliceBytes((byte[]) srcBytes, MAX_RESPONSE_BODY_BYTES, true);
+                }
+            }
+        }
+
         // 1. Fast path: ResponseBody.string()
         Object strObj = AppRuntimeContext.invokeNoArg(peeked, "string");
         if (strObj instanceof String) {
+            if (binaryMode) {
+                return sliceBytes(((String) strObj).getBytes(StandardCharsets.UTF_8), MAX_RESPONSE_BODY_BYTES, true);
+            }
             return sliceString((String) strObj, MAX_RESPONSE_BODY_BYTES);
         }
 
@@ -1594,7 +1652,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
                 m.setAccessible(true);
                 Object v = invokeMethodQuietly(peeked, m);
                 if (v instanceof byte[]) {
-                    return sliceBytes((byte[]) v, MAX_RESPONSE_BODY_BYTES);
+                    return sliceBytes((byte[]) v, MAX_RESPONSE_BODY_BYTES, binaryMode);
                 }
             }
         }
@@ -1609,7 +1667,7 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         return BodySlice.EMPTY;
     }
 
-    private static BodySlice peekViaBufferedSource(Object respBodyObj) {
+    private static BodySlice peekViaBufferedSource(Object respBodyObj, boolean binaryMode) {
         try {
             Object source = AppRuntimeContext.invokeNoArg(respBodyObj, "source");
             if (source == null) {
@@ -1643,7 +1701,13 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
             if (buf != null) {
                 Object cloned = AppRuntimeContext.invokeNoArg(buf, "clone");
                 Object readable = cloned != null ? cloned : buf;
-                return readOkioBufferText(readable, readable.getClass(), MAX_RESPONSE_BODY_BYTES);
+                return readOkioBufferText(readable, readable.getClass(), MAX_RESPONSE_BODY_BYTES, binaryMode);
+            }
+            if (binaryMode) {
+                Object rawBytes = AppRuntimeContext.invokeNoArg(peekedSource, "readByteArray");
+                if (rawBytes instanceof byte[]) {
+                    return sliceBytes((byte[]) rawBytes, MAX_RESPONSE_BODY_BYTES, true);
+                }
             }
             Object utf8 = AppRuntimeContext.invokeNoArg(peekedSource, "readUtf8");
             if (utf8 instanceof String) {
@@ -1654,11 +1718,14 @@ public final class OkHttpNetworkProbe implements NetworkProbe {
         return BodySlice.EMPTY;
     }
 
-    private static BodySlice sliceBytes(byte[] bytes, int maxBytes) {
+    private static BodySlice sliceBytes(byte[] bytes, int maxBytes, boolean binaryMode) {
         if (bytes == null || bytes.length == 0) {
             return BodySlice.EMPTY;
         }
         boolean truncated = bytes.length > maxBytes;
+        if (binaryMode) {
+            return new BodySlice(CapturePipeline.encodeBinaryBody(bytes, maxBytes), truncated);
+        }
         int take = Math.min(bytes.length, maxBytes);
         return new BodySlice(new String(bytes, 0, take, StandardCharsets.UTF_8), truncated);
     }

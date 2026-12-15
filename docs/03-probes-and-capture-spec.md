@@ -44,8 +44,10 @@
 2. **`OkHttpNetworkProbe`**（消费已登记客户端并补扫共享运行时根节点，支持标准及 R8 混淆客户端）；
 3. **`ByteDanceTtnetProbe`**（覆盖 `com.bytedance.retrofit2.Retrofit#mInterceptors` 与已加载的 `com.bytedance.ttnet.utils.RetrofitUtils#sInterceptors` 静态注册表）；
 4. **`MtopNetworkProbe`**（扫描 `Mtop.instanceMap` 并挂载过滤链代理）；
-5. **`JsseTlsNetworkProbe`**（通用 JSSE TLS 兜底平面，在 `ZygiskEntry.onZygiskLoad()` 早期安装并在 `onAttach` 时绑定管线、冲刷冷启环形缓冲）；
-6. 通过 `registerProbe(NetworkProbe)` 开放运行时追加新框架探测器（如 `HttpGroup` 或私有客户端栈）。
+5. **`GenericJsBridgeProbe`**（通用小程序/混合容器 JS-Bridge 网络请求观测框架，O(1) 环境预检，内置微信 `:appbrand*` 适配器 `WeChatAppBrandAdapter`）；
+6. **`GenericRpcSceneProbe`**（通用应用层 RPC 队列只读观测框架，O(1) 环境预检，内置微信 `NetSceneQueue` 适配器 `WeChatNetSceneAdapter` 并登记 `ClientType.RPC_QUEUE`）；
+7. **`JsseTlsNetworkProbe`**（通用 JSSE TLS 兜底平面，在 `ZygiskEntry.onZygiskLoad()` 早期安装并在 `onAttach` 时绑定管线、冲刷冷启环形缓冲）；
+8. 通过 `registerProbe(NetworkProbe)` 开放运行时追加新框架探测器（如 `HttpGroup` 或私有客户端栈）。
 
 **有限次低频延迟重扫与增量多 Activity 补扫**：
 - 首次 `onAttach` 立即执行一次有界扫描，随后启动后台守护线程 `aha-probe-rescan`，按默认延迟序列 `DEFAULT_RESCAN_DELAYS_MS = {1500, 3000, 6000, 10000}`（单位 `ms`，总跨度 20.5 秒）共补扫 4 轮以捕获延迟初始化的懒加载客户端，结束后线程直接退出，稳态零轮询。
@@ -96,6 +98,18 @@
   - `Http2StreamParser` + `HpackDecoder`：独立解析客户端/服务端 9 字节帧头、`HEADERS`/`CONTINUATION`/`PADDED`/`PRIORITY`/`DATA`/`RST_STREAM`/`GOAWAY`，内置完整 RFC 7541 静态表、有界动态表与 Appendix B Huffman 解码，单连接最多追踪 `32` 条并发流，流式丢弃超额 `DATA` 负载避免大包内存膨胀。
 - **冷启零丢包与跨层零重复**：在 `TrafficProbePlugin.onAttach()` 绑定管线前，暂存最多 `64` 条早期 `CaptureRecord` 并在绑定时立刻冲刷；通过 `CaptureObservationScope` 线程本地深度计数在高层探针（`okhttp`/`ttnet`/`mtop`）执行 `proceed` 期间实时抑制同线程 `jsse-tls` 记录，并由 `CapturePipeline` 2 秒短窗口去重环拦截异步写线程残留的跨层重复记录。
 
+### 2.7 通用容器 JS-Bridge 观测框架与微信 AppBrand 适配器（`GenericJsBridgeProbe` + `probe/jsbridge/`）
+源码：[GenericJsBridgeProbe.java](../app/src/main/java/com/aha/zygisk/probe/GenericJsBridgeProbe.java)、[JsBridgeAdapter.java](../app/src/main/java/com/aha/zygisk/probe/jsbridge/JsBridgeAdapter.java)、[WeChatAppBrandAdapter.java](../app/src/main/java/com/aha/zygisk/probe/jsbridge/WeChatAppBrandAdapter.java)
+
+- **通用抽象层（`JsBridgeAdapter` + `GenericJsBridgeProbe`）**：面向一切在进入 Native Cronet/BoringSSL 前通过 Java JS-Bridge 分发网络请求的小程序/微应用容器。扫描前先对每个适配器执行 O(1) 的 `isEnvironmentPresent(context)` 检查，普通 App 直接短路返回零额外扫描开销；命中后通过 `ObjectGraphScanner` + `WeakIdentitySet` 去重挂载，将明文请求/响应连同 `sub_app_id` 与 `sub_app_name` 提交至 `CapturePipeline`、刷新隔离的 `AuthSnapshotVault` 并回调 `HostBridgeServer.registerSubAppId(...)` 实时上报当前子进程托管的子应用列表。
+- **内置适配器 `WeChatAppBrandAdapter`**：针对微信 `:appbrand*` 进程，通过结构特征发现 `AppBrandComponent` / `AppBrandRuntime` / `AppBrandNetworkRequestManager` 与 `Map<String, AppBrandJsApi>`，提取小程序 `wx[a-f0-9]{16}` 标识与名称，以纯 Java 动态 `Proxy` 与透明 `ObservingJsApiMap` 包装 `createRequestTask` / `operateRequestTask` / `request` 处理器及请求回调接口（零 ART Hook、全程 Fail-Open），以 `stack = "appbrand-jsapi"` 捕获明文交互。
+
+### 2.8 通用 RPC 队列观测框架与微信 NetScene 适配器（`GenericRpcSceneProbe` + `probe/rpc/`）
+源码：[GenericRpcSceneProbe.java](../app/src/main/java/com/aha/zygisk/probe/GenericRpcSceneProbe.java)、[RpcQueueAdapter.java](../app/src/main/java/com/aha/zygisk/probe/rpc/RpcQueueAdapter.java)、[ReflectiveObjectSerializer.java](../app/src/main/java/com/aha/zygisk/probe/rpc/ReflectiveObjectSerializer.java)、[WeChatNetSceneAdapter.java](../app/src/main/java/com/aha/zygisk/probe/rpc/WeChatNetSceneAdapter.java)
+
+- **通用抽象层（`RpcQueueAdapter` + `GenericRpcSceneProbe` + `ReflectiveObjectSerializer`）**：面向「请求对象入队 → Native 私有协议传输 → Listener 回调返回响应对象」的应用层 RPC 栈。`ReflectiveObjectSerializer` 提供有界深度（默认 6）、最大节点数（512）与祖先 `IdentityHashMap` 循环引用保护的纯 Java 反射序列化器，自动展开 POJO / Protobuf 字段（`byte[]` 与 `ByteString`/`com.tencent.mm.protobuf.b` 在可打印 UTF-8 时输出文本，二进制时输出 `"base64:<...>"`）。发现的队列弱引用登记为 `HostClientRegistry.ClientType.RPC_QUEUE`。
+- **内置适配器 `WeChatNetSceneAdapter`**：在命中 `com.tencent.mm.modelbase.NetSceneQueue` / `NetSceneBase` 环境时，通过纯 Java 动态 `Proxy` 实现只读 `IOnSceneEnd` 监听器并注册至全局类型 `-1` 与透明 `ObservingListenerMap`，对已完成场景按对象身份去重，提取 `type`、`uri`（如 `/cgi-bin/micromsg-bin/...`）及 `CommReqResp` 中的请求/响应 Protobuf 对象，以 `method = "RPC"`、`stack = "wechat-netscene"` 写入 `CapturePipeline`；并内置写操作安全护栏（默认阻断 `newsync`、`newsendmsg`、`sendmsg`、`uploadmsgimg`、`oplog`、认证及支付类敏感 CGI 的桥接重放，详见 [04 文档](04-host-bridge-and-distillation.md)）。
+
 ---
 
 ## 3. 精准冗余与低功耗采集管线（`capture/`）
@@ -123,10 +137,10 @@
 - **默认体积上限**：`DEFAULT_MAX_REQUEST_BYTES = 256 KiB`，`DEFAULT_MAX_RESPONSE_BYTES = 512 KiB`。
 - **请求预过滤（`shouldSkipRequest`）**：
   1. 跳过空 URL、`HEAD`/`OPTIONS` 预检请求；
-  2. 跳过 `contentLength > maxRequestBytes` 的超限请求与二进制/前端静态 `Content-Type`（`image/*`、`video/*`、`audio/*`、`font/*`、`application/octet-stream`、`application/wasm`、`application/pdf`、`application/zip`、`application/gzip`、`application/vnd.android.package-archive`、`text/css`、`application/javascript`、`text/javascript`）；
+  2. 跳过 `contentLength > maxRequestBytes` 的超限请求与二进制/前端静态 `Content-Type`（`image/*`、`video/*`、`audio/*`、`font/*`、`application/octet-stream`、`application/wasm`、`application/pdf`、`application/zip`、`application/gzip`、`application/vnd.android.package-archive`、`text/css`、`application/javascript`、`text/javascript`）；当 `CapturePolicyRegistry` 启用 `allow_protobuf=true` 或命中 `allow_binary_pattern=` 时，对 `application/grpc*`、`application/x-protobuf`、`application/protobuf`、`application/octet-stream` 放行并受 `CapturePipeline.MAX_BINARY_CAPTURE_BYTES`（`128 KiB`）上限约束，正文编码为 `"base64:<...>"` 写入 `CaptureRecord`（同步兼容 OkHttp 与 JSSE TLS HTTP/1.1 & HTTP/2 探针）；
   3. 跳过静态后缀路径（图片 `.png/.jpg/.webp/.avif/.heic` 等、音视频 `.mp4/.m4s/.m3u8/.mp3` 等、字体 `.woff/.woff2/.ttf` 等、前端脚本样式 `.css/.js/.mjs/.wasm`、压缩包/安装包 `.apk/.so/.dex/.zip/.pdf` 等）；
   4. 跳过常见埋点域名子串（`umeng.com`、`bugly.qq.com`、`sentry.io`、`crashlytics.com`、`doubleclick.net`、`googlesyndication.com`、`app-measurement.com`、`adash`、`amdc.`、`log-api.`、`metrics.`、`telemetry.`）与埋点/心跳路径段（`/log`、`/logs`、`/report`、`/beacon`、`/heartbeat`、`/ping`、`/metrics`、`/stat`、`/stats`、`/track`、`/tracking`、`/telemetry`、`/analytics`、`/crash`、`/apm`、`/monitor`、`/collect`、`/eventlog`、`/buried`、`/trace/report`）。
-- **响应预过滤（`shouldSkipResponse`）**：跳过超限响应体或二进制/静态前端 `Content-Type`。
+- **响应预过滤（`shouldSkipResponse`）**：跳过超限响应体或非放行的二进制/静态前端 `Content-Type`；对放行的二进制/Protobuf 载荷在 `EndpointNormalizer.computeStructureFingerprint(...)` 中计算 `binary:<fnv1a64>` 指纹。
 
 ### 3.2 端点归一化与 JSON 结构指纹（`EndpointNormalizer`）
 源码：[EndpointNormalizer.java](../app/src/main/java/com/aha/zygisk/capture/EndpointNormalizer.java)
@@ -188,19 +202,23 @@
   - `DEFAULT_MAX_TOTAL_BYTES = 8 MiB`（目录总字节上限）
   - `DEFAULT_MAX_FILES = 32`（目录最大分片数）
 - **线程与休眠策略**：首次 `offer` 惰性拉起单个 `Thread.MIN_PRIORITY` 守护线程 `aha-ndjson-writer`，空闲时阻塞在 `queue.take()` 零 CPU 唤醒；有数据时每批最多 `drainTo(batch, 31)` 合并写入并 `flush`。
-- **分片命名与淘汰**：分片文件名为 `capture-%013d-%04d.jsonl`（毫秒时间戳 + 单调序号），按字典序即时间序排序，超过 `maxTotalBytes` 或 `maxFiles` 时自动删除最旧非活跃分片。
+- **多进程安全分片命名与跨进程锁**：
+  - 主进程保持 `capture-%013d-%04d.jsonl` 兼容命名，子进程自动附加清洗后的进程后缀标签 `capture-<processTag>-%013d-%04d.jsonl`（例如 `capture-appbrand1-...jsonl`、`capture-tools-...jsonl`），彻底避免多进程并发写同一分片造成行交错；超过 `maxTotalBytes` 或 `maxFiles` 时按修改时间淘汰最旧非活跃分片；
+  - 共享状态文件 `auth_snapshot.json` 与 `captured_endpoints.idx` 写入前均通过 [CaptureFileLock.java](../app/src/main/java/com/aha/zygisk/capture/CaptureFileLock.java)（同目录 `.auth_snapshot.lock` / `.captured_endpoints.lock` + `FileChannel.tryLock()` + JVM 内同路径互斥锁 + Fail-Open 短重试）执行 **Reload-Merge-AtomicRename**，确保多进程并发刷盘按时间戳与完整度单调合并零数据丢失。
 
 ### 4.2 NDJSON 逐字段 Schema 表（`CaptureRecord.toJsonLine()`）
 源码：[CaptureRecord.java](../app/src/main/java/com/aha/zygisk/capture/CaptureRecord.java)
 
-每一行为严格符合 RFC 8259 的单行 JSON 对象，包含 27 个固定字段：
+每一行为严格符合 RFC 8259 的单行 JSON 对象，包含 27 个固定字段以及 2 个子应用可选字段（非空时输出，完全兼容旧分片）：
 
 | 字段名 | JSON 类型 | 说明 |
 | --- | --- | --- |
 | `timestamp_ms` | integer | 请求发起时的 Unix 毫秒时间戳 |
-| `process_name` | string | 目标进程名（如 `com.example.app`） |
+| `process_name` | string | 目标进程名（如 `com.example.app`、`com.tencent.mm:appbrand1`） |
 | `package_name` | string | 目标应用包名 |
-| `stack` | string | 捕获来源网络栈（`okhttp` / `ttnet` / `mtop` / `jsse-tls` 等） |
+| `sub_app_id` | string（可选） | 容器内子应用/小程序唯一标识（如 `wx...`），主进程为空时省略 |
+| `sub_app_name` | string（可选） | 容器内子应用/小程序可读名称，为空时省略 |
+| `stack` | string | 捕获来源网络栈（`okhttp` / `ttnet` / `mtop` / `jsse-tls` / `appbrand-jsapi` / `wechat-netscene` / `imported-*` 等） |
 | `method` | string | 请求方法（`GET` / `POST` / `MTOP` 等） |
 | `url` | string | 完整原始请求 URL（或 MTOP 合成地址 `mtop://...`） |
 | `host` | string | 小写主机名 |

@@ -21,6 +21,8 @@ import sys
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
+import protobuf_wire
+
 
 PAGINATION_HINTS = {
     "page", "pageno", "page_no", "pagenum", "page_num", "pagesize", "page_size",
@@ -74,10 +76,16 @@ def _scalar_value_type(raw: str) -> str:
     return "string"
 
 
-def _slugify_tool_name(package_name: str, method: str, normalized_path: str) -> str:
+def _slugify_tool_name(
+    package_name: str,
+    method: str,
+    normalized_path: str,
+    sub_app_id: str = "",
+) -> str:
     pkg_part = package_name.split(".")[-1] if package_name else "app"
+    sub_part = f"_{sub_app_id}" if sub_app_id else ""
     path_clean = re.sub(r"\{[^}]+\}", "by_id", normalized_path or "root")
-    tokens = re.findall(r"[a-zA-Z0-9]+", f"{pkg_part}_{method.lower()}_{path_clean}")
+    tokens = re.findall(r"[a-zA-Z0-9]+", f"{pkg_part}{sub_part}_{method.lower()}_{path_clean}")
     slug = "_".join(t.lower() for t in tokens if t)
     return slug[:64] or "aha_tool"
 
@@ -201,6 +209,17 @@ def _try_parse_json(raw: Any) -> Tuple[bool, Any]:
         return False, None
 
 
+def _try_parse_payload(raw: Any, content_type: str = "") -> Tuple[bool, Any, str]:
+    """Parses JSON first, then falls back to schema-less Protobuf/gRPC wire decoding."""
+    ok_json, parsed = _try_parse_json(raw)
+    if ok_json:
+        return True, parsed, "json"
+    ok_pb, pb_obj = protobuf_wire.try_decode_body(raw, content_type=content_type)
+    if ok_pb and pb_obj is not None:
+        return True, pb_obj, "protobuf"
+    return False, None, ""
+
+
 def _extract_query_params(record: Dict[str, Any]) -> Dict[str, List[str]]:
     qp = record.get("query_params")
     if isinstance(qp, dict) and qp:
@@ -291,13 +310,25 @@ def _infer_draft_pagination_hint(
     return hint
 
 
-def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
-    """Distills an iterable of raw capture dicts into a structured contract draft."""
-    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+def distill_records(
+    records: Iterable[Dict[str, Any]],
+    sub_app_filter: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Distills an iterable of raw capture dicts into a structured contract draft.
+
+    Groups endpoints by ``(package_name, sub_app_id, endpoint_key)`` so sibling mini-apps /
+    sub-apps inside a host container stay cleanly isolated while host-level records without
+    ``sub_app_id`` remain 100% backwards compatible.
+    """
+    grouped: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
     total_records = 0
+    wanted_sub_app = (sub_app_filter or "").strip()
 
     for rec in records:
         if not isinstance(rec, dict):
+            continue
+        rec_sub_app = str(rec.get("sub_app_id") or "").strip()
+        if wanted_sub_app and rec_sub_app != wanted_sub_app:
             continue
         total_records += 1
         pkg = str(rec.get("package_name") or rec.get("process_name") or "unknown")
@@ -307,17 +338,31 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
             host = str(rec.get("host") or "")
             norm_path = str(rec.get("normalized_path") or rec.get("path") or "/")
             endpoint_key = f"{method} {host}{norm_path}"
-        grouped[(pkg, endpoint_key)].append(rec)
+        grouped[(pkg, rec_sub_app, endpoint_key)].append(rec)
 
-    apps_output: Dict[str, Dict[str, Any]] = {}
+    apps_output: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
-    for (pkg, endpoint_key), items in sorted(grouped.items()):
-        app_entry = apps_output.setdefault(pkg, {
-            "package_name": pkg,
-            "endpoint_count": 0,
-            "endpoints": [],
-            "draft_tools": [],
-        })
+    for (pkg, sub_app_id, endpoint_key), items in sorted(grouped.items()):
+        sub_app_name = next(
+            (str(r.get("sub_app_name") or "").strip() for r in items if str(r.get("sub_app_name") or "").strip()),
+            "",
+        )
+        app_key = (pkg, sub_app_id)
+        if app_key not in apps_output:
+            entry: Dict[str, Any] = {
+                "package_name": pkg,
+                "endpoint_count": 0,
+                "endpoints": [],
+                "draft_tools": [],
+            }
+            if sub_app_id:
+                entry["sub_app_id"] = sub_app_id
+            if sub_app_name:
+                entry["sub_app_name"] = sub_app_name
+            apps_output[app_key] = entry
+        app_entry = apps_output[app_key]
+        if sub_app_name and not app_entry.get("sub_app_name"):
+            app_entry["sub_app_name"] = sub_app_name
 
         sample_count = len(items)
         estimated_total_requests = sample_count + sum(
@@ -329,6 +374,7 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         hosts = sorted({str(r.get("host") or "") for r in items if r.get("host")})
         norm_path = str(items[0].get("normalized_path") or items[0].get("path") or "/")
         pages = sorted({str(r.get("page_activity") or "") for r in items if r.get("page_activity")})
+        processes = sorted({str(r.get("process_name") or "") for r in items if r.get("process_name")})
 
         sample_urls: List[str] = []
         for r in items:
@@ -343,6 +389,7 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         success_schema = SchemaNode()
         success_count = 0
         error_buckets: Dict[Tuple[int, str], Dict[str, Any]] = {}
+        payload_encodings: set[str] = set()
 
         for r in items:
             # Query parameters
@@ -351,16 +398,26 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
                 acc = query_acc.setdefault(k, ParamAccumulator("query"))
                 acc.observe(vals[0] if len(vals) == 1 else vals)
 
-            # JSON request body top-level parameters
-            ok_req, parsed_req = _try_parse_json(r.get("request_body"))
+            # JSON or Protobuf request body top-level parameters
+            ok_req, parsed_req, req_enc = _try_parse_payload(
+                r.get("request_body"), str(r.get("request_content_type") or "")
+            )
+            if req_enc:
+                payload_encodings.add(req_enc)
             if ok_req and isinstance(parsed_req, dict):
                 for k, v in parsed_req.items():
+                    if str(k) == "_wire_meta":
+                        continue
                     acc = body_acc.setdefault(str(k), ParamAccumulator("body"))
                     acc.observe(v)
 
             status = int(r.get("status_code") or 0)
             err_msg = str(r.get("error") or "")
-            ok_resp, parsed_resp = _try_parse_json(r.get("response_body"))
+            ok_resp, parsed_resp, resp_enc = _try_parse_payload(
+                r.get("response_body"), str(r.get("response_content_type") or "")
+            )
+            if resp_enc:
+                payload_encodings.add(resp_enc)
 
             if 200 <= status < 300 and not err_msg:
                 success_count += 1
@@ -403,7 +460,7 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
 
         response_schema_dict = success_schema.to_dict() if success_schema.seen_count > 0 else {}
 
-        endpoint_summary = {
+        endpoint_summary: Dict[str, Any] = {
             "endpoint_key": endpoint_key,
             "methods": methods,
             "stacks": stacks,
@@ -418,6 +475,12 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
             "response_schema": response_schema_dict,
             "error_variants": error_variants,
         }
+        if sub_app_id:
+            endpoint_summary["sub_app_id"] = sub_app_id
+        if sub_app_name:
+            endpoint_summary["sub_app_name"] = sub_app_name
+        if "protobuf" in payload_encodings:
+            endpoint_summary["payload_encoding"] = "protobuf"
         app_entry["endpoints"].append(endpoint_summary)
 
         # Build MCP-friendly draft tool definition
@@ -441,7 +504,7 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
 
         primary_method = methods[0] if methods else "GET"
         draft_tool: Dict[str, Any] = {
-            "name": _slugify_tool_name(pkg, primary_method, norm_path),
+            "name": _slugify_tool_name(pkg, primary_method, norm_path, sub_app_id=sub_app_id),
             "endpoint_key": endpoint_key,
             "method": primary_method,
             "stack": stacks[0] if stacks else "unknown",
@@ -453,6 +516,14 @@ def distill_records(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
             "output_schema": response_schema_dict,
             "observed_pages": pages,
         }
+        if sub_app_id:
+            draft_tool["sub_app_id"] = sub_app_id
+        if sub_app_name:
+            draft_tool["sub_app_name"] = sub_app_name
+        if "protobuf" in payload_encodings:
+            draft_tool["payload_encoding"] = "protobuf"
+        if len(processes) == 1 and ":" in processes[0]:
+            draft_tool["target_process"] = processes[0]
         pag_hint = _infer_draft_pagination_hint(parameters, response_schema_dict)
         if pag_hint is not None:
             draft_tool["pagination"] = pag_hint
@@ -512,6 +583,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Optional output JSON file path (prints to stdout when omitted).",
     )
     parser.add_argument(
+        "--sub-app",
+        default=None,
+        help="Optional sub_app_id filter (for mini-app / sub-app container captures).",
+    )
+    parser.add_argument(
         "--compact",
         action="store_true",
         help="Emit compact single-line JSON instead of indented JSON.",
@@ -519,7 +595,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     records, malformed = load_ndjson_paths(args.inputs)
-    result = distill_records(records)
+    result = distill_records(records, sub_app_filter=args.sub_app)
     result["malformed_lines_skipped"] = malformed
 
     text = json.dumps(

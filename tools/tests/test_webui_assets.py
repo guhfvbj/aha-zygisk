@@ -1029,6 +1029,70 @@ exit 0
             unfreeze_log.read_text(encoding="utf-8"),
         )
 
+    def test_scope_wildcards_multiprocess_bridge_info_and_binary_policy(self) -> None:
+        # 1. Trailing suffix wildcards allowed; package-level or mid-suffix wildcards rejected
+        rc_add1, add1 = self._run_webui("scope-add", "com.tencent.mm:appbrand*")
+        self.assertEqual(0, rc_add1)
+        self.assertTrue(add1["ok"])
+
+        rc_add2, add2 = self._run_webui("scope-add", "com.tencent.mm:*")
+        self.assertEqual(0, rc_add2)
+        self.assertTrue(add2["ok"])
+
+        for bad in ("com.tencent.*", "com.tencent.mm:*brand", "com.tencent.mm:app*brand", "com.tencent.mm:**"):
+            rc_bad, err_bad = self._run_webui("scope-add", bad)
+            self.assertNotEqual(0, rc_bad, f"Expected wildcard {bad} to be rejected")
+            self.assertFalse(err_bad["ok"])
+
+        rc_get, got = self._run_webui("scope-get")
+        self.assertEqual(0, rc_get)
+        self.assertIn("com.tencent.mm:appbrand*", got["entries"])
+        self.assertIn("com.tencent.mm:*", got["entries"])
+
+        rc_rm, rm_res = self._run_webui("scope-remove", "com.tencent.mm:appbrand*")
+        self.assertEqual(0, rc_rm)
+        self.assertTrue(rm_res["removed"])
+
+        # 2. Multi-process .bridge_endpoints/*.json discovery via bridge-info
+        cap_dir = self.sdcard_root / "Android" / "data" / "com.tencent.mm" / "files" / "aha_captures"
+        ep_dir = cap_dir / ".bridge_endpoints"
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        (self.proc_root / "4001").mkdir(parents=True, exist_ok=True)
+        (self.proc_root / "4002").mkdir(parents=True, exist_ok=True)
+        (ep_dir / "com.tencent.mm.json").write_text(
+            json.dumps({"port": 49401, "token": "tok_main", "pid": 4001, "package": "com.tencent.mm", "process": "com.tencent.mm", "sub_app_ids": []}),
+            encoding="utf-8",
+        )
+        (ep_dir / "com.tencent.mm__appbrand1.json").write_text(
+            json.dumps({"port": 49402, "token": "tok_ab1", "pid": 4002, "package": "com.tencent.mm", "process": "com.tencent.mm:appbrand1", "sub_app_ids": ["wx1234567890abcdef"]}),
+            encoding="utf-8",
+        )
+
+        rc_bi, bi = self._run_webui("bridge-info", "com.tencent.mm")
+        self.assertEqual(0, rc_bi)
+        self.assertTrue(bi["ok"])
+        self.assertEqual(1, len(bi["bridges"]))
+        b0 = bi["bridges"][0]
+        self.assertTrue(b0["has_endpoint"])
+        self.assertTrue(b0["alive"])
+        self.assertEqual(2, len(b0["processes"]))
+        procs_by_name = {p["process"]: p for p in b0["processes"]}
+        self.assertEqual(49402, procs_by_name["com.tencent.mm:appbrand1"]["port"])
+        self.assertEqual(["wx1234567890abcdef"], procs_by_name["com.tencent.mm:appbrand1"]["sub_app_ids"])
+
+        # 3. capture-policy allow_protobuf toggle and allow-binary pattern rules
+        rc_p1, p1 = self._run_webui("capture-policy", "com.tencent.mm", "set", "-", "-", "true")
+        self.assertEqual(0, rc_p1)
+        self.assertTrue(p1["allow_protobuf"])
+
+        rc_p2, p2 = self._run_webui("capture-policy", "com.tencent.mm", "allow-binary", "POST grpc.test/bapis/*")
+        self.assertEqual(0, rc_p2)
+        self.assertIn("POST grpc.test/bapis/*", p2["allow_binary_pattern"])
+
+        rc_p3, p3 = self._run_webui("capture-policy", "com.tencent.mm", "remove-rule", "POST grpc.test/bapis/*")
+        self.assertEqual(0, rc_p3)
+        self.assertEqual([], p3["allow_binary_pattern"])
+
 
 if __name__ == "__main__":
     unittest.main()

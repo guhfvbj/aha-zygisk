@@ -48,6 +48,7 @@ public final class RotatingNdjsonWriter implements CaptureSink {
     }
 
     private final File outputDir;
+    private final String processTag;
     private final long maxFileBytes;
     private final long maxTotalBytes;
     private final int maxFiles;
@@ -72,14 +73,64 @@ public final class RotatingNdjsonWriter implements CaptureSink {
             long maxTotalBytes,
             int maxFiles
     ) {
+        this(outputDir, queueCapacity, maxFileBytes, maxTotalBytes, maxFiles, "");
+    }
+
+    public RotatingNdjsonWriter(
+            File outputDir,
+            int queueCapacity,
+            long maxFileBytes,
+            long maxTotalBytes,
+            int maxFiles,
+            String processTag
+    ) {
         if (outputDir == null) {
             throw new IllegalArgumentException("outputDir must not be null");
         }
         this.outputDir = outputDir;
+        this.processTag = sanitizeProcessTag(processTag);
         this.maxFileBytes = Math.max(256L, maxFileBytes);
         this.maxTotalBytes = Math.max(this.maxFileBytes, maxTotalBytes);
         this.maxFiles = Math.max(2, maxFiles);
         this.queue = new ArrayBlockingQueue<>(Math.max(8, queueCapacity));
+    }
+
+    /**
+     * Derives a filesystem-safe shard tag from an Android process name.
+     * Returns an empty string for the main process (preserving {@code capture-<ts>-<seq>.jsonl})
+     * and the sanitized suffix (e.g. {@code appbrand1}, {@code tools}) for child processes.
+     */
+    public static String extractProcessTag(String processName) {
+        if (processName == null || processName.isEmpty()) {
+            return "";
+        }
+        int colon = processName.indexOf(':');
+        if (colon < 0 || colon + 1 >= processName.length()) {
+            return "";
+        }
+        return sanitizeProcessTag(processName.substring(colon + 1));
+    }
+
+    public static String sanitizeProcessTag(String rawTag) {
+        if (rawTag == null) {
+            return "";
+        }
+        String trimmed = rawTag.trim();
+        if (trimmed.isEmpty() || "main".equalsIgnoreCase(trimmed)) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(trimmed.length(), 32));
+        for (int i = 0; i < trimmed.length() && sb.length() < 32; i++) {
+            char c = trimmed.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '.') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        String clean = sb.toString();
+        return "main".equalsIgnoreCase(clean) ? "" : clean;
     }
 
     public static File resolveDefaultCaptureDir(Context appContext) {
@@ -104,19 +155,30 @@ public final class RotatingNdjsonWriter implements CaptureSink {
     }
 
     public static RotatingNdjsonWriter createForContext(Context appContext) {
+        return createForContext(appContext, "");
+    }
+
+    public static RotatingNdjsonWriter createForContext(Context appContext, String processName) {
         File dir = resolveDefaultCaptureDir(appContext);
         if (dir == null) {
             RuntimeLogger.w("RotatingNdjsonWriter could not resolve capture directory");
             return null;
         }
-        RuntimeLogger.i("RotatingNdjsonWriter output dir: " + dir.getAbsolutePath());
+        String tag = extractProcessTag(processName);
+        RuntimeLogger.i("RotatingNdjsonWriter output dir: " + dir.getAbsolutePath()
+                + (tag.isEmpty() ? "" : (" (processTag=" + tag + ")")));
         return new RotatingNdjsonWriter(
                 dir,
                 DEFAULT_QUEUE_CAPACITY,
                 DEFAULT_MAX_FILE_BYTES,
                 DEFAULT_MAX_TOTAL_BYTES,
-                DEFAULT_MAX_FILES
+                DEFAULT_MAX_FILES,
+                tag
         );
+    }
+
+    public String getProcessTag() {
+        return processTag;
     }
 
     public File getOutputDir() {
@@ -293,7 +355,9 @@ public final class RotatingNdjsonWriter implements CaptureSink {
                 outputDir.mkdirs();
             }
             long seq = shardSeq.incrementAndGet();
-            String name = String.format(Locale.US, "capture-%013d-%04d.jsonl", System.currentTimeMillis(), seq);
+            String name = processTag.isEmpty()
+                    ? String.format(Locale.US, "capture-%013d-%04d.jsonl", System.currentTimeMillis(), seq)
+                    : String.format(Locale.US, "capture-%s-%013d-%04d.jsonl", processTag, System.currentTimeMillis(), seq);
             File shard = new File(outputDir, name);
             activeFile = shard;
             activeStream = new BufferedOutputStream(new FileOutputStream(shard, true), 8192);
@@ -337,7 +401,7 @@ public final class RotatingNdjsonWriter implements CaptureSink {
         if (files == null || files.length == 0) {
             return;
         }
-        Arrays.sort(files, Comparator.comparing(File::getName));
+        Arrays.sort(files, Comparator.comparingLong(File::lastModified).thenComparing(File::getName));
         long totalBytes = 0L;
         for (File f : files) {
             totalBytes += f.length();

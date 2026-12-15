@@ -17,6 +17,8 @@ public final class CaptureRecord {
     public final long timestampMs;
     public final String processName;
     public final String packageName;
+    public final String subAppId;
+    public final String subAppName;
     public final String stack;
     public final String method;
     public final String url;
@@ -46,6 +48,8 @@ public final class CaptureRecord {
         this.timestampMs = b.timestampMs;
         this.processName = safe(b.processName);
         this.packageName = safe(b.packageName);
+        this.subAppId = safe(b.subAppId);
+        this.subAppName = safe(b.subAppName);
         this.stack = safe(b.stack);
         this.method = safe(b.method);
         this.url = safe(b.url);
@@ -81,6 +85,8 @@ public final class CaptureRecord {
         b.timestampMs = this.timestampMs;
         b.processName = this.processName;
         b.packageName = this.packageName;
+        b.subAppId = this.subAppId;
+        b.subAppName = this.subAppName;
         b.stack = this.stack;
         b.method = this.method;
         b.url = this.url;
@@ -117,6 +123,12 @@ public final class CaptureRecord {
         appendNumberField(sb, "timestamp_ms", timestampMs, true);
         appendStringField(sb, "process_name", processName, false);
         appendStringField(sb, "package_name", packageName, false);
+        if (!subAppId.isEmpty()) {
+            appendStringField(sb, "sub_app_id", subAppId, false);
+        }
+        if (!subAppName.isEmpty()) {
+            appendStringField(sb, "sub_app_name", subAppName, false);
+        }
         appendStringField(sb, "stack", stack, false);
         appendStringField(sb, "method", method, false);
         appendStringField(sb, "url", url, false);
@@ -273,6 +285,8 @@ public final class CaptureRecord {
         private long timestampMs = System.currentTimeMillis();
         private String processName = "";
         private String packageName = "";
+        private String subAppId = "";
+        private String subAppName = "";
         private String stack = "";
         private String method = "";
         private String url = "";
@@ -301,6 +315,8 @@ public final class CaptureRecord {
         public Builder timestampMs(long v) { this.timestampMs = v; return this; }
         public Builder processName(String v) { this.processName = v; return this; }
         public Builder packageName(String v) { this.packageName = v; return this; }
+        public Builder subAppId(String v) { this.subAppId = v; return this; }
+        public Builder subAppName(String v) { this.subAppName = v; return this; }
         public Builder stack(String v) { this.stack = v; return this; }
         public Builder method(String v) { this.method = v; return this; }
         public Builder url(String v) { this.url = v; return this; }

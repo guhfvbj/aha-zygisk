@@ -34,7 +34,7 @@ TARGETS=$(LC_ALL=C awk '
     sub(/[[:space:]]+$/, "")
     if (!length($0)) next
     n++
-    if (length($0)>255 || $0 !~ /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+(:[a-zA-Z0-9_][a-zA-Z0-9_.]*)?$/) bad=1
+    if (length($0)>255 || $0 !~ /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+(:([a-zA-Z0-9_][a-zA-Z0-9_.]*\*?|\*))?$/) bad=1
     else print $0
   }
   END {
@@ -43,6 +43,7 @@ TARGETS=$(LC_ALL=C awk '
 ' "$SCOPE") || { echo "Invalid scope. No processes admitted."; exit 1; }
 
 COUNT=0
+set -f
 for PROC in $TARGETS; do
   COUNT=$((COUNT + 1))
 done
@@ -50,7 +51,26 @@ echo "Configured process entries  $COUNT"
 
 if [ "$COUNT" -gt 0 ]; then
   for PROC in $TARGETS; do
-    PID=$(pidof "$PROC" 2>/dev/null | awk '{print $1}')
+    case "$PROC" in
+      *\*)
+        PREFIX="${PROC%\*}"
+        PID=$(ps -A -o PID,ARGS 2>/dev/null | LC_ALL=C awk -v p="$PREFIX" '
+          $1 ~ /^[0-9]+$/ && $2 != "" {
+            proc = $2
+            sub(/^\[/, "", proc)
+            sub(/\]$/, "", proc)
+            if (substr(proc, 1, length(p)) == p) {
+              if (substr(p, length(p), 1) == ":" && length(proc) <= length(p)) next
+              print $1
+              exit
+            }
+          }
+        ')
+        ;;
+      *)
+        PID=$(pidof "$PROC" 2>/dev/null | awk '{print $1}')
+        ;;
+    esac
     if [ -n "$PID" ]; then
       if [ -r "/proc/$PID/maps" ]; then
         SO_RESIDENT=$(LC_ALL=C awk '/aha_zygisk/ { c++ } END { print c + 0 }' "/proc/$PID/maps" 2>/dev/null)
@@ -64,3 +84,4 @@ if [ "$COUNT" -gt 0 ]; then
     fi
   done
 fi
+set +f

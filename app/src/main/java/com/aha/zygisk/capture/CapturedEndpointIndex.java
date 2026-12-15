@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class CapturedEndpointIndex {
 
     public static final String FILENAME = "captured_endpoints.idx";
+    public static final String LOCK_FILENAME = ".captured_endpoints.lock";
     public static final String HEADER_VERSION = "# aha.captured_index.v2";
     public static final int MAX_ENTRIES = 512;
     public static final int MAX_FILE_BYTES = 192 * 1024;
@@ -173,12 +174,14 @@ public final class CapturedEndpointIndex {
 
     private final File captureDir;
     private final File indexFile;
+    private final File lockFile;
     private final long appVersionCode;
     private final long flushDebounceMs;
     private final Clock clock;
 
     private final Object ioLock = new Object();
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+    private final Set<String> pendingRemovals = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final AtomicLong suppressedCount = new AtomicLong(0L);
     private final AtomicBoolean dirty = new AtomicBoolean(false);
     private final AtomicLong lastFlushMs = new AtomicLong(0L);
@@ -190,6 +193,7 @@ public final class CapturedEndpointIndex {
     public CapturedEndpointIndex(File captureDir, long appVersionCode, long flushDebounceMs, Clock clock) {
         this.captureDir = captureDir;
         this.indexFile = captureDir != null ? new File(captureDir, FILENAME) : null;
+        this.lockFile = captureDir != null ? new File(captureDir, LOCK_FILENAME) : null;
         this.appVersionCode = Math.max(0L, appVersionCode);
         this.flushDebounceMs = Math.max(0L, flushDebounceMs);
         this.clock = clock != null ? clock : System::currentTimeMillis;
@@ -311,6 +315,15 @@ public final class CapturedEndpointIndex {
         char first = trimmed.charAt(0);
         if (first == '{' || first == '[') {
             return evaluateJsonBody(trimmed, responseBodyTruncated, safeParams);
+        }
+
+        // Base64-encoded binary/Protobuf payload captured under allow_protobuf / allow_binary_pattern
+        if (trimmed.startsWith("base64:")) {
+            if (trimmed.length() > 11) {
+                int score = Math.min(1000, 600 + Math.min(50, safeParams.size() * 10));
+                return new CompletenessResult(CompletenessLevel.COMPLETE, score, safeParams);
+            }
+            return new CompletenessResult(CompletenessLevel.PARTIAL, 150, safeParams);
         }
 
         // Non-JSON text body (HTML/XML/plain text)
@@ -795,6 +808,7 @@ public final class CapturedEndpointIndex {
 
         boolean changed = false;
         synchronized (ioLock) {
+            pendingRemovals.remove(canonical);
             Entry existing = entries.get(canonical);
             if (existing != null && existing.manualLocked) {
                 return false;
@@ -869,6 +883,7 @@ public final class CapturedEndpointIndex {
         synchronized (ioLock) {
             removed = entries.remove(canonical) != null;
             if (removed) {
+                pendingRemovals.add(canonical);
                 dirty.set(true);
                 writeIndexLocked();
             }
@@ -887,6 +902,7 @@ public final class CapturedEndpointIndex {
         }
         long now = clock.nowMs();
         synchronized (ioLock) {
+            pendingRemovals.remove(canonical);
             Entry existing = entries.get(canonical);
             if (existing == null && entries.size() >= MAX_ENTRIES) {
                 evictOldestLocked();
@@ -950,9 +966,17 @@ public final class CapturedEndpointIndex {
         int previous = entries.size();
         synchronized (ioLock) {
             entries.clear();
+            pendingRemovals.clear();
             dirty.set(false);
             lastFlushMs.set(0L);
-            deleteIndexFilesLocked();
+            try {
+                CaptureFileLock.executeLocked(lockFile, () -> {
+                    deleteIndexFilesLocked();
+                    return Boolean.TRUE;
+                });
+            } catch (Throwable ignored) {
+                deleteIndexFilesLocked();
+            }
         }
         return previous;
     }
@@ -1010,20 +1034,29 @@ public final class CapturedEndpointIndex {
     }
 
     private void loadFromDiskLocked() {
-        if (indexFile == null || !indexFile.isFile()) {
-            return;
-        }
-        long len = indexFile.length();
-        if (len <= 0L || len > MAX_FILE_BYTES) {
-            return;
-        }
         entries.clear();
+        pendingRemovals.clear();
+        Map<String, Entry> diskMap = parseIndexFile(indexFile);
+        entries.putAll(diskMap);
+        dirty.set(false);
+        lastFlushMs.set(clock.nowMs());
+    }
+
+    private Map<String, Entry> parseIndexFile(File file) {
+        Map<String, Entry> out = new java.util.LinkedHashMap<>();
+        if (file == null || !file.isFile()) {
+            return out;
+        }
+        long len = file.length();
+        if (len <= 0L || len > MAX_FILE_BYTES) {
+            return out;
+        }
         boolean isV1 = false;
         try (BufferedReader br = new BufferedReader(
-                new InputStreamReader(new FileInputStream(indexFile), StandardCharsets.UTF_8))) {
+                new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
             String rawLine;
             while ((rawLine = br.readLine()) != null) {
-                if (entries.size() >= MAX_ENTRIES) {
+                if (out.size() >= MAX_ENTRIES) {
                     break;
                 }
                 String trimmed = rawLine.trim();
@@ -1065,7 +1098,7 @@ public final class CapturedEndpointIndex {
                     if (locked) {
                         level = CompletenessLevel.COMPLETE;
                     }
-                    entries.put(canonical, new Entry(canonical, level, score, kept, ts, fp, params, locked));
+                    out.put(canonical, new Entry(canonical, level, score, kept, ts, fp, params, locked));
                 } else {
                     boolean complete = "1".equals(parts[1].trim())
                             || "true".equalsIgnoreCase(parts[1].trim())
@@ -1076,7 +1109,7 @@ public final class CapturedEndpointIndex {
                     int kept = parts.length >= 3 ? Math.max(1, parseIntSafe(parts[2], 1)) : 1;
                     long ts = parts.length >= 4 ? parseLongSafe(parts[3], 0L) : 0L;
                     String fp = parts.length >= 5 ? sanitizeToken(parts[4]) : "";
-                    entries.put(canonical, new Entry(
+                    out.put(canonical, new Entry(
                             canonical,
                             CompletenessLevel.COMPLETE,
                             600,
@@ -1091,8 +1124,60 @@ public final class CapturedEndpointIndex {
         } catch (Throwable t) {
             RuntimeLogger.w("CapturedEndpointIndex load skipped: " + t.getClass().getSimpleName());
         }
-        dirty.set(false);
-        lastFlushMs.set(clock.nowMs());
+        return out;
+    }
+
+    private void mergeDiskEntriesMonotonicallyLocked() {
+        Map<String, Entry> diskMap = parseIndexFile(indexFile);
+        if (diskMap.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<String, Entry> de : diskMap.entrySet()) {
+            String key = de.getKey();
+            Entry disk = de.getValue();
+            if (key == null || disk == null || pendingRemovals.contains(key)) {
+                continue;
+            }
+            Entry mem = entries.get(key);
+            if (mem == null) {
+                if (entries.size() >= MAX_ENTRIES) {
+                    evictOldestLocked();
+                }
+                entries.put(key, disk);
+                continue;
+            }
+            boolean mergedLocked = mem.manualLocked || disk.manualLocked;
+            CompletenessLevel mergedLevel = mergedLocked
+                    ? CompletenessLevel.COMPLETE
+                    : (disk.level.rank > mem.level.rank ? disk.level : mem.level);
+            int mergedScore = Math.max(mem.richnessScore, disk.richnessScore);
+            int mergedKept = Math.max(mem.samplesKept, disk.samplesKept);
+            long mergedTs = Math.max(mem.capturedAtMs, disk.capturedAtMs);
+            TreeSet<String> mergedParams = new TreeSet<>(mem.seenParamKeys);
+            for (String pk : disk.seenParamKeys) {
+                if (mergedParams.size() < MAX_PARAM_KEYS) {
+                    mergedParams.add(pk);
+                }
+            }
+            String mergedFp;
+            if (disk.level.rank > mem.level.rank && !disk.schemaFingerprint.isEmpty()) {
+                mergedFp = disk.schemaFingerprint;
+            } else if (!mem.schemaFingerprint.isEmpty()) {
+                mergedFp = mem.schemaFingerprint;
+            } else {
+                mergedFp = disk.schemaFingerprint;
+            }
+            entries.put(key, new Entry(
+                    key,
+                    mergedLevel,
+                    mergedScore,
+                    mergedKept,
+                    mergedTs,
+                    mergedFp,
+                    mergedParams,
+                    mergedLocked
+            ));
+        }
     }
 
     private int seedFromExistingShards(File[] shards) {
@@ -1232,46 +1317,53 @@ public final class CapturedEndpointIndex {
             return;
         }
         try {
-            File parent = indexFile.getParentFile();
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs();
-            }
-            List<Entry> snapshot = new ArrayList<>(entries.values());
-            snapshot.sort(Comparator.comparing(e -> e.endpointKey));
-
-            StringBuilder sb = new StringBuilder(128 + snapshot.size() * 96);
-            sb.append(HEADER_VERSION).append('\n');
-            sb.append("# app_version_code=").append(appVersionCode).append('\n');
-            for (Entry e : snapshot) {
-                if (e == null || e.level == CompletenessLevel.INCOMPLETE || e.endpointKey.isEmpty()) {
-                    continue;
+            CaptureFileLock.executeLocked(lockFile, () -> {
+                File parent = indexFile.getParentFile();
+                if (parent != null && !parent.exists()) {
+                    parent.mkdirs();
                 }
-                sb.append(e.endpointKey)
-                        .append('\t').append(e.level.rank)
-                        .append('\t').append(e.richnessScore)
-                        .append('\t').append(Math.max(1, e.samplesKept))
-                        .append('\t').append(e.capturedAtMs)
-                        .append('\t').append(e.schemaFingerprint.isEmpty() ? "-" : e.schemaFingerprint)
-                        .append('\t').append(formatParamKeysCsv(e.seenParamKeys))
-                        .append('\t').append(e.manualLocked ? '1' : '0')
-                        .append('\n');
-            }
+                // Cross-process Reload-Merge-AtomicRename (strictly monotonic: INCOMPLETE < PARTIAL < COMPLETE).
+                mergeDiskEntriesMonotonicallyLocked();
 
-            byte[] payload = sb.toString().getBytes(StandardCharsets.UTF_8);
-            File tmp = new File(parent, "." + FILENAME + ".tmp." + System.nanoTime());
-            try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                fos.write(payload);
-                fos.flush();
-            }
-            if (!tmp.renameTo(indexFile)) {
-                try (FileOutputStream fos = new FileOutputStream(indexFile)) {
+                List<Entry> snapshot = new ArrayList<>(entries.values());
+                snapshot.sort(Comparator.comparing(e -> e.endpointKey));
+
+                StringBuilder sb = new StringBuilder(128 + snapshot.size() * 96);
+                sb.append(HEADER_VERSION).append('\n');
+                sb.append("# app_version_code=").append(appVersionCode).append('\n');
+                for (Entry e : snapshot) {
+                    if (e == null || e.level == CompletenessLevel.INCOMPLETE || e.endpointKey.isEmpty()) {
+                        continue;
+                    }
+                    sb.append(e.endpointKey)
+                            .append('\t').append(e.level.rank)
+                            .append('\t').append(e.richnessScore)
+                            .append('\t').append(Math.max(1, e.samplesKept))
+                            .append('\t').append(e.capturedAtMs)
+                            .append('\t').append(e.schemaFingerprint.isEmpty() ? "-" : e.schemaFingerprint)
+                            .append('\t').append(formatParamKeysCsv(e.seenParamKeys))
+                            .append('\t').append(e.manualLocked ? '1' : '0')
+                            .append('\n');
+                }
+
+                byte[] payload = sb.toString().getBytes(StandardCharsets.UTF_8);
+                File tmp = new File(parent, "." + FILENAME + ".tmp." + System.nanoTime());
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
                     fos.write(payload);
                     fos.flush();
                 }
-                tmp.delete();
-            }
-            dirty.set(false);
-            lastFlushMs.set(clock.nowMs());
+                if (!tmp.renameTo(indexFile)) {
+                    try (FileOutputStream fos = new FileOutputStream(indexFile)) {
+                        fos.write(payload);
+                        fos.flush();
+                    }
+                    tmp.delete();
+                }
+                pendingRemovals.clear();
+                dirty.set(false);
+                lastFlushMs.set(clock.nowMs());
+                return Boolean.TRUE;
+            });
         } catch (Throwable t) {
             RuntimeLogger.w("CapturedEndpointIndex flush skipped: " + t.getClass().getSimpleName());
         }

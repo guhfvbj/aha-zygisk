@@ -467,7 +467,7 @@ bool isProcessScopedInCompanion(const char *procName) {
     }
     bool matched = false;
     for (size_t i = 0; i < cache.count; ++i) {
-        if (strcmp(cache.entries[i], procName) == 0) {
+        if (aha::matchesScopeEntry(cache.entries[i], procName)) {
             matched = true;
             break;
         }

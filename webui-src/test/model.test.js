@@ -4,11 +4,13 @@ import { validateScope, togglePackage, encode, decode, parseToolFilesIntoAppGrou
 
 test('scope limits match the byte and entry boundaries in scope.hpp', () => {
   for (const text of ['', 'a.' + 'b'.repeat(253), 'a.b\n'.repeat(256), '#' + '界'.repeat(21845),
-    ' # 备注\r\n\torg.test_App\v\r\na.b:0.test\f']) {
+    ' # 备注\r\n\torg.test_App\v\r\na.b:0.test\f',
+    'com.tencent.mm:*\ncom.tencent.mm:appbrand*\ncom.tencent.mm:tools.v2*']) {
     assert.equal(validateScope(text).error, '')
   }
   for (const text of ['a.' + 'b'.repeat(254), 'a.b\n'.repeat(257), '#' + '界'.repeat(21846),
-    '# comment\0', 'a.b:', 'a.b:.x', 'a.b::x', 'a.b:/x', 'a.b:主', 'a..b', '.a.b', 'a.b*',
+    '# comment\0', 'a.b:', 'a.b:.x', 'a.b:.*', 'a.b::x', 'a.b:/x', 'a.b:主', 'a..b', '.a.b',
+    'a.b*', 'com.example.*', 'a.b:**', 'a.b:app*brand', 'a.b:app**', 'a:*', ':*', '*',
     'a.b c.d', 'single', 'a.0', 'a.b\u00a0']) {
     const result = validateScope('a.b\n' + text)
     assert.ok(result.error, text.slice(0, 30))

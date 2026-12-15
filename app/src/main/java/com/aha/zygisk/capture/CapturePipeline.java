@@ -1,10 +1,13 @@
 package com.aha.zygisk.capture;
 
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * End-to-end on-device traffic capture pipeline:
@@ -14,6 +17,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class CapturePipeline {
 
     public static final String STACK_JSSE_TLS = "jsse-tls";
+    public static final int MAX_BINARY_CAPTURE_BYTES = 128 * 1024;
     private static final int HIGHER_LAYER_DEDUP_CAPACITY = 128;
     private static final long DEFAULT_HIGHER_LAYER_DEDUP_WINDOW_MS = 2000L;
 
@@ -39,6 +43,7 @@ public final class CapturePipeline {
     private volatile CapturePolicyRegistry policyRegistry;
     private volatile CapturedEndpointIndex capturedIndex;
     private volatile AuthSnapshotVault authVault;
+    private volatile Consumer<String> subAppObserver;
 
     public CapturePipeline(
             TrafficNoiseFilter noiseFilter,
@@ -133,6 +138,10 @@ public final class CapturePipeline {
         return authVault;
     }
 
+    public void setSubAppObserver(Consumer<String> observer) {
+        this.subAppObserver = observer;
+    }
+
     /**
      * Header-only passive auth observation path. Safe to call even when a settled endpoint
      * bypasses full body capture and NDJSON recording.
@@ -142,10 +151,50 @@ public final class CapturePipeline {
             Map<String, String> requestHeaders,
             Map<String, String> responseHeaders
     ) {
+        observeAuthHeaders(url, requestHeaders, responseHeaders, "");
+    }
+
+    public void observeAuthHeaders(
+            String url,
+            Map<String, String> requestHeaders,
+            Map<String, String> responseHeaders,
+            String subAppId
+    ) {
         AuthSnapshotVault vault = this.authVault;
         if (vault != null) {
-            vault.observe(url, requestHeaders, responseHeaders);
+            vault.observe(url, requestHeaders, responseHeaders, subAppId);
         }
+        if (subAppId != null && !subAppId.isEmpty()) {
+            Consumer<String> obs = this.subAppObserver;
+            if (obs != null) {
+                try {
+                    obs.accept(subAppId);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    public boolean isBinaryPayloadAllowed(String method, String url, String contentType) {
+        CapturePolicyRegistry policy = this.policyRegistry;
+        return policy != null && policy.isBinaryAllowed(method, url, contentType);
+    }
+
+    /**
+     * Encodes bounded binary payload bytes as {@code "base64:<...>"} for safe NDJSON transport.
+     */
+    public static String encodeBinaryBody(byte[] rawBytes, int maxBytes) {
+        if (rawBytes == null || rawBytes.length == 0) {
+            return "";
+        }
+        int cap = maxBytes > 0 ? Math.min(rawBytes.length, maxBytes) : Math.min(rawBytes.length, MAX_BINARY_CAPTURE_BYTES);
+        byte[] slice = (cap == rawBytes.length) ? rawBytes : Arrays.copyOf(rawBytes, cap);
+        return "base64:" + Base64.getEncoder().encodeToString(slice);
+    }
+
+    public static boolean isBinaryContentTypeRequiringBase64(String contentType) {
+        return TrafficNoiseFilter.isProtobufOrGrpcContentType(contentType)
+                || TrafficNoiseFilter.isBinaryContentType(contentType);
     }
 
     public boolean shouldSkipRequest(String method, String url) {
@@ -175,12 +224,19 @@ public final class CapturePipeline {
             suppressedByCapturedIndex.incrementAndGet();
             return true;
         }
-        // Precedence 4: static/media/telemetry noise filter
-        return noiseFilter.shouldSkipRequest(method, url, contentType, contentLength);
+        // Precedence 4: static/media/telemetry noise filter (respecting binary/Protobuf policy allowlist)
+        boolean allowBinary = isBinaryPayloadAllowed(method, url, contentType);
+        return noiseFilter.shouldSkipRequest(method, url, contentType, contentLength, allowBinary);
     }
 
     public boolean shouldSkipResponse(String contentType, long contentLength) {
-        return noiseFilter.shouldSkipResponse(contentType, contentLength);
+        boolean allowBinary = isBinaryPayloadAllowed("", "", contentType);
+        return noiseFilter.shouldSkipResponse(contentType, contentLength, allowBinary);
+    }
+
+    public boolean shouldSkipResponse(String method, String url, String contentType, long contentLength) {
+        boolean allowBinary = isBinaryPayloadAllowed(method, url, contentType);
+        return noiseFilter.shouldSkipResponse(contentType, contentLength, allowBinary);
     }
 
     /**
@@ -194,7 +250,7 @@ public final class CapturePipeline {
         totalSubmitted.incrementAndGet();
 
         CaptureRecord enriched = enrichUrlAndPage(rawRecord);
-        observeAuthHeaders(enriched.url, enriched.requestHeaders, enriched.responseHeaders);
+        observeAuthHeaders(enriched.url, enriched.requestHeaders, enriched.responseHeaders, enriched.subAppId);
         SettledEndpointRegistry settled = this.settledRegistry;
         CapturePolicyRegistry policy = this.policyRegistry;
         CapturedEndpointIndex idx = this.capturedIndex;

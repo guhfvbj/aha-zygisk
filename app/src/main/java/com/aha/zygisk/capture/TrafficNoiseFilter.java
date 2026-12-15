@@ -31,6 +31,14 @@ public final class TrafficNoiseFilter {
             "text/css", "application/javascript", "text/javascript"
     };
 
+    private static final String[] PROTOBUF_CONTENT_TYPE_PREFIXES = {
+            "application/grpc",
+            "application/x-protobuf",
+            "application/protobuf",
+            "application/vnd.google.protobuf",
+            "application/octet-stream"
+    };
+
     private static final String[] TELEMETRY_HOST_SUBSTRINGS = {
             "umeng.com", "bugly.qq.com", "sentry.io", "crashlytics.com",
             "doubleclick.net", "googlesyndication.com", "app-measurement.com",
@@ -78,6 +86,16 @@ public final class TrafficNoiseFilter {
             String contentType,
             long contentLength
     ) {
+        return shouldSkipRequest(method, url, contentType, contentLength, false);
+    }
+
+    public boolean shouldSkipRequest(
+            String method,
+            String url,
+            String contentType,
+            long contentLength,
+            boolean allowBinary
+    ) {
         if (url == null || url.isEmpty()) {
             return true;
         }
@@ -89,7 +107,7 @@ public final class TrafficNoiseFilter {
             droppedOversized.incrementAndGet();
             return true;
         }
-        if (isBinaryContentType(contentType)) {
+        if (!allowBinary && (isBinaryContentType(contentType) || isProtobufOrGrpcContentType(contentType))) {
             droppedBinary.incrementAndGet();
             return true;
         }
@@ -113,13 +131,34 @@ public final class TrafficNoiseFilter {
      * Fast check prior to peeking/cloning a response body.
      */
     public boolean shouldSkipResponse(String contentType, long contentLength) {
+        return shouldSkipResponse(contentType, contentLength, false);
+    }
+
+    public boolean shouldSkipResponse(String contentType, long contentLength, boolean allowBinary) {
         if (contentLength > 0 && contentLength > maxResponseBytes) {
             droppedOversized.incrementAndGet();
             return true;
         }
-        if (isBinaryContentType(contentType)) {
+        if (!allowBinary && (isBinaryContentType(contentType) || isProtobufOrGrpcContentType(contentType))) {
             droppedBinary.incrementAndGet();
             return true;
+        }
+        return false;
+    }
+
+    public static boolean isProtobufOrGrpcContentType(String contentType) {
+        if (contentType == null || contentType.isEmpty()) {
+            return false;
+        }
+        String norm = contentType.trim().toLowerCase(Locale.US);
+        int semi = norm.indexOf(';');
+        if (semi > 0) {
+            norm = norm.substring(0, semi).trim();
+        }
+        for (String prefix : PROTOBUF_CONTENT_TYPE_PREFIXES) {
+            if (norm.startsWith(prefix)) {
+                return true;
+            }
         }
         return false;
     }

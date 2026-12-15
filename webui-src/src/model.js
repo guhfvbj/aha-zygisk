@@ -28,8 +28,8 @@ export function parsed(raw) {
   try { return JSON.parse(raw) } catch { return null }
 }
 
-// Keep the byte limits, ASCII whitespace and name grammar in sync with scope.hpp.
-const processName = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+(:[a-zA-Z0-9_][a-zA-Z0-9_.]*)?$/
+// Keep the byte limits, ASCII whitespace and scope entry grammar in sync with scope.hpp.
+const scopeEntry = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+(:([a-zA-Z0-9_][a-zA-Z0-9_.]*\*?|\*))?$/
 const strip = line => line.split('#', 1)[0].replace(/^[ \t\r\v\f]+|[ \t\r\v\f]+$/g, '')
 const byteLength = text => new TextEncoder().encode(text).length
 
@@ -44,7 +44,7 @@ export function validateScope(text) {
     if (!line) continue
     if (entries.length >= 256) return invalid('进程超过 256 条')
     if (byteLength(line) > 255) return invalid('第 ' + (i + 1) + ' 行超过 255 字节')
-    if (!processName.test(line)) return invalid('第 ' + (i + 1) + ' 行进程名无效 · ' + line)
+    if (!scopeEntry.test(line)) return invalid('第 ' + (i + 1) + ' 行进程名无效 · ' + line)
     entries.push(line)
   }
   return { bytes, entries, error: '' }

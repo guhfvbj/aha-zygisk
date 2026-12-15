@@ -13,10 +13,21 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class CompositeProtocolExecutor implements HostProtocolExecutor {
 
     private final CopyOnWriteArrayList<HostProtocolExecutor> executors = new CopyOnWriteArrayList<>();
+    private final RpcProtocolExecutor rpcExecutor;
 
     public CompositeProtocolExecutor() {
+        this(new RpcProtocolExecutor());
+    }
+
+    public CompositeProtocolExecutor(RpcProtocolExecutor rpcExecutor) {
+        this.rpcExecutor = rpcExecutor != null ? rpcExecutor : new RpcProtocolExecutor();
         executors.add(new OkHttpProtocolExecutor());
         executors.add(new MtopProtocolExecutor());
+        executors.add(this.rpcExecutor);
+    }
+
+    public RpcProtocolExecutor getRpcExecutor() {
+        return rpcExecutor;
     }
 
     public void registerExecutor(HostProtocolExecutor executor) {

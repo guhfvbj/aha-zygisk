@@ -1,10 +1,14 @@
 package com.aha.zygisk.probe.tls;
 
+import com.aha.zygisk.capture.CapturePipeline;
+import com.aha.zygisk.capture.TrafficNoiseFilter;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
 import java.util.zip.GZIPInputStream;
@@ -30,6 +34,16 @@ final class HttpBodyDecoder {
         }
     }
 
+    private static final class RawSlice {
+        final byte[] bytes;
+        final boolean truncated;
+
+        RawSlice(byte[] bytes, boolean truncated) {
+            this.bytes = bytes != null ? bytes : new byte[0];
+            this.truncated = truncated;
+        }
+    }
+
     private HttpBodyDecoder() {}
 
     static DecodedBody decode(
@@ -39,40 +53,71 @@ final class HttpBodyDecoder {
             String contentType,
             int maxOutputBytes
     ) {
+        return decode(rawBytes, rawTruncated, contentEncoding, contentType, maxOutputBytes, false);
+    }
+
+    static DecodedBody decode(
+            byte[] rawBytes,
+            boolean rawTruncated,
+            String contentEncoding,
+            String contentType,
+            int maxOutputBytes,
+            boolean allowBinaryBase64
+    ) {
         if (rawBytes == null || rawBytes.length == 0) {
             return new DecodedBody("", rawTruncated);
         }
+        RawSlice payload;
         String enc = contentEncoding != null ? contentEncoding.trim().toLowerCase(Locale.US) : "";
         if (!enc.isEmpty() && !"identity".equals(enc)) {
             if (enc.contains("gzip")) {
-                return decompressGzip(rawBytes, rawTruncated, maxOutputBytes);
-            }
-            if (enc.contains("deflate")) {
-                return decompressDeflate(rawBytes, rawTruncated, maxOutputBytes);
-            }
-            if (enc.contains("br") || enc.contains("zstd")) {
+                payload = decompressGzipBytes(rawBytes, rawTruncated, maxOutputBytes);
+            } else if (enc.contains("deflate")) {
+                payload = decompressDeflateBytes(rawBytes, rawTruncated, maxOutputBytes);
+            } else if (enc.contains("br") || enc.contains("zstd")) {
                 // Unsupported external compression codec in stdlib: avoid emitting garbled binary
                 return new DecodedBody("", rawTruncated);
+            } else {
+                payload = sliceRaw(rawBytes, rawTruncated, maxOutputBytes);
             }
+        } else {
+            payload = sliceRaw(rawBytes, rawTruncated, maxOutputBytes);
         }
-        if (isObviouslyBinaryContentType(contentType)) {
-            return new DecodedBody("", rawTruncated);
+
+        if (payload.bytes.length == 0) {
+            return new DecodedBody("", payload.truncated);
         }
+        boolean isBinary = isObviouslyBinaryContentType(contentType)
+                || TrafficNoiseFilter.isProtobufOrGrpcContentType(contentType);
+        if (isBinary) {
+            if (allowBinaryBase64) {
+                return new DecodedBody(
+                        CapturePipeline.encodeBinaryBody(payload.bytes, maxOutputBytes),
+                        payload.truncated
+                );
+            }
+            return new DecodedBody("", payload.truncated);
+        }
+        return new DecodedBody(new String(payload.bytes, StandardCharsets.UTF_8), payload.truncated);
+    }
+
+    private static RawSlice sliceRaw(byte[] rawBytes, boolean rawTruncated, int maxOutputBytes) {
         int limit = Math.min(rawBytes.length, maxOutputBytes);
         boolean truncated = rawTruncated || rawBytes.length > maxOutputBytes;
-        return new DecodedBody(new String(rawBytes, 0, limit, StandardCharsets.UTF_8), truncated);
+        byte[] sliced = (limit == rawBytes.length) ? rawBytes : Arrays.copyOf(rawBytes, limit);
+        return new RawSlice(sliced, truncated);
     }
 
-    private static DecodedBody decompressGzip(byte[] raw, boolean rawTruncated, int maxOutputBytes) {
+    private static RawSlice decompressGzipBytes(byte[] raw, boolean rawTruncated, int maxOutputBytes) {
         try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(raw))) {
-            return readBounded(gis, rawTruncated, maxOutputBytes);
+            return readBoundedBytes(gis, rawTruncated, maxOutputBytes);
         } catch (Throwable ignored) {
             // If raw input was truncated mid-stream, still return whatever prefix decompressed cleanly
-            return decompressGzipBestEffort(raw, maxOutputBytes);
+            return decompressGzipBestEffortBytes(raw, maxOutputBytes);
         }
     }
 
-    private static DecodedBody decompressGzipBestEffort(byte[] raw, int maxOutputBytes) {
+    private static RawSlice decompressGzipBestEffortBytes(byte[] raw, int maxOutputBytes) {
         ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(4096, maxOutputBytes));
         byte[] buf = new byte[1024];
         try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(raw))) {
@@ -85,29 +130,26 @@ final class HttpBodyDecoder {
             }
         } catch (Throwable ignored) {
         }
-        if (out.size() == 0) {
-            return new DecodedBody("", true);
-        }
-        return new DecodedBody(new String(out.toByteArray(), StandardCharsets.UTF_8), true);
+        return new RawSlice(out.toByteArray(), true);
     }
 
-    private static DecodedBody decompressDeflate(byte[] raw, boolean rawTruncated, int maxOutputBytes) {
+    private static RawSlice decompressDeflateBytes(byte[] raw, boolean rawTruncated, int maxOutputBytes) {
         try (InflaterInputStream iis = new InflaterInputStream(new ByteArrayInputStream(raw))) {
-            return readBounded(iis, rawTruncated, maxOutputBytes);
+            return readBoundedBytes(iis, rawTruncated, maxOutputBytes);
         } catch (Throwable ignored) {
             // Retry with raw deflate (nowrap=true) for servers omitting the zlib header
             Inflater rawInflater = new Inflater(true);
             try (InflaterInputStream iis = new InflaterInputStream(new ByteArrayInputStream(raw), rawInflater)) {
-                return readBounded(iis, rawTruncated, maxOutputBytes);
+                return readBoundedBytes(iis, rawTruncated, maxOutputBytes);
             } catch (Throwable ignored2) {
-                return new DecodedBody("", rawTruncated);
+                return new RawSlice(new byte[0], rawTruncated);
             } finally {
                 rawInflater.end();
             }
         }
     }
 
-    private static DecodedBody readBounded(InputStream is, boolean rawTruncated, int maxOutputBytes) throws IOException {
+    private static RawSlice readBoundedBytes(InputStream is, boolean rawTruncated, int maxOutputBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(4096, maxOutputBytes));
         byte[] buf = new byte[2048];
         int total = 0;
@@ -133,7 +175,7 @@ final class HttpBodyDecoder {
             out.write(buf, 0, r);
             total += r;
         }
-        return new DecodedBody(new String(out.toByteArray(), StandardCharsets.UTF_8), truncated);
+        return new RawSlice(out.toByteArray(), truncated);
     }
 
     static boolean isObviouslyBinaryContentType(String contentType) {

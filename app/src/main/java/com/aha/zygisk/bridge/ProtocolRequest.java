@@ -24,6 +24,7 @@ public final class ProtocolRequest {
     public final String body;
     public final boolean needEcode;
     public final boolean needSession;
+    public final boolean allowUnsafeRpc;
     public final int timeoutMs;
 
     private ProtocolRequest(Builder b) {
@@ -43,6 +44,7 @@ public final class ProtocolRequest {
         this.body = b.body != null ? b.body : "";
         this.needEcode = b.needEcode;
         this.needSession = b.needSession;
+        this.allowUnsafeRpc = b.allowUnsafeRpc;
         this.timeoutMs = b.timeoutMs > 0 ? b.timeoutMs : 15000;
     }
 
@@ -63,6 +65,7 @@ public final class ProtocolRequest {
         private String body = "";
         private boolean needEcode = false;
         private boolean needSession = false;
+        private boolean allowUnsafeRpc = false;
         private int timeoutMs = 15000;
 
         public Builder preferredClient(HostClientRegistry.ClientType v) {
@@ -94,6 +97,7 @@ public final class ProtocolRequest {
         public Builder body(String v) { this.body = v; return this; }
         public Builder needEcode(boolean v) { this.needEcode = v; return this; }
         public Builder needSession(boolean v) { this.needSession = v; return this; }
+        public Builder allowUnsafeRpc(boolean v) { this.allowUnsafeRpc = v; return this; }
         public Builder timeoutMs(int v) { this.timeoutMs = v; return this; }
 
         public ProtocolRequest build() {

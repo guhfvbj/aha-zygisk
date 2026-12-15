@@ -260,6 +260,10 @@ public final class EndpointNormalizer {
         if (trimmed.isEmpty()) {
             return "empty";
         }
+        if (trimmed.startsWith("base64:")) {
+            int sampleLen = Math.min(trimmed.length(), 256);
+            return "binary:" + fnv1a64Hex(trimmed.substring(0, sampleLen));
+        }
         char first = trimmed.charAt(0);
         if (first == '{' || first == '[') {
             JsonShapeWalker walker = new JsonShapeWalker(trimmed);

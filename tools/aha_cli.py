@@ -36,6 +36,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import capture_importer  # noqa: E402
 import distill_ndjson  # noqa: E402
 import response_formatter  # noqa: E402
 import response_sample_store  # noqa: E402
@@ -273,19 +274,124 @@ def resolve_capture_dirs(pkg: str, cfg: Optional[Dict[str, str]] = None) -> List
     return out
 
 
-def find_bridge_endpoint(pkg: str, cfg: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+def match_process_pattern(pattern: str, process_name: str) -> bool:
+    """Matches a target_process filter against a live Android process name.
+
+    Supports exact names (``com.tencent.mm:appbrand1``), trailing wildcards
+    (``com.tencent.mm:appbrand*`` / ``com.tencent.mm:*``), and suffix shorthands
+    (``:appbrand`` / ``:appbrand*``).
+    """
+    pat = (pattern or "").strip()
+    proc = (process_name or "").strip()
+    if not pat or not proc:
+        return False
+    if pat.startswith(":"):
+        if ":" not in proc:
+            return False
+        suffix = ":" + proc.split(":", 1)[1]
+        if pat.endswith("*"):
+            return suffix.startswith(pat[:-1])
+        return suffix == pat or suffix.startswith(pat)
+    if pat.endswith("*"):
+        return proc.startswith(pat[:-1])
+    return proc == pat
+
+
+def _normalize_bridge_endpoint_data(raw: Dict[str, Any], ep_file: Path, default_pkg: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict) or not raw.get("port") or not raw.get("token"):
+        return None
+    data = dict(raw)
+    data["endpoint_file"] = str(ep_file)
+    proc = str(data.get("process") or "").strip()
+    if not proc:
+        stem = ep_file.stem
+        if ep_file.parent.name == ".bridge_endpoints" and "__" in stem:
+            proc = stem.replace("__", ":")
+        else:
+            proc = str(data.get("package") or default_pkg or "").strip()
+    data["process"] = proc
+    raw_subs = data.get("sub_app_ids")
+    if isinstance(raw_subs, list):
+        data["sub_app_ids"] = [str(x).strip() for x in raw_subs if str(x).strip()]
+    else:
+        data["sub_app_ids"] = []
+    return data
+
+
+def find_all_bridge_endpoints(pkg: str, cfg: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    """Discovers all per-process bridge endpoints in `.bridge_endpoints/*.json` plus legacy `.bridge_endpoint`."""
+    found: List[Dict[str, Any]] = []
+    seen_keys = set()
     for d in resolve_capture_dirs(pkg, cfg):
-        ep_file = d / ".bridge_endpoint"
-        if ep_file.is_file():
+        ep_dir = d / ".bridge_endpoints"
+        if ep_dir.is_dir():
+            for ep_file in sorted(ep_dir.glob("*.json")):
+                if not ep_file.is_file() or ep_file.is_symlink():
+                    continue
+                try:
+                    raw = json.loads(ep_file.read_text(encoding="utf-8"))
+                    norm = _normalize_bridge_endpoint_data(raw, ep_file, pkg)
+                    if norm is None:
+                        continue
+                    dedup_key = (norm["process"], int(norm["port"]))
+                    if dedup_key not in seen_keys:
+                        seen_keys.add(dedup_key)
+                        found.append(norm)
+                except Exception:
+                    continue
+        legacy_file = d / ".bridge_endpoint"
+        if legacy_file.is_file() and not legacy_file.is_symlink():
             try:
-                data = json.loads(ep_file.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("port") and data.get("token"):
-                    data = dict(data)
-                    data["endpoint_file"] = str(ep_file)
-                    return data
+                raw = json.loads(legacy_file.read_text(encoding="utf-8"))
+                norm = _normalize_bridge_endpoint_data(raw, legacy_file, pkg)
+                if norm is not None:
+                    dedup_key = (norm["process"], int(norm["port"]))
+                    if dedup_key not in seen_keys:
+                        seen_keys.add(dedup_key)
+                        found.append(norm)
             except Exception:
                 continue
-    return None
+    return found
+
+
+def find_bridge_endpoint(
+    pkg: str,
+    cfg: Optional[Dict[str, str]] = None,
+    target_process: Optional[str] = None,
+    sub_app_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    endpoints = find_all_bridge_endpoints(pkg, cfg)
+    if not endpoints:
+        return None
+
+    want_proc = (target_process or "").strip()
+    want_sub = (sub_app_id or "").strip()
+
+    if want_proc:
+        proc_matches = [ep for ep in endpoints if match_process_pattern(want_proc, ep.get("process", ""))]
+        if not proc_matches:
+            return None
+        if want_sub:
+            sub_in_proc = [ep for ep in proc_matches if want_sub in (ep.get("sub_app_ids") or [])]
+            if sub_in_proc:
+                return sub_in_proc[0]
+        return proc_matches[0]
+
+    if want_sub:
+        sub_matches = [ep for ep in endpoints if want_sub in (ep.get("sub_app_ids") or [])]
+        if sub_matches:
+            return sub_matches[0]
+        # Prefer child/miniapp process endpoint if sub_app_id wasn't advertised yet
+        for ep in endpoints:
+            if ":" in ep.get("process", ""):
+                return ep
+
+    # Default: prefer main process endpoint (backwards compatible)
+    for ep in endpoints:
+        proc = ep.get("process", "")
+        if proc == pkg or ":" not in proc:
+            return ep
+    return endpoints[0]
 
 
 def send_bridge_rpc(
@@ -320,15 +426,23 @@ def send_bridge_rpc(
     return json.loads(raw.splitlines()[0])
 
 
-def ping_bridge(pkg: str, cfg: Optional[Dict[str, str]] = None, timeout_s: float = 2.0) -> Dict[str, Any]:
-    ep = find_bridge_endpoint(pkg, cfg)
-    if not ep:
-        return {"package": pkg, "alive": False, "reason": "no_endpoint_file"}
+def _ping_single_bridge_endpoint(
+    pkg: str,
+    ep: Dict[str, Any],
+    timeout_s: float = 2.0,
+) -> Dict[str, Any]:
+    proc_name = str(ep.get("process") or pkg)
+    sub_ids = list(ep.get("sub_app_ids") or [])
     try:
         resp = send_bridge_rpc(ep, "ping", timeout_s=timeout_s)
         if resp.get("ok"):
+            live_subs = resp.get("sub_app_ids")
+            if isinstance(live_subs, list):
+                sub_ids = [str(x).strip() for x in live_subs if str(x).strip()]
             return {
                 "package": pkg,
+                "process": str(resp.get("process") or proc_name),
+                "sub_app_ids": sub_ids,
                 "alive": True,
                 "port": int(ep["port"]),
                 "pid": resp.get("pid", ep.get("pid", 0)),
@@ -342,38 +456,93 @@ def ping_bridge(pkg: str, cfg: Optional[Dict[str, str]] = None, timeout_s: float
                 "capture_mode": resp.get("capture_mode", "full"),
                 "dedup_mode": resp.get("dedup_mode", "once_complete"),
                 "upgrade_on_new_params": bool(resp.get("upgrade_on_new_params", True)),
+                "allow_protobuf": bool(resp.get("allow_protobuf", False)),
                 "policy_include_count": int(resp.get("policy_include_count", 0) or 0),
                 "policy_exclude_count": int(resp.get("policy_exclude_count", 0) or 0),
+                "policy_allow_binary_count": int(resp.get("policy_allow_binary_count", 0) or 0),
                 "policy_skipped": int(resp.get("policy_skipped", 0) or 0),
                 "jsse_passthrough": bool(resp.get("jsse_passthrough", False)),
                 "jsse_early_body_skips": int(resp.get("jsse_early_body_skips", 0) or 0),
                 "endpoint_file": ep.get("endpoint_file", ""),
             }
-        return {"package": pkg, "alive": False, "reason": resp.get("error", "ping_failed")}
+        return {
+            "package": pkg,
+            "process": proc_name,
+            "sub_app_ids": sub_ids,
+            "alive": False,
+            "port": int(ep.get("port", 0)),
+            "reason": resp.get("error", "ping_failed"),
+        }
     except Exception as exc:
         return {
             "package": pkg,
+            "process": proc_name,
+            "sub_app_ids": sub_ids,
             "alive": False,
             "port": int(ep.get("port", 0)),
             "reason": f"{type(exc).__name__}: {exc}",
         }
 
 
+def ping_bridge(
+    pkg: str,
+    cfg: Optional[Dict[str, str]] = None,
+    timeout_s: float = 2.0,
+    target_process: Optional[str] = None,
+    sub_app_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    if target_process or sub_app_id:
+        ep = find_bridge_endpoint(pkg, cfg, target_process=target_process, sub_app_id=sub_app_id)
+        if not ep:
+            return {
+                "package": pkg,
+                "process": target_process or pkg,
+                "alive": False,
+                "reason": "no_endpoint_file",
+            }
+        return _ping_single_bridge_endpoint(pkg, ep, timeout_s=timeout_s)
+
+    all_eps = find_all_bridge_endpoints(pkg, cfg)
+    if not all_eps:
+        return {"package": pkg, "alive": False, "reason": "no_endpoint_file", "processes": []}
+
+    pings = [_ping_single_bridge_endpoint(pkg, ep, timeout_s=timeout_s) for ep in all_eps]
+    primary = next((p for p in pings if p.get("alive") and (p.get("process") == pkg or ":" not in str(p.get("process", "")))), None)
+    if primary is None:
+        primary = next((p for p in pings if p.get("alive")), pings[0])
+    out = dict(primary)
+    out["processes"] = pings
+    return out
+
+
+def _broadcast_bridge_rpc(
+    pkg: str,
+    action: str,
+    payload: Optional[Dict[str, Any]] = None,
+    cfg: Optional[Dict[str, str]] = None,
+    timeout_s: float = 2.0,
+) -> List[Dict[str, Any]]:
+    responses: List[Dict[str, Any]] = []
+    for ep in find_all_bridge_endpoints(pkg, cfg):
+        try:
+            r = send_bridge_rpc(ep, action, payload=payload, timeout_s=timeout_s)
+            if isinstance(r, dict) and r.get("ok"):
+                responses.append(r)
+        except Exception:
+            continue
+    return responses
+
+
 def clear_captures(pkg: str, cfg: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-    """Clears capture-*.jsonl shards + captured_endpoints.idx on disk and resets any live bridge index."""
+    """Clears capture-*.jsonl shards + captured_endpoints.idx on disk and resets all live process bridge indexes."""
     res = run_webui(["capture-clear", pkg], cfg)
     bridge_reset = False
     bridge_cleared = 0
     if res.get("ok"):
-        ep = find_bridge_endpoint(pkg, cfg)
-        if ep:
-            try:
-                bresp = send_bridge_rpc(ep, "reset_captured_index", timeout_s=2.0)
-                if bresp.get("ok") and bresp.get("reset"):
-                    bridge_reset = True
-                    bridge_cleared = int(bresp.get("cleared", 0) or 0)
-            except Exception:
-                bridge_reset = False
+        for bresp in _broadcast_bridge_rpc(pkg, "reset_captured_index", cfg=cfg, timeout_s=2.0):
+            if bresp.get("reset"):
+                bridge_reset = True
+                bridge_cleared += int(bresp.get("cleared", 0) or 0)
     res["bridge_index_reset"] = bridge_reset
     if bridge_reset:
         res["bridge_index_cleared"] = bridge_cleared
@@ -399,13 +568,23 @@ def list_contract_files(cfg: Optional[Dict[str, str]] = None) -> List[Tuple[str,
     return found
 
 
+def _infer_pkg_and_sub_app_from_stem(stem: str) -> Tuple[str, str]:
+    if "__" in stem:
+        left, right = stem.split("__", 1)
+        if is_valid_package(left) and right.strip():
+            return left, right.strip()
+    return stem, ""
+
+
 def load_all_tools(
     app_filter: Optional[str] = None,
     cfg: Optional[Dict[str, str]] = None,
+    sub_app_filter: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Loads flattened tool descriptors from both module and download contract directories."""
     tools: List[Dict[str, Any]] = []
     seen_names: Dict[str, int] = {}
+    want_sub = (sub_app_filter or "").strip()
 
     for source, path in list_contract_files(cfg):
         try:
@@ -415,21 +594,33 @@ def load_all_tools(
         if not isinstance(doc, dict):
             continue
 
-        for pkg, app_name, app_auth_spec, app_transport, raw_tools in _iter_doc_apps(doc, path):
+        for app_meta in _iter_doc_apps(doc, path):
+            pkg = app_meta["package_name"]
             if app_filter and pkg != app_filter:
                 continue
-            for t in raw_tools:
+            app_sub_id = app_meta["sub_app_id"]
+            app_sub_name = app_meta["sub_app_name"]
+            app_target_proc = app_meta["target_process"]
+            for t in app_meta["tools"]:
                 if not isinstance(t, dict):
                     continue
                 name = str(t.get("name") or t.get("tool_name") or "").strip()
                 if not name:
                     continue
+                eff_sub_id = str(t.get("sub_app_id") or app_sub_id or "").strip()
+                eff_sub_name = str(t.get("sub_app_name") or app_sub_name or "").strip()
+                eff_target_proc = str(t.get("target_process") or app_target_proc or "").strip()
+                if want_sub and eff_sub_id != want_sub:
+                    continue
                 entry = {
                     "name": name,
                     "package_name": pkg,
-                    "app_name": app_name,
-                    "app_auth_spec": app_auth_spec,
-                    "app_transport": app_transport,
+                    "app_name": app_meta["app_name"],
+                    "sub_app_id": eff_sub_id,
+                    "sub_app_name": eff_sub_name,
+                    "target_process": eff_target_proc,
+                    "app_auth_spec": app_meta["auth_spec"],
+                    "app_transport": app_meta["transport"],
                     "source": source,
                     "source_path": str(path),
                     "contract": t,
@@ -443,15 +634,20 @@ def load_all_tools(
     return tools
 
 
-def _iter_doc_apps(doc: Dict[str, Any], path: Path) -> List[Tuple[str, str, Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]]:
-    out: List[Tuple[str, str, Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]] = []
+def _iter_doc_apps(doc: Dict[str, Any], path: Path) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    inferred_pkg, inferred_sub = _infer_pkg_and_sub_app_from_stem(path.stem)
     root_auth_spec = doc.get("auth_spec") if isinstance(doc.get("auth_spec"), dict) else {}
     root_transport = doc.get("transport") if isinstance(doc.get("transport"), dict) else {}
+    root_sub_id = str(doc.get("sub_app_id") or inferred_sub or "").strip()
+    root_sub_name = str(doc.get("sub_app_name") or "").strip()
+    root_target_proc = str(doc.get("target_process") or "").strip()
+
     if isinstance(doc.get("apps"), list):
         for app in doc["apps"]:
             if not isinstance(app, dict):
                 continue
-            pkg = str(app.get("package_name") or app.get("package") or path.stem)
+            pkg = str(app.get("package_name") or app.get("package") or inferred_pkg)
             app_name = str(app.get("app_name") or "")
             app_spec = dict(root_auth_spec)
             if isinstance(app.get("auth_spec"), dict):
@@ -461,14 +657,32 @@ def _iter_doc_apps(doc: Dict[str, Any], path: Path) -> List[Tuple[str, str, Dict
                 app_trans.update(app["transport"])
             raw_tools = app.get("tools") if isinstance(app.get("tools"), list) else app.get("draft_tools", [])
             if isinstance(raw_tools, list):
-                out.append((pkg, app_name, app_spec, app_trans, raw_tools))
+                out.append({
+                    "package_name": pkg,
+                    "app_name": app_name,
+                    "sub_app_id": str(app.get("sub_app_id") or root_sub_id or "").strip(),
+                    "sub_app_name": str(app.get("sub_app_name") or root_sub_name or "").strip(),
+                    "target_process": str(app.get("target_process") or root_target_proc or "").strip(),
+                    "auth_spec": app_spec,
+                    "transport": app_trans,
+                    "tools": raw_tools,
+                })
         return out
 
-    pkg = str(doc.get("package_name") or doc.get("package") or path.stem)
+    pkg = str(doc.get("package_name") or doc.get("package") or inferred_pkg)
     app_name = str(doc.get("app_name") or doc.get("appLabel") or "")
     raw_tools = doc.get("tools") if isinstance(doc.get("tools"), list) else doc.get("draft_tools", [])
     if isinstance(raw_tools, list):
-        out.append((pkg, app_name, root_auth_spec, root_transport, raw_tools))
+        out.append({
+            "package_name": pkg,
+            "app_name": app_name,
+            "sub_app_id": root_sub_id,
+            "sub_app_name": root_sub_name,
+            "target_process": root_target_proc,
+            "auth_spec": root_auth_spec,
+            "transport": root_transport,
+            "tools": raw_tools,
+        })
     return out
 
 
@@ -516,13 +730,14 @@ def extract_settled_endpoints_by_pkg(
                         if ek and _ENDPOINT_LINE_RE.match(ek) and ek not in rules:
                             rules.append(ek)
 
+        inferred_pkg, _ = _infer_pkg_and_sub_app_from_stem(path.stem)
         if isinstance(doc.get("apps"), list):
             for app in doc["apps"]:
                 if isinstance(app, dict):
-                    pkg = str(app.get("package_name") or app.get("package") or path.stem)
+                    pkg = str(app.get("package_name") or app.get("package") or inferred_pkg)
                     collect_from_container(pkg, app)
         else:
-            pkg = str(doc.get("package_name") or doc.get("package") or path.stem)
+            pkg = str(doc.get("package_name") or doc.get("package") or inferred_pkg)
             collect_from_container(pkg, doc)
     return by_pkg
 
@@ -544,15 +759,7 @@ def sync_settled_endpoints(
             if wres.get("ok") and isinstance(wres.get("synced"), list):
                 for item in wres["synced"]:
                     pkg = item.get("package", "")
-                    reloaded_bridge = False
-                    if pkg:
-                        ep = find_bridge_endpoint(pkg, conf)
-                        if ep:
-                            try:
-                                r = send_bridge_rpc(ep, "reload_settled", timeout_s=2.0)
-                                reloaded_bridge = bool(r.get("ok"))
-                            except Exception:
-                                reloaded_bridge = False
+                    reloaded_bridge = bool(_broadcast_bridge_rpc(pkg, "reload_settled", cfg=conf, timeout_s=2.0)) if pkg else False
                     item["bridge_reloaded"] = reloaded_bridge
                 return wres
         except Exception:
@@ -584,14 +791,7 @@ def sync_settled_endpoints(
             pass
         os.replace(tmp, manifest)
 
-        reloaded_bridge = False
-        ep = find_bridge_endpoint(pkg, conf)
-        if ep:
-            try:
-                r = send_bridge_rpc(ep, "reload_settled", timeout_s=2.0)
-                reloaded_bridge = bool(r.get("ok"))
-            except Exception:
-                reloaded_bridge = False
+        reloaded_bridge = bool(_broadcast_bridge_rpc(pkg, "reload_settled", cfg=conf, timeout_s=2.0))
 
         synced.append({
             "package": pkg,
@@ -640,15 +840,10 @@ def set_or_get_capture_mode(
     if norm != "get" and res.get("ok"):
         reloaded = False
         jsse_passthrough = None
-        ep = find_bridge_endpoint(pkg, conf)
-        if ep:
-            try:
-                r = send_bridge_rpc(ep, "reload_settled", timeout_s=2.0)
-                reloaded = bool(r.get("ok"))
-                if "jsse_passthrough" in r:
-                    jsse_passthrough = bool(r["jsse_passthrough"])
-            except Exception:
-                reloaded = False
+        for r in _broadcast_bridge_rpc(pkg, "reload_settled", cfg=conf, timeout_s=2.0):
+            reloaded = True
+            if "jsse_passthrough" in r:
+                jsse_passthrough = bool(r["jsse_passthrough"])
         res["bridge_reloaded"] = reloaded
         if jsse_passthrough is not None:
             res["jsse_passthrough"] = jsse_passthrough
@@ -656,18 +851,36 @@ def set_or_get_capture_mode(
 
 
 def _notify_bridge_policy_reload(pkg: str, conf: Dict[str, str]) -> Tuple[bool, Optional[Dict[str, Any]]]:
-    ep = find_bridge_endpoint(pkg, conf)
-    if not ep:
+    endpoints = find_all_bridge_endpoints(pkg, conf)
+    if not endpoints:
         return False, None
-    try:
-        r = send_bridge_rpc(ep, "reload_policy", timeout_s=2.0)
-        if r.get("ok"):
-            return True, r
-        # Backwards compatibility if an older DEX without reload_policy is still loaded
-        r2 = send_bridge_rpc(ep, "reload_settled", timeout_s=2.0)
-        return bool(r2.get("ok")), r2
-    except Exception:
-        return False, None
+    any_ok = False
+    last_resp: Optional[Dict[str, Any]] = None
+    for ep in endpoints:
+        try:
+            r = send_bridge_rpc(ep, "reload_policy", timeout_s=2.0)
+            if r.get("ok"):
+                any_ok = True
+                last_resp = r
+                continue
+            r2 = send_bridge_rpc(ep, "reload_settled", timeout_s=2.0)
+            if r2.get("ok"):
+                any_ok = True
+                last_resp = r2
+        except Exception:
+            continue
+    return any_ok, last_resp
+
+
+def _parse_bool_toggle(value: Any, label: str) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    norm = str(value).strip().lower()
+    if norm in ("true", "on", "1", "yes"):
+        return "true"
+    if norm in ("false", "off", "0", "no"):
+        return "false"
+    raise ValueError(f"Invalid {label}: {value}")
 
 
 def manage_capture_policy(
@@ -676,6 +889,7 @@ def manage_capture_policy(
     mode: Optional[str] = None,
     dedup_mode: Optional[str] = None,
     upgrade_on_new_params: Optional[Any] = None,
+    allow_protobuf: Optional[Any] = None,
     pattern: Optional[str] = None,
     cfg: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
@@ -707,23 +921,27 @@ def manage_capture_policy(
 
         up_arg = "-"
         if upgrade_on_new_params is not None:
-            if isinstance(upgrade_on_new_params, bool):
-                up_arg = "true" if upgrade_on_new_params else "false"
-            else:
-                norm_up = str(upgrade_on_new_params).strip().lower()
-                if norm_up in ("true", "on", "1", "yes"):
-                    up_arg = "true"
-                elif norm_up in ("false", "off", "0", "no"):
-                    up_arg = "false"
-                else:
-                    return {"ok": False, "error": f"Invalid upgrade_on_new_params: {upgrade_on_new_params}"}
+            try:
+                up_arg = _parse_bool_toggle(upgrade_on_new_params, "upgrade_on_new_params")
+            except ValueError as ve:
+                return {"ok": False, "error": str(ve)}
 
-        if dm_arg != "-" or up_arg != "-":
-            res = run_webui(["capture-policy", pkg, "set", dm_arg, up_arg], conf)
+        pb_arg = "-"
+        if allow_protobuf is not None:
+            try:
+                pb_arg = _parse_bool_toggle(allow_protobuf, "allow_protobuf")
+            except ValueError as ve:
+                return {"ok": False, "error": str(ve)}
+
+        if dm_arg != "-" or up_arg != "-" or pb_arg != "-":
+            cmd = ["capture-policy", pkg, "set", dm_arg, up_arg]
+            if pb_arg != "-":
+                cmd.append(pb_arg)
+            res = run_webui(cmd, conf)
             mutated = True
         else:
             res = run_webui(["capture-policy", pkg, "show"], conf)
-    elif act in ("include", "exclude", "remove-rule"):
+    elif act in ("include", "exclude", "allow-binary", "remove-rule"):
         pat = (pattern or "").strip()
         if not pat:
             return {"ok": False, "error": f"pattern is required for {act}"}
@@ -760,16 +978,8 @@ def manage_capture_index(
         cmd = ["capture-index", pkg, "reset"] + ([ek] if ek else [])
         res = run_webui(cmd, conf)
         if res.get("ok"):
-            bridge_updated = False
-            ep = find_bridge_endpoint(pkg, conf)
-            if ep:
-                try:
-                    payload = {"endpoint_key": ek} if ek else None
-                    r = send_bridge_rpc(ep, "reset_captured_index", payload=payload, timeout_s=2.0)
-                    bridge_updated = bool(r.get("ok"))
-                except Exception:
-                    bridge_updated = False
-            res["bridge_updated"] = bridge_updated
+            payload = {"endpoint_key": ek} if ek else None
+            res["bridge_updated"] = bool(_broadcast_bridge_rpc(pkg, "reset_captured_index", payload=payload, cfg=conf, timeout_s=2.0))
         return res
 
     if act == "lock":
@@ -777,15 +987,9 @@ def manage_capture_index(
             return {"ok": False, "error": "endpoint_key is required for lock"}
         res = run_webui(["capture-index", pkg, "lock", ek], conf)
         if res.get("ok"):
-            bridge_updated = False
-            ep = find_bridge_endpoint(pkg, conf)
-            if ep:
-                try:
-                    r = send_bridge_rpc(ep, "lock_captured_endpoint", payload={"endpoint_key": ek}, timeout_s=2.0)
-                    bridge_updated = bool(r.get("ok"))
-                except Exception:
-                    bridge_updated = False
-            res["bridge_updated"] = bridge_updated
+            res["bridge_updated"] = bool(
+                _broadcast_bridge_rpc(pkg, "lock_captured_endpoint", payload={"endpoint_key": ek}, cfg=conf, timeout_s=2.0)
+            )
         return res
 
     return {"ok": False, "error": f"Unsupported capture-index action: {action}"}
@@ -825,6 +1029,7 @@ def _parent_domain(host: str) -> str:
 def _select_snapshot_headers(
     snapshot: Optional[Dict[str, Any]],
     target_host: str,
+    sub_app_id: str = "",
 ) -> Tuple[Dict[str, str], str]:
     if not isinstance(snapshot, dict):
         return {}, ""
@@ -833,6 +1038,7 @@ def _select_snapshot_headers(
         return {}, ""
 
     want = (target_host or "").strip().lower()
+    want_sub = (sub_app_id or "").strip()
     skip_headers = {"content-length", "host", "connection", "accept-encoding"}
 
     def clean(h_entry: Any) -> Dict[str, str]:
@@ -847,6 +1053,39 @@ def _select_snapshot_headers(
             if str(k).lower() not in skip_headers and v is not None and str(v) != ""
         }
 
+    def clean_sub(h_entry: Any) -> Tuple[Dict[str, str], int]:
+        if not want_sub or not isinstance(h_entry, dict):
+            return {}, 0
+        sub_apps = h_entry.get("sub_apps")
+        if not isinstance(sub_apps, dict):
+            return {}, 0
+        sub_entry = sub_apps.get(want_sub)
+        if not isinstance(sub_entry, dict):
+            return {}, 0
+        return clean(sub_entry), int(sub_entry.get("updated_at_ms") or h_entry.get("updated_at_ms") or 0)
+
+    # 1. Sub-app isolated snapshot first (exact host, then parent domain)
+    if want_sub and want:
+        if want in hosts:
+            sub_hdrs, _ = clean_sub(hosts[want])
+            if sub_hdrs:
+                return sub_hdrs, f"{want_sub}@{want}"
+        parent = _parent_domain(want)
+        best_sub_hdrs: Dict[str, str] = {}
+        best_sub_host = ""
+        best_sub_ts = -1
+        for hname, hentry in hosts.items():
+            hl = str(hname).strip().lower()
+            if hl == want or (parent and _parent_domain(hl) == parent):
+                sub_hdrs, ts = clean_sub(hentry)
+                if sub_hdrs and ts >= best_sub_ts:
+                    best_sub_hdrs = sub_hdrs
+                    best_sub_host = f"{want_sub}@{hl}"
+                    best_sub_ts = ts
+        if best_sub_hdrs:
+            return best_sub_hdrs, best_sub_host
+
+    # 2. Host-level snapshot fallback
     if want and want in hosts:
         hdrs = clean(hosts[want])
         if hdrs:
@@ -878,6 +1117,7 @@ def _select_snapshot_headers(
 def _select_snapshot_query_params(
     snapshot: Optional[Dict[str, Any]],
     target_host: str,
+    sub_app_id: str = "",
 ) -> Tuple[Dict[str, str], str]:
     if not isinstance(snapshot, dict):
         return {}, ""
@@ -886,6 +1126,7 @@ def _select_snapshot_query_params(
         return {}, ""
 
     want = (target_host or "").strip().lower()
+    want_sub = (sub_app_id or "").strip()
 
     def clean(h_entry: Any) -> Dict[str, str]:
         if not isinstance(h_entry, dict):
@@ -898,6 +1139,37 @@ def _select_snapshot_query_params(
             for k, v in raw.items()
             if str(k).strip() and v is not None and str(v) != ""
         }
+
+    def clean_sub(h_entry: Any) -> Tuple[Dict[str, str], int]:
+        if not want_sub or not isinstance(h_entry, dict):
+            return {}, 0
+        sub_apps = h_entry.get("sub_apps")
+        if not isinstance(sub_apps, dict):
+            return {}, 0
+        sub_entry = sub_apps.get(want_sub)
+        if not isinstance(sub_entry, dict):
+            return {}, 0
+        return clean(sub_entry), int(sub_entry.get("updated_at_ms") or h_entry.get("updated_at_ms") or 0)
+
+    if want_sub and want:
+        if want in hosts:
+            sub_qps, _ = clean_sub(hosts[want])
+            if sub_qps:
+                return sub_qps, f"{want_sub}@{want}"
+        parent = _parent_domain(want)
+        best_sub_qps: Dict[str, str] = {}
+        best_sub_host = ""
+        best_sub_ts = -1
+        for hname, hentry in hosts.items():
+            hl = str(hname).strip().lower()
+            if hl == want or (parent and _parent_domain(hl) == parent):
+                sub_qps, ts = clean_sub(hentry)
+                if sub_qps and ts >= best_sub_ts:
+                    best_sub_qps = sub_qps
+                    best_sub_host = f"{want_sub}@{hl}"
+                    best_sub_ts = ts
+        if best_sub_qps:
+            return best_sub_qps, best_sub_host
 
     if want and want in hosts:
         qps = clean(hosts[want])
@@ -1016,13 +1288,14 @@ def _resolve_auth_query_params(
     auth_spec: Dict[str, Any],
     snap: Optional[Dict[str, Any]] = None,
     cfg: Optional[Dict[str, str]] = None,
+    sub_app_id: str = "",
 ) -> Tuple[Dict[str, str], bool]:
     """Resolves declared auth_spec.auth_query_params from auth_snapshot.json with capture-*.jsonl fallback."""
     wanted = auth_spec.get("auth_query_params") or []
     if not wanted:
         return {}, False
 
-    snap_qps, _ = _select_snapshot_query_params(snap, target_host)
+    snap_qps, _ = _select_snapshot_query_params(snap, target_host, sub_app_id=sub_app_id)
     snap_by_lower = {k.lower(): v for k, v in snap_qps.items()}
 
     resolved: Dict[str, str] = {}
@@ -1108,6 +1381,7 @@ def _merge_response_cookies_into_snapshot(
     target_host: str,
     resp_headers: Dict[str, str],
     cfg: Optional[Dict[str, str]] = None,
+    sub_app_id: str = "",
 ) -> bool:
     if not resp_headers or not target_host:
         return False
@@ -1128,7 +1402,13 @@ def _merge_response_cookies_into_snapshot(
         return False
 
     hl = target_host.strip().lower()
-    entry = hosts.setdefault(hl, {"updated_at_ms": 0, "headers": {}, "cookies": {}})
+    host_entry = hosts.setdefault(hl, {"updated_at_ms": 0, "headers": {}, "cookies": {}})
+    want_sub = (sub_app_id or "").strip()
+    if want_sub:
+        sub_apps = host_entry.setdefault("sub_apps", {})
+        entry = sub_apps.setdefault(want_sub, {"updated_at_ms": 0, "headers": {}, "cookies": {}})
+    else:
+        entry = host_entry
     cookies = entry.setdefault("cookies", {})
     headers = entry.setdefault("headers", {})
     if not isinstance(cookies, dict) or not isinstance(headers, dict):
@@ -1150,6 +1430,7 @@ def _merge_response_cookies_into_snapshot(
     headers["Cookie"] = cookie_str
     now_ms = int(time.time() * 1000)
     entry["updated_at_ms"] = now_ms
+    host_entry["updated_at_ms"] = now_ms
     snap["updated_at_ms"] = now_ms
 
     try:
@@ -1262,7 +1543,8 @@ def get_auth_status(
                 hdrs = hentry.get("headers") if isinstance(hentry.get("headers"), dict) else {}
                 cks = hentry.get("cookies") if isinstance(hentry.get("cookies"), dict) else {}
                 qps = hentry.get("query_params") if isinstance(hentry.get("query_params"), dict) else {}
-                hosts_summary.append({
+                raw_subs = hentry.get("sub_apps") if isinstance(hentry.get("sub_apps"), dict) else {}
+                host_item: Dict[str, Any] = {
                     "host": hname,
                     "updated_at_ms": h_ts,
                     "age_seconds": h_age,
@@ -1271,7 +1553,10 @@ def get_auth_status(
                     "query_param_count": len(qps),
                     "query_param_keys": sorted(str(k) for k in qps.keys()),
                     "stale_from_prev_version": bool(hentry.get("stale_from_prev_version", False)),
-                })
+                }
+                if raw_subs:
+                    host_item["sub_apps"] = sorted(str(k) for k in raw_subs.keys())
+                hosts_summary.append(host_item)
 
         apps_out.append({
             "package": pkg,
@@ -1404,10 +1689,14 @@ def _validate_and_build_call(
             if not contract.get("method"):
                 method = parts[0].upper()
             target = parts[1].strip()
-            if target.startswith("http://") or target.startswith("https://") or target.startswith("mtop://"):
+            if target.startswith("http://") or target.startswith("https://") or target.startswith("mtop://") or target.startswith("rpc://"):
                 raw_url = target
+            elif stack == "mtop":
+                raw_url = "mtop://" + target
+            elif stack in ("rpc", "wechat-netscene"):
+                raw_url = "rpc://" + target
             else:
-                raw_url = ("mtop://" if stack == "mtop" else "https://") + target
+                raw_url = "https://" + target
 
     query_params: Dict[str, str] = {}
     headers: Dict[str, str] = {}
@@ -1456,18 +1745,29 @@ def _validate_and_build_call(
         else:
             body_str = json.dumps(body_fields, ensure_ascii=False)
 
-    preferred_client = "MTOP" if stack == "mtop" else "OKHTTP"
-    api_name = ""
-    api_version = "1.0"
+    if stack == "mtop":
+        preferred_client = "MTOP"
+    elif stack in ("rpc", "wechat-netscene"):
+        preferred_client = "RPC_QUEUE"
+    else:
+        preferred_client = "OKHTTP"
+    api_name = str(contract.get("api_name") or "").strip()
+    api_version = str(contract.get("api_version") or "1.0")
     if stack == "mtop":
         parsed = urllib.parse.urlparse(final_url)
         segs = [s for s in parsed.path.split("/") if s]
-        if segs:
+        if segs and not api_name:
             api_name = segs[0]
         if len(segs) >= 2:
             api_version = segs[1]
+    elif stack in ("rpc", "wechat-netscene") and not api_name:
+        parsed = urllib.parse.urlparse(final_url)
+        if parsed.path:
+            api_name = parsed.path
 
-    return {
+    allow_unsafe_rpc = bool(effective.get("allow_unsafe_rpc", contract.get("allow_unsafe_rpc", False)))
+
+    req_out: Dict[str, Any] = {
         "preferred_client": preferred_client,
         "client_tag": str(contract.get("client_tag") or ""),
         "method": method,
@@ -1480,6 +1780,9 @@ def _validate_and_build_call(
         "api_version": api_version,
         "endpoint_key": endpoint_key,
     }
+    if allow_unsafe_rpc:
+        req_out["allow_unsafe_rpc"] = True
+    return req_out
 
 
 def _find_latest_captured_headers(
@@ -1914,6 +2217,7 @@ def _execute_http_out_of_process(
     cfg: Optional[Dict[str, str]] = None,
     pool: Optional[_HttpConnectionPool] = None,
     keep_alive: bool = True,
+    sub_app_id: str = "",
 ) -> Dict[str, Any]:
     url = proto_req["url"]
     if proto_req.get("query_params"):
@@ -1941,7 +2245,7 @@ def _execute_http_out_of_process(
     )
     body_text = _decode_http_bytes(raw_bytes, resp_headers.get("Content-Encoding", ""))
     if 200 <= status < 300:
-        _merge_response_cookies_into_snapshot(pkg, target_host, resp_headers, cfg)
+        _merge_response_cookies_into_snapshot(pkg, target_host, resp_headers, cfg, sub_app_id=sub_app_id)
     return {
         "success": 200 <= status < 300,
         "status_code": status,
@@ -1972,23 +2276,28 @@ def _execute_via_replay(
     timeout_s: float,
     cfg: Optional[Dict[str, str]] = None,
     auth_spec: Optional[Dict[str, Any]] = None,
+    sub_app_id: str = "",
 ) -> Dict[str, Any]:
     url = proto_req["url"]
     parsed_url = urllib.parse.urlparse(url)
     target_host = parsed_url.hostname or ""
     _snap_path, snap = load_auth_snapshot(pkg, cfg)
-    snap_headers, _matched_host = _select_snapshot_headers(snap, target_host)
+    snap_headers, _matched_host = _select_snapshot_headers(snap, target_host, sub_app_id=sub_app_id)
     auth_qps, qps_from_snap = _resolve_auth_query_params(
-        pkg, target_host, auth_spec or {}, snap=snap, cfg=cfg
+        pkg, target_host, auth_spec or {}, snap=snap, cfg=cfg, sub_app_id=sub_app_id
     )
     eff_req = _apply_auth_query_params(proto_req, auth_qps)
     if snap_headers or qps_from_snap:
-        return _execute_http_out_of_process(pkg, eff_req, snap_headers, "auth-snapshot", timeout_s, cfg)
+        return _execute_http_out_of_process(
+            pkg, eff_req, snap_headers, "auth-snapshot", timeout_s, cfg, sub_app_id=sub_app_id
+        )
 
     captured_headers = _find_latest_captured_headers(
         pkg, eff_req.get("endpoint_key", ""), target_host, cfg
     )
-    return _execute_http_out_of_process(pkg, eff_req, captured_headers, "replay-fallback", timeout_s, cfg)
+    return _execute_http_out_of_process(
+        pkg, eff_req, captured_headers, "replay-fallback", timeout_s, cfg, sub_app_id=sub_app_id
+    )
 
 
 def _execute_via_live_bridge(
@@ -1997,8 +2306,10 @@ def _execute_via_live_bridge(
     timeout_s: float,
     cfg: Optional[Dict[str, str]] = None,
     ping_first: bool = True,
+    target_process: Optional[str] = None,
+    sub_app_id: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
-    ep = find_bridge_endpoint(pkg, cfg)
+    ep = find_bridge_endpoint(pkg, cfg, target_process=target_process, sub_app_id=sub_app_id)
     if not ep:
         return None, "bridge_endpoint_not_found"
     if ping_first:
@@ -2272,11 +2583,14 @@ def _call_tool_multipage(
     conf: Dict[str, str],
     pagination_override: Optional[Dict[str, Any]] = None,
     transport_override: Optional[Dict[str, Any]] = None,
+    process: Optional[str] = None,
     _save_sample: Optional[bool] = None,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     tool_name = match["name"]
     pkg = match["package_name"]
+    sub_app_id = str(match.get("sub_app_id") or "").strip()
+    target_process = (process or match.get("target_process") or "").strip() or None
     auth_spec = _resolve_auth_spec(match)
     transport_spec = _resolve_transport_spec(match, override=transport_override)
     pag_spec = _resolve_pagination_spec(
@@ -2357,7 +2671,7 @@ def _call_tool_multipage(
 
     def ensure_bridge_ready() -> Tuple[bool, str]:
         nonlocal headless_woken, bridge_active
-        ep = find_bridge_endpoint(pkg, conf)
+        ep = find_bridge_endpoint(pkg, conf, target_process=target_process, sub_app_id=sub_app_id)
         if ep:
             try:
                 pr = send_bridge_rpc(ep, "ping", timeout_s=1.2, connect_timeout_s=1.0)
@@ -2378,9 +2692,9 @@ def _call_tool_multipage(
 
     def resolve_out_of_process_headers() -> Tuple[Dict[str, str], Dict[str, str], str, bool]:
         _, snap = load_auth_snapshot(pkg, conf)
-        snap_hdrs, _ = _select_snapshot_headers(snap, target_host)
+        snap_hdrs, _ = _select_snapshot_headers(snap, target_host, sub_app_id=sub_app_id)
         auth_qps, qps_from_snap = _resolve_auth_query_params(
-            pkg, target_host, auth_spec, snap=snap, cfg=conf
+            pkg, target_host, auth_spec, snap=snap, cfg=conf, sub_app_id=sub_app_id
         )
         if snap_hdrs or qps_from_snap:
             updated_ms = int((snap or {}).get("updated_at_ms") or 0)
@@ -2399,7 +2713,15 @@ def _call_tool_multipage(
         pt0 = time.monotonic()
         preq = _validate_and_build_call(match, page_params)
         if use_bridge:
-            resp, err = _execute_via_live_bridge(pkg, preq, timeout_s=timeout_s, cfg=conf, ping_first=False)
+            resp, err = _execute_via_live_bridge(
+                pkg,
+                preq,
+                timeout_s=timeout_s,
+                cfg=conf,
+                ping_first=False,
+                target_process=target_process,
+                sub_app_id=sub_app_id,
+            )
             ms = int((time.monotonic() - pt0) * 1000)
             if resp is None:
                 return {"success": False, "status_code": 0, "body": "", "error": err, "executed_by": "host-bridge"}, (
@@ -2418,6 +2740,7 @@ def _call_tool_multipage(
                 eff_timeout_s,
                 conf,
                 keep_alive=http_keep_alive,
+                sub_app_id=sub_app_id,
             )
         except Exception as exc:
             resp = {
@@ -2901,6 +3224,7 @@ def call_tool(
     pages: int = 1,
     concurrency: int = 0,
     pagination_strategy: str = "auto",
+    process: Optional[str] = None,
     cfg: Optional[Dict[str, str]] = None,
     _is_refresh_attempt: bool = False,
     _save_sample: Optional[bool] = None,
@@ -2926,10 +3250,13 @@ def call_tool(
             keep_alive=keep_alive,
             headless_wait_sec=headless_wait_sec,
             conf=conf,
+            process=process,
             _save_sample=_save_sample,
         )
 
     pkg = match["package_name"]
+    sub_app_id = str(match.get("sub_app_id") or "").strip()
+    target_process = (process or match.get("target_process") or "").strip() or None
     try:
         proto_req = _validate_and_build_call(match, params or {})
     except ValueError as ve:
@@ -2949,7 +3276,15 @@ def call_tool(
     def _run_bridge_or_headless() -> Tuple[Optional[Dict[str, Any]], str, str]:
         nonlocal headless_woken, headless_stopped
         # 1. Try already-live HostBridgeServer first (1.2s ping timeout)
-        b_resp, b_err = _execute_via_live_bridge(pkg, proto_req, timeout_s=timeout_s, cfg=conf, ping_first=True)
+        b_resp, b_err = _execute_via_live_bridge(
+            pkg,
+            proto_req,
+            timeout_s=timeout_s,
+            cfg=conf,
+            ping_first=True,
+            target_process=target_process,
+            sub_app_id=sub_app_id,
+        )
         if b_resp is not None:
             return b_resp, "host_bridge", ""
 
@@ -2969,7 +3304,15 @@ def call_tool(
         try:
             if not wres.get("bridge_ready"):
                 return None, "", f"bridge_not_ready_after_wake (method={wres.get('method', '')})"
-            h_resp, h_err = _execute_via_live_bridge(pkg, proto_req, timeout_s=timeout_s, cfg=conf, ping_first=False)
+            h_resp, h_err = _execute_via_live_bridge(
+                pkg,
+                proto_req,
+                timeout_s=timeout_s,
+                cfg=conf,
+                ping_first=False,
+                target_process=target_process,
+                sub_app_id=sub_app_id,
+            )
             if h_resp is not None:
                 return h_resp, ("headless_wake_bridge" if woken_now else "host_bridge"), ""
             return None, "", f"bridge_after_wake_failed: {h_err}"
@@ -2984,22 +3327,32 @@ def call_tool(
     norm_mode = (mode or "auto").strip().lower()
     if norm_mode in ("snapshot", "replay"):
         _sp, snap = load_auth_snapshot(pkg, conf)
-        snap_headers, _ = _select_snapshot_headers(snap, target_host)
+        snap_headers, _ = _select_snapshot_headers(snap, target_host, sub_app_id=sub_app_id)
         auth_qps, qps_from_snap = _resolve_auth_query_params(
-            pkg, target_host, auth_spec, snap=snap, cfg=conf
+            pkg, target_host, auth_spec, snap=snap, cfg=conf, sub_app_id=sub_app_id
         )
         eff_req = _apply_auth_query_params(proto_req, auth_qps)
         if snap_headers or qps_from_snap:
-            raw_resp = _execute_http_out_of_process(pkg, eff_req, snap_headers, "auth-snapshot", timeout_s, conf)
+            raw_resp = _execute_http_out_of_process(
+                pkg, eff_req, snap_headers, "auth-snapshot", timeout_s, conf, sub_app_id=sub_app_id
+            )
             execution_mode = "auth_snapshot"
         else:
             legacy_headers = _find_latest_captured_headers(pkg, eff_req.get("endpoint_key", ""), target_host, conf)
-            raw_resp = _execute_http_out_of_process(pkg, eff_req, legacy_headers, "replay-fallback", timeout_s, conf)
+            raw_resp = _execute_http_out_of_process(
+                pkg, eff_req, legacy_headers, "replay-fallback", timeout_s, conf, sub_app_id=sub_app_id
+            )
             execution_mode = "replay_fallback"
 
     elif norm_mode == "bridge":
         raw_resp, bridge_error = _execute_via_live_bridge(
-            pkg, proto_req, timeout_s=timeout_s, cfg=conf, ping_first=False
+            pkg,
+            proto_req,
+            timeout_s=timeout_s,
+            cfg=conf,
+            ping_first=False,
+            target_process=target_process,
+            sub_app_id=sub_app_id,
         )
         if raw_resp is None:
             return {
@@ -3031,7 +3384,7 @@ def call_tool(
     else:
         # mode == "auto": Snapshot-First -> Optional Refresh Tool -> Live Bridge / Zero-UI Headless Wake
         tier = auth_spec["tier"]
-        if tier == "bridge_required":
+        if tier == "bridge_required" or proto_req.get("preferred_client") == "RPC_QUEUE":
             escalation_reason = "tier_bridge_required"
             raw_resp, execution_mode, bridge_error = _run_bridge_or_headless()
             if raw_resp is None:
@@ -3047,9 +3400,9 @@ def call_tool(
                 }
         else:
             _sp, snap = load_auth_snapshot(pkg, conf)
-            snap_headers, _ = _select_snapshot_headers(snap, target_host)
+            snap_headers, _ = _select_snapshot_headers(snap, target_host, sub_app_id=sub_app_id)
             auth_qps, qps_from_snap = _resolve_auth_query_params(
-                pkg, target_host, auth_spec, snap=snap, cfg=conf
+                pkg, target_host, auth_spec, snap=snap, cfg=conf, sub_app_id=sub_app_id
             )
             eff_req = _apply_auth_query_params(proto_req, auth_qps)
             need_escalation = False
@@ -3060,7 +3413,7 @@ def call_tool(
                 # Step 1a: Zero-process passive auth_snapshot.json replay
                 try:
                     step1_resp = _execute_http_out_of_process(
-                        pkg, eff_req, snap_headers, "auth-snapshot", timeout_s, conf
+                        pkg, eff_req, snap_headers, "auth-snapshot", timeout_s, conf, sub_app_id=sub_app_id
                     )
                     step1_mode = "auth_snapshot"
                     if _is_auth_error_response(step1_resp, auth_spec):
@@ -3072,7 +3425,13 @@ def call_tool(
             else:
                 # No auth_snapshot.json yet: prefer already-live bridge (which also seeds auth_snapshot.json)
                 b_resp, b_err = _execute_via_live_bridge(
-                    pkg, proto_req, timeout_s=timeout_s, cfg=conf, ping_first=True
+                    pkg,
+                    proto_req,
+                    timeout_s=timeout_s,
+                    cfg=conf,
+                    ping_first=True,
+                    target_process=target_process,
+                    sub_app_id=sub_app_id,
                 )
                 if b_resp is not None:
                     raw_resp = b_resp
@@ -3085,7 +3444,7 @@ def call_tool(
                     if legacy_headers or auth_qps:
                         try:
                             step1_resp = _execute_http_out_of_process(
-                                pkg, eff_req, legacy_headers, "replay-fallback", timeout_s, conf
+                                pkg, eff_req, legacy_headers, "replay-fallback", timeout_s, conf, sub_app_id=sub_app_id
                             )
                             step1_mode = "replay_fallback"
                             if _is_auth_error_response(step1_resp, auth_spec):
@@ -3114,15 +3473,15 @@ def call_tool(
                     )
                     if ref_res.get("ok"):
                         _sp2, snap2 = load_auth_snapshot(pkg, conf)
-                        snap2_headers, _ = _select_snapshot_headers(snap2, target_host)
+                        snap2_headers, _ = _select_snapshot_headers(snap2, target_host, sub_app_id=sub_app_id)
                         auth_qps2, qps2_from_snap = _resolve_auth_query_params(
-                            pkg, target_host, auth_spec, snap=snap2, cfg=conf
+                            pkg, target_host, auth_spec, snap=snap2, cfg=conf, sub_app_id=sub_app_id
                         )
                         eff_req2 = _apply_auth_query_params(proto_req, auth_qps2)
                         if snap2_headers or qps2_from_snap:
                             try:
                                 retry_resp = _execute_http_out_of_process(
-                                    pkg, eff_req2, snap2_headers, "auth-snapshot", timeout_s, conf
+                                    pkg, eff_req2, snap2_headers, "auth-snapshot", timeout_s, conf, sub_app_id=sub_app_id
                                 )
                                 if not _is_auth_error_response(retry_resp, auth_spec):
                                     step1_resp = retry_resp
@@ -3157,7 +3516,9 @@ def call_tool(
                     raw_resp = step1_resp
                     execution_mode = step1_mode
                 else:
-                    raw_resp = _execute_via_replay(pkg, proto_req, timeout_s=timeout_s, cfg=conf, auth_spec=auth_spec)
+                    raw_resp = _execute_via_replay(
+                        pkg, proto_req, timeout_s=timeout_s, cfg=conf, auth_spec=auth_spec, sub_app_id=sub_app_id
+                    )
                     execution_mode = "replay_fallback"
 
     formatted = response_formatter.format_response(
@@ -3923,6 +4284,7 @@ def distill_package(
     out_path: Optional[str] = None,
     install: bool = False,
     do_sync_settled: bool = False,
+    sub_app: Optional[str] = None,
     cfg: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     conf = cfg or get_config()
@@ -3934,7 +4296,8 @@ def distill_package(
         return {"ok": False, "error": f"No capture directory found for {pkg}"}
 
     records, malformed = distill_ndjson.load_ndjson_paths(existing_dirs)
-    draft = distill_ndjson.distill_records(records)
+    eff_sub = (sub_app or "").strip()
+    draft = distill_ndjson.distill_records(records, sub_app_filter=eff_sub or None)
     draft["malformed_lines_skipped"] = malformed
 
     if out_path:
@@ -3949,13 +4312,45 @@ def distill_package(
         "malformed_skipped": draft.get("malformed_lines_skipped", 0),
         "draft": draft,
     }
+    if eff_sub:
+        result["sub_app_id"] = eff_sub
     if install:
+        fname = f"{pkg}__{eff_sub}.json" if eff_sub else f"{pkg}.json"
         result["installed"] = put_contract(
-            draft, filename=f"{pkg}.json", target="adb", do_sync_settled=do_sync_settled, cfg=conf
+            draft, filename=fname, target="adb", do_sync_settled=do_sync_settled, cfg=conf
         )
     elif do_sync_settled:
         result["settled_sync"] = sync_settled_endpoints(target_pkg=pkg, cfg=conf)
     return result
+
+
+def import_capture_file(
+    input_path: str,
+    pkg: str,
+    sub_app_id: str = "",
+    sub_app_name: str = "",
+    fmt: str = "auto",
+    update_auth_snapshot: bool = False,
+    distill_out: Optional[str] = None,
+    cfg: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Imports an external HAR/mitm-jsonl/NDJSON capture into AHA's capture directory."""
+    conf = cfg or get_config()
+    if not is_valid_package(pkg):
+        return {"ok": False, "error": f"Invalid package name: {pkg}"}
+
+    cap_dirs = resolve_capture_dirs(pkg, conf)
+    chosen_dir = next((d for d in cap_dirs if d.is_dir()), cap_dirs[0])
+    return capture_importer.import_capture(
+        input_path,
+        pkg,
+        sub_app_id=sub_app_id,
+        sub_app_name=sub_app_name,
+        fmt=fmt,
+        update_auth_snapshot=update_auth_snapshot,
+        distill_out=distill_out,
+        capture_dir=chosen_dir,
+    )
 
 
 # ---------------- Streaming Media Fetcher ----------------
@@ -4322,16 +4717,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     dist = sub.add_parser("distill", help="Distill a package's captured traffic into a contract draft")
     dist.add_argument("package")
+    dist.add_argument("--sub-app", default=None, help="Optional sub_app_id filter (e.g. mini-app ID)")
     dist.add_argument("--out", help="Optional output file path")
     dist.add_argument("--install", action="store_true", help="Install draft into /data/adb/aha/tools")
     dist.add_argument("--sync-settled", action="store_true", help="Sync settled_endpoints.txt")
+
+    imp = sub.add_parser("import-capture", help="Import external HAR / mitm-jsonl / NDJSON traffic into AHA")
+    imp.add_argument("input_path", help="Path to external .har, .jsonl, or .json traffic file")
+    imp.add_argument("--package", required=True, help="Target Android package name")
+    imp.add_argument("--sub-app", default="", help="Optional sub_app_id for mini-app isolation")
+    imp.add_argument("--sub-app-name", default="", help="Optional human-readable sub-app name")
+    imp.add_argument("--format", dest="fmt", choices=["auto", "har", "mitm-jsonl", "ndjson"], default="auto")
+    imp.add_argument("--update-auth-snapshot", action="store_true", help="Merge safe auth headers/cookies/query params into auth_snapshot.json")
+    imp.add_argument("--distill-out", default=None, help="Optional output path to run AHA Distiller immediately")
 
     tl = sub.add_parser("tools", help="Inspect or manage settled tool contracts")
     tl_sub = tl.add_subparsers(dest="tools_cmd", required=True)
     tl_apps = tl_sub.add_parser("apps", help="List settled apps with tool counts and contract paths")
     tl_apps.add_argument("--app", help="Optional package filter")
+    tl_apps.add_argument("--sub-app", default=None, help="Optional sub_app_id filter")
     tl_list = tl_sub.add_parser("list")
     tl_list.add_argument("--app", help="Filter by package name")
+    tl_list.add_argument("--sub-app", default=None, help="Filter by sub_app_id")
     tl_list.add_argument("--search", "-q", help="Case-insensitive keyword filter on name, description, or endpoint")
     tl_show = tl_sub.add_parser("show")
     tl_show.add_argument("tool_name")
@@ -4398,10 +4805,13 @@ def build_parser() -> argparse.ArgumentParser:
     cp_set.add_argument("--mode", choices=["full", "auth_only", "errors_only"], default=None)
     cp_set.add_argument("--dedup-mode", choices=["once_complete", "off"], default=None)
     cp_set.add_argument("--upgrade-on-new-params", choices=["on", "off", "true", "false"], default=None)
+    cp_set.add_argument("--allow-protobuf", choices=["on", "off", "true", "false"], default=None)
     cp_inc = cp_sub.add_parser("include")
     cp_inc.add_argument("pattern")
     cp_exc = cp_sub.add_parser("exclude")
     cp_exc.add_argument("pattern")
+    cp_bin = cp_sub.add_parser("allow-binary")
+    cp_bin.add_argument("pattern")
     cp_rm = cp_sub.add_parser("remove-rule")
     cp_rm.add_argument("pattern")
     cp_sub.add_parser("clear-rules")
@@ -4440,6 +4850,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override pagination strategy for multi-page calls",
     )
     call_p.add_argument("--format", dest="fmt", choices=["auto", "projected", "markdown", "raw"], default="auto")
+    call_p.add_argument("--process", default=None, help="Target Android process name or pattern (e.g. :appbrand* or pkg:appbrand1)")
     call_p.add_argument("--max-items", type=int, default=None)
     call_p.add_argument("--timeout", type=float, default=15.0)
     call_p.add_argument("--no-save-sample", dest="save_sample", action="store_false", default=None, help="Do not retain response sample for this call")
@@ -4526,6 +4937,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 out_path=args.out,
                 install=args.install,
                 do_sync_settled=args.sync_settled,
+                sub_app=args.sub_app,
+                cfg=cfg,
+            )
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "import-capture":
+            res = import_capture_file(
+                args.input_path,
+                args.package,
+                sub_app_id=args.sub_app,
+                sub_app_name=args.sub_app_name,
+                fmt=args.fmt,
+                update_auth_snapshot=args.update_auth_snapshot,
+                distill_out=args.distill_out,
                 cfg=cfg,
             )
             _print_result(res, args.json)
@@ -4533,11 +4959,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.cmd == "tools":
             if args.tools_cmd == "apps":
-                items = load_all_tools(app_filter=args.app, cfg=cfg)
-                grouped: Dict[str, Dict[str, Any]] = {}
+                items = load_all_tools(app_filter=args.app, sub_app_filter=args.sub_app, cfg=cfg)
+                grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
                 for t in items:
                     pkg = t["package_name"]
-                    rec = grouped.get(pkg)
+                    sub_id = str(t.get("sub_app_id") or "")
+                    gkey = (pkg, sub_id)
+                    rec = grouped.get(gkey)
                     if rec is None:
                         rec = {
                             "package_name": pkg,
@@ -4547,7 +4975,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             "contract_paths": [],
                             "tools": [],
                         }
-                        grouped[pkg] = rec
+                        if sub_id:
+                            rec["sub_app_id"] = sub_id
+                            if t.get("sub_app_name"):
+                                rec["sub_app_name"] = t["sub_app_name"]
+                        grouped[gkey] = rec
                     rec["tool_count"] += 1
                     if t["source"] not in rec["sources"]:
                         rec["sources"].append(t["source"])
@@ -4566,7 +4998,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 return 0
             if args.tools_cmd == "list":
-                items = load_all_tools(app_filter=args.app, cfg=cfg)
+                items = load_all_tools(app_filter=args.app, sub_app_filter=args.sub_app, cfg=cfg)
                 kw = (args.search or "").strip().lower()
                 if kw:
                     items = [
@@ -4574,11 +5006,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         for t in items
                         if kw in t["name"].lower()
                         or kw in t["package_name"].lower()
+                        or kw in str(t.get("sub_app_id", "")).lower()
+                        or kw in str(t.get("sub_app_name", "")).lower()
                         or kw in str(t["contract"].get("description", "")).lower()
                         or kw in str(t["contract"].get("endpoint_key", "")).lower()
                     ]
-                summary = [
-                    {
+                summary = []
+                for t in items:
+                    row: Dict[str, Any] = {
                         "name": t["name"],
                         "package_name": t["package_name"],
                         "app_name": t["app_name"],
@@ -4592,8 +5027,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         ),
                         "source": t["source"],
                     }
-                    for t in items
-                ]
+                    if t.get("sub_app_id"):
+                        row["sub_app_id"] = t["sub_app_id"]
+                    if t.get("sub_app_name"):
+                        row["sub_app_name"] = t["sub_app_name"]
+                    if t.get("target_process"):
+                        row["target_process"] = t["target_process"]
+                    summary.append(row)
                 _print_result({"ok": True, "count": len(summary), "tools": summary}, args.json)
                 return 0
             if args.tools_cmd == "show":
@@ -4707,9 +5147,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     mode=args.mode,
                     dedup_mode=args.dedup_mode,
                     upgrade_on_new_params=args.upgrade_on_new_params,
+                    allow_protobuf=args.allow_protobuf,
                     cfg=cfg,
                 )
-            elif args.policy_cmd in ("include", "exclude", "remove-rule"):
+            elif args.policy_cmd in ("include", "exclude", "allow-binary", "remove-rule"):
                 res = manage_capture_policy(args.package, action=args.policy_cmd, pattern=args.pattern, cfg=cfg)
             else:
                 res = manage_capture_policy(args.package, action="clear-rules", cfg=cfg)
@@ -4757,6 +5198,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pages=args.pages,
                 concurrency=args.concurrency,
                 pagination_strategy=args.pagination_strategy,
+                process=args.process,
                 cfg=cfg,
                 _save_sample=args.save_sample,
             )

@@ -26,6 +26,7 @@ public final class HostClientRegistry {
         MTOP,
         TTNET,
         HTTPGROUP,
+        RPC_QUEUE,
         CUSTOM
     }
 

@@ -57,15 +57,33 @@ META_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "aha_distill_app",
-        "description": "Run deterministic NDJSON contract distillation (AHA Distiller) on a target package's captured traffic.",
+        "description": "Run deterministic NDJSON contract distillation (AHA Distiller) on a target package's captured traffic (with optional sub_app_id mini-app filter and automatic Protobuf decoding).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "package": {"type": "string", "description": "Target Android package name"},
+                "sub_app_id": {"type": "string", "description": "Optional sub_app_id filter for mini-app isolation"},
                 "install": {"type": "boolean", "description": "Install draft JSON into /data/adb/aha/tools", "default": False},
                 "sync_settled": {"type": "boolean", "description": "Sync settled_endpoints.txt after install", "default": False},
             },
             "required": ["package"],
+        },
+    },
+    {
+        "name": "aha_import_capture",
+        "description": "Import external HAR, mitm-jsonl, or NDJSON HTTP traffic into AHA's capture directory, optionally merging safe auth headers/cookies/query params into auth_snapshot.json and running AHA Distiller.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input_path": {"type": "string", "description": "Path to external .har, .jsonl, or .json traffic capture"},
+                "package": {"type": "string", "description": "Target Android package name"},
+                "sub_app_id": {"type": "string", "description": "Optional sub_app_id for mini-app isolation"},
+                "sub_app_name": {"type": "string", "description": "Optional human-readable sub-app name"},
+                "format": {"type": "string", "enum": ["auto", "har", "mitm-jsonl", "ndjson"], "default": "auto"},
+                "update_auth_snapshot": {"type": "boolean", "default": False, "description": "Merge auth headers/cookies/query params into auth_snapshot.json"},
+                "distill_out": {"type": "string", "description": "Optional output file path for immediate distillation draft"},
+            },
+            "required": ["input_path", "package"],
         },
     },
     {
@@ -115,20 +133,21 @@ META_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "aha_capture_policy",
-        "description": "Inspect or update per-app capture policy (dedup_mode, upgrade_on_new_params, include/exclude host/endpoint rules) and manage the monotonic cross-restart captured endpoint dedup index (list, reset single/all, lock).",
+        "description": "Inspect or update per-app capture policy (dedup_mode, upgrade_on_new_params, allow_protobuf, include/exclude/allow_binary rules) and manage the monotonic cross-restart captured endpoint dedup index (list, reset single/all, lock).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "package": {"type": "string", "description": "Target Android package name"},
                 "action": {
                     "type": "string",
-                    "enum": ["show", "set", "include", "exclude", "remove_rule", "clear_rules", "index_list", "index_reset", "index_lock"],
+                    "enum": ["show", "set", "include", "exclude", "allow_binary", "remove_rule", "clear_rules", "index_list", "index_reset", "index_lock"],
                     "default": "show",
                 },
                 "mode": {"type": "string", "enum": ["full", "auth_only", "errors_only"], "description": "Optional capture mode for action='set'"},
                 "dedup_mode": {"type": "string", "enum": ["once_complete", "off"], "description": "Optional dedup_mode for action='set'"},
                 "upgrade_on_new_params": {"type": "boolean", "description": "Optional upgrade_on_new_params for action='set'"},
-                "pattern": {"type": "string", "description": "Host/endpoint rule pattern for include/exclude/remove_rule"},
+                "allow_protobuf": {"type": "boolean", "description": "Optional allow_protobuf toggle for action='set'"},
+                "pattern": {"type": "string", "description": "Host/endpoint rule pattern for include/exclude/allow_binary/remove_rule"},
                 "endpoint_key": {"type": "string", "description": "Endpoint key ('METHOD host/path') for index_reset/index_lock"},
             },
             "required": ["package"],
@@ -225,6 +244,7 @@ META_TOOLS: List[Dict[str, Any]] = [
                 "tool_name": {"type": "string"},
                 "params": {"type": "object", "default": {}},
                 "mode": {"type": "string", "enum": ["auto", "snapshot", "replay", "bridge", "headless"], "default": "auto"},
+                "process": {"type": "string", "description": "Optional target Android process or wildcard pattern (e.g. :appbrand* or pkg:appbrand1)"},
                 "keep_alive": {"type": "boolean", "description": "Keep headless process alive after call if woken", "default": False},
                 "pages": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1, "description": "Number of pages to fetch (1..20)"},
                 "concurrency": {"type": "integer", "minimum": 0, "maximum": 12, "default": 0, "description": "Parallel workers for page_parallel (0=auto, max 12)"},
@@ -310,6 +330,13 @@ class AhaMcpServer:
                     "description": "Optional pagination strategy override",
                 },
             )
+            props.setdefault(
+                "_process",
+                {
+                    "type": "string",
+                    "description": "Optional target process name or pattern override for multi-process bridge routing",
+                },
+            )
             schema: Dict[str, Any] = {"type": "object", "properties": props}
             if isinstance(raw_schema.get("required"), list):
                 schema["required"] = list(raw_schema["required"])
@@ -317,9 +344,11 @@ class AhaMcpServer:
             desc = str(contract.get("description") or "").strip()
             ep = str(contract.get("endpoint_key") or "").strip()
             pkg = entry["package_name"]
-            full_desc = desc if desc else f"Invoke {ep or entry['name']} ({pkg})"
-            if pkg and pkg not in full_desc:
-                full_desc = f"[{pkg}] {full_desc}"
+            sub_id = str(entry.get("sub_app_id") or "").strip()
+            scope_tag = f"{pkg}/{sub_id}" if sub_id else pkg
+            full_desc = desc if desc else f"Invoke {ep or entry['name']} ({scope_tag})"
+            if scope_tag and scope_tag not in full_desc:
+                full_desc = f"[{scope_tag}] {full_desc}"
 
             tools.append({
                 "name": entry["name"],
@@ -372,6 +401,20 @@ class AhaMcpServer:
                 pkg,
                 install=bool(args.get("install", False)),
                 do_sync_settled=bool(args.get("sync_settled", False)),
+                sub_app=args.get("sub_app_id"),
+                cfg=cfg,
+            )
+            return bool(res.get("ok")), res
+
+        if name == "aha_import_capture":
+            res = aha_cli.import_capture_file(
+                str(args.get("input_path") or ""),
+                str(args.get("package") or ""),
+                sub_app_id=str(args.get("sub_app_id") or ""),
+                sub_app_name=str(args.get("sub_app_name") or ""),
+                fmt=str(args.get("format") or "auto"),
+                update_auth_snapshot=bool(args.get("update_auth_snapshot", False)),
+                distill_out=args.get("distill_out"),
                 cfg=cfg,
             )
             return bool(res.get("ok")), res
@@ -433,6 +476,7 @@ class AhaMcpServer:
                     mode=args.get("mode"),
                     dedup_mode=args.get("dedup_mode"),
                     upgrade_on_new_params=args.get("upgrade_on_new_params"),
+                    allow_protobuf=args.get("allow_protobuf"),
                     pattern=args.get("pattern"),
                     cfg=cfg,
                 )
@@ -526,6 +570,7 @@ class AhaMcpServer:
                 pages=int(args.get("pages") or 1),
                 concurrency=int(args.get("concurrency") or 0),
                 pagination_strategy=str(args.get("pagination_strategy") or "auto"),
+                process=args.get("process"),
                 cfg=cfg,
                 _save_sample=args.get("save_sample"),
             )
@@ -536,6 +581,7 @@ class AhaMcpServer:
         fmt_override = str(call_params.pop("_format", "auto") or "auto")
         max_items_override = call_params.pop("_max_items", None)
         mode_override = str(call_params.pop("_mode", "auto") or "auto")
+        process_override = call_params.pop("_process", None)
         keep_alive_override = bool(call_params.pop("_keep_alive", False))
         pages_override = int(call_params.pop("_pages", 1) or 1)
         conc_override = int(call_params.pop("_concurrency", 0) or 0)
@@ -550,6 +596,7 @@ class AhaMcpServer:
             pages=pages_override,
             concurrency=conc_override,
             pagination_strategy=pag_strat_override,
+            process=str(process_override) if process_override else None,
             cfg=cfg,
         )
         return bool(res.get("ok")), res

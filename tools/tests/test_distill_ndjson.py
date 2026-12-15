@@ -163,6 +163,54 @@ class DistillNdjsonTest(unittest.TestCase):
             # Non-paginated detail endpoint stays clean without pagination block
             self.assertNotIn("pagination", loaded["apps"][0]["draft_tools"][0])
 
+    def test_distills_sub_apps_isolated_and_filters_by_sub_app_flag(self) -> None:
+        records = [
+            {
+                "timestamp_ms": 1000,
+                "package_name": "com.tencent.mm",
+                "process_name": "com.tencent.mm:appbrand1",
+                "sub_app_id": "wx1111111111111111",
+                "sub_app_name": "ShopMini",
+                "stack": "appbrand-jsapi",
+                "method": "GET",
+                "url": "https://api.mini.test/v1/items?cat=a",
+                "host": "api.mini.test",
+                "path": "/v1/items",
+                "normalized_path": "/v1/items",
+                "endpoint_key": "GET api.mini.test/v1/items",
+                "status_code": 200,
+                "response_body": json.dumps({"shop_items": [{"id": 1}]}),
+            },
+            {
+                "timestamp_ms": 2000,
+                "package_name": "com.tencent.mm",
+                "process_name": "com.tencent.mm:appbrand2",
+                "sub_app_id": "wx2222222222222222",
+                "sub_app_name": "NewsMini",
+                "stack": "appbrand-jsapi",
+                "method": "GET",
+                "url": "https://api.mini.test/v1/items?cat=b",
+                "host": "api.mini.test",
+                "path": "/v1/items",
+                "normalized_path": "/v1/items",
+                "endpoint_key": "GET api.mini.test/v1/items",
+                "status_code": 200,
+                "response_body": json.dumps({"news_items": [{"title": "hello"}]}),
+            },
+        ]
+        draft_all = distill_ndjson.distill_records(records)
+        self.assertEqual(2, draft_all["app_count"])
+        by_sub = {a["sub_app_id"]: a for a in draft_all["apps"]}
+        self.assertEqual("ShopMini", by_sub["wx1111111111111111"]["sub_app_name"])
+        self.assertEqual("NewsMini", by_sub["wx2222222222222222"]["sub_app_name"])
+        self.assertIn("shop_items", by_sub["wx1111111111111111"]["endpoints"][0]["response_schema"]["properties"])
+        self.assertIn("news_items", by_sub["wx2222222222222222"]["endpoints"][0]["response_schema"]["properties"])
+        self.assertEqual("com.tencent.mm:appbrand1", by_sub["wx1111111111111111"]["draft_tools"][0]["target_process"])
+
+        draft_filtered = distill_ndjson.distill_records(records, sub_app_filter="wx1111111111111111")
+        self.assertEqual(1, draft_filtered["app_count"])
+        self.assertEqual("wx1111111111111111", draft_filtered["apps"][0]["sub_app_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

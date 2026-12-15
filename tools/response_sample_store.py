@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+import protobuf_wire
 import response_formatter
 
 DEFAULT_MAX_SAMPLES_PER_TOOL = 10
@@ -804,6 +805,10 @@ def _parse_json_body(raw_body: Any) -> Tuple[Any, bool]:
             return json.loads(trimmed), True
         except Exception:
             return raw_body, False
+    if trimmed.startswith("base64:"):
+        ok_pb, decoded = protobuf_wire.try_decode_body(trimmed)
+        if ok_pb and decoded is not None:
+            return decoded, True
     return raw_body, False
 
 

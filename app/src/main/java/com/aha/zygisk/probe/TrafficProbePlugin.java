@@ -12,6 +12,9 @@ import com.aha.zygisk.ZygiskEntry;
 import com.aha.zygisk.bridge.CompositeProtocolExecutor;
 import com.aha.zygisk.bridge.HostBridgeServer;
 import com.aha.zygisk.bridge.HostClientRegistry;
+import com.aha.zygisk.bridge.RpcProtocolExecutor;
+import com.aha.zygisk.probe.rpc.RpcQueueAdapter;
+import com.aha.zygisk.probe.rpc.WeChatNetSceneAdapter;
 import com.aha.zygisk.capture.AuthSnapshotVault;
 import com.aha.zygisk.capture.CapturePipeline;
 import com.aha.zygisk.capture.CapturePolicyRegistry;
@@ -109,6 +112,8 @@ public final class TrafficProbePlugin implements HostPlugin {
     private final RetrofitNetworkProbe retrofitProbe;
     private final ByteDanceTtnetProbe ttnetProbe;
     private final MtopNetworkProbe mtopProbe;
+    private final GenericJsBridgeProbe jsBridgeProbe;
+    private final GenericRpcSceneProbe rpcSceneProbe;
     private final JsseTlsNetworkProbe jsseProbe;
     private final CopyOnWriteArrayList<NetworkProbe> probes = new CopyOnWriteArrayList<>();
     private final long[] rescanDelaysMs;
@@ -151,13 +156,17 @@ public final class TrafficProbePlugin implements HostPlugin {
                 ? Collections.unmodifiableSet(targetProcesses)
                 : Collections.emptySet();
         this.clientRegistry = new HostClientRegistry();
-        this.protocolExecutor = new CompositeProtocolExecutor();
+        RpcQueueAdapter sharedWeChatRpcAdapter = new WeChatNetSceneAdapter();
+        List<RpcQueueAdapter> sharedRpcAdapters = Collections.singletonList(sharedWeChatRpcAdapter);
+        this.protocolExecutor = new CompositeProtocolExecutor(new RpcProtocolExecutor(sharedRpcAdapters));
         this.pageTracker = new PageContextTracker();
         this.dexIndexer = new DexStaticHolderIndexer();
         this.okHttpProbe = new OkHttpNetworkProbe();
         this.retrofitProbe = new RetrofitNetworkProbe(okHttpProbe);
         this.ttnetProbe = new ByteDanceTtnetProbe();
         this.mtopProbe = new MtopNetworkProbe();
+        this.jsBridgeProbe = new GenericJsBridgeProbe();
+        this.rpcSceneProbe = new GenericRpcSceneProbe(sharedRpcAdapters);
         this.jsseProbe = JsseTlsNetworkProbe.getInstance();
         this.injectedSink = customSink;
         this.recordProcessor = processor != null ? processor : CaptureRecordProcessor.PASSTHROUGH;
@@ -170,6 +179,8 @@ public final class TrafficProbePlugin implements HostPlugin {
         this.retrofitProbe.addRootProvider(runtimeRootsProvider);
         this.okHttpProbe.addRootProvider(runtimeRootsProvider);
         this.ttnetProbe.addRootProvider(runtimeRootsProvider);
+        this.jsBridgeProbe.addRootProvider(runtimeRootsProvider);
+        this.rpcSceneProbe.addRootProvider(runtimeRootsProvider);
 
         this.pageTracker.setOnNewActivityObserved(this::scheduleActivityTriggeredRescan);
 
@@ -178,6 +189,8 @@ public final class TrafficProbePlugin implements HostPlugin {
         this.probes.add(okHttpProbe);
         this.probes.add(ttnetProbe);
         this.probes.add(mtopProbe);
+        this.probes.add(jsBridgeProbe);
+        this.probes.add(rpcSceneProbe);
         this.probes.add(jsseProbe);
     }
 
@@ -672,6 +685,14 @@ public final class TrafficProbePlugin implements HostPlugin {
         return mtopProbe;
     }
 
+    public GenericJsBridgeProbe getJsBridgeProbe() {
+        return jsBridgeProbe;
+    }
+
+    public GenericRpcSceneProbe getRpcSceneProbe() {
+        return rpcSceneProbe;
+    }
+
     public JsseTlsNetworkProbe getJsseProbe() {
         return jsseProbe;
     }
@@ -723,7 +744,10 @@ public final class TrafficProbePlugin implements HostPlugin {
         CaptureSink sink = injectedSink;
         File captureDir = null;
         if (sink == null && context.getApplicationContext() != null) {
-            RotatingNdjsonWriter writer = RotatingNdjsonWriter.createForContext(context.getApplicationContext());
+            RotatingNdjsonWriter writer = RotatingNdjsonWriter.createForContext(
+                    context.getApplicationContext(),
+                    context.getProcessName()
+            );
             sink = writer;
             if (writer != null) {
                 captureDir = writer.getOutputDir();
@@ -778,6 +802,8 @@ public final class TrafficProbePlugin implements HostPlugin {
             );
             if (srv.start()) {
                 this.bridgeServer = srv;
+                pipeline.setSubAppObserver(srv::registerSubAppId);
+                jsBridgeProbe.setSubAppObserver(srv::registerSubAppId);
             }
         }
 
@@ -881,6 +907,9 @@ public final class TrafficProbePlugin implements HostPlugin {
                 + ", okhttp=" + clientRegistry.countAlive(HostClientRegistry.ClientType.OKHTTP)
                 + ", ttnet=" + clientRegistry.countAlive(HostClientRegistry.ClientType.TTNET)
                 + ", mtop=" + clientRegistry.countAlive(HostClientRegistry.ClientType.MTOP)
+                + ", rpcQueue=" + clientRegistry.countAlive(HostClientRegistry.ClientType.RPC_QUEUE)
+                + ", jsbridge=" + jsBridgeProbe.getLastScanSummary()
+                + ", rpcScene=" + rpcSceneProbe.getLastScanSummary()
                 + ", jsse=" + jsseProbe.formatStatusSummary()
                 + ", captureMode=" + (pipeline != null ? pipeline.getCaptureModeName() : "full")
                 + ", dedup=" + (policyRegistry != null ? policyRegistry.getDedupModeName() : "once_complete")

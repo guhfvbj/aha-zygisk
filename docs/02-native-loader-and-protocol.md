@@ -28,20 +28,27 @@
 - `kMaxScopeBytes = 64 * 1024`（`scope.conf` 最大文件体积 `64 KiB`）
 - `kMaxScopeEntries = 256`（最多允许配置的进程条目数）
 
-### 2.2 进程名合法性判定（`aha::validProcessName(const char *name, size_t size)`）
-1. 必须满足 `name != nullptr && 1 <= size <= 255`。
-2. 进程名由 **包名段** 与 **可选 `:suffix` 私有进程后缀** 组成（等价正则见 `action.sh`）：
-   ```regex
-   ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+(:[a-zA-Z0-9_][a-zA-Z0-9_.]*)?$
-   ```
-   - **包名部分**：至少包含一个 `.`（`hasDot == true`）；每一段必须以 ASCII 字母（`a-z` / `A-Z`）开头，其余字符仅允许 `a-z`、`A-Z`、`0-9`、`_`。
-   - **`:suffix` 部分（可选）**：冒号后第一字符必须为 `a-z`、`A-Z`、`0-9`、`_`（不能为 `.` 或空），后续字符允许字母、数字、`_` 与 `.`。
-   - 不能以 `.` 或 `:` 结尾（`!first`）。
+### 2.2 进程名与作用域条目合法性判定（`aha::validProcessName` / `aha::validScopeEntry` / `aha::matchesScopeEntry`）
+1. **运行时真实进程名校验（`aha::validProcessName(const char *name, size_t size)`）**：
+   - 用于校验 Zygisk 传入的实际 `args->nice_name`，严格禁止任何通配符 `*`，要求 `1 <= size <= 255` 且满足：
+     ```regex
+     ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+(:[a-zA-Z0-9_][a-zA-Z0-9_.]*)?$
+     ```
+2. **`scope.conf` 作用域条目校验（`aha::validScopeEntry(const char *entry, size_t size)`）**：
+   - 在保留全部精确格式（`pkg`、`pkg:suffix`）的基础上，新增 **子进程后缀末尾通配（Trailing Wildcard）**：允许 `pkg:*`（匹配该包全部带冒号的子进程）与 `pkg:prefix*`（如 `com.tencent.mm:appbrand*`、`com.tencent.mm:tools*`）；
+   - `*` **仅允许**作为 `:suffix` 段的最后一个字符，严禁出现在包名段（如 `com.example.*`）或后缀中间位置（如 `pkg:app*brand`），避免全包通配风险。
+   - 等价正则（与 `action.sh`、`webui.sh` 及 `webui-src/src/model.js` 严格同构）：
+     ```regex
+     ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+(:([a-zA-Z0-9_][a-zA-Z0-9_.]*\*?|\*))?$
+     ```
+3. **条目匹配语义（`aha::matchesScopeEntry(const char *entry, const char *procName)`）**：
+   - 无末尾 `*` 时严格 `strcmp(entry, procName) == 0`；
+   - 含末尾 `*` 时执行前缀匹配（例如 `com.tencent.mm:appbrand*` 匹配 `com.tencent.mm:appbrand0`、`com.tencent.mm:appbrand1`，不匹配 `com.tencent.mm` 或 `com.tencent.mm:push`；`com.tencent.mm:*` 匹配任意 `com.tencent.mm:<suffix>`，不匹配主进程 `com.tencent.mm`）；`zygisk_entry.cpp` 中 `isProcessScopedInCompanion()` 直接调用该函数完成多进程准入。
 
 ### 2.3 文件解析与全有或全无语义（`aha::parseScope`）
 - 预处理：拒绝 `len > kMaxScopeBytes` 或文件内含空字节 `\0`（`memchr(buf, '\0', len) != nullptr`）。
 - 逐行处理：按 `\n` 切分；截断第一个 `#` 及其后注释内容；剔除行首尾空白字符（`' '`, `'\t'`, `'\r'`, `'\v'`, `'\f'`）；忽略空行。
-- **全有或全无发布（Fail-Closed）**：只要任意一行超过 `kMaxScopeEntries` 上限或未通过 `validProcessName`，`parseScope` 返回 `false` 且将 `count` 置 `0`；在文件元数据变化前，该畸形 `scope.conf` 不会准入任何进程，防止配置写坏时误加载无关应用。
+- **全有或全无发布（Fail-Closed）**：只要任意一行超过 `kMaxScopeEntries` 上限或未通过 `validScopeEntry`，`parseScope` 返回 `false` 且将 `count` 置 `0`；在文件元数据变化前，该畸形 `scope.conf` 不会准入任何进程，防止配置写坏时误加载无关应用。
 
 ### 2.4 合法与非法边界示例（与 `scope_test.cpp` 对齐）
 
@@ -49,11 +56,13 @@
 | --- | --- | --- |
 | `com.example.demo` | 合法 | 标准主进程名 |
 | `com.example.demo:worker_2` | 合法 | 带合法私有后缀的进程名 |
+| `com.tencent.mm:*` | 合法 | 匹配该包全部带 `:` 后缀的子进程 |
+| `com.tencent.mm:appbrand*` | 合法 | 匹配该包指定前缀子进程（如 `:appbrand0`、`:appbrand1`） |
 | `\tcom.example.demo  # app` | 合法 | 自动去除行内注释与首尾空白 |
 | `a` | 非法 | 缺少 `.` 分隔符 |
 | `a.b:` / `a.b:.` / `a.b::x` / `a.b:/x` | 非法 | 冒号后缀为空、以点开头、含非法字符或双冒号 |
 | `a..b` / `.a.b` | 非法 | 空包段或首段为空 |
-| `com.example.*` / `a.b c.d` | 非法 | `scope.conf` 仅接受精确进程名，禁止通配符与空格 |
+| `com.example.*` / `a.b:x*y` / `a.b:*x` / `a.b:**` / `a.b c.d` | 非法 | 严禁包名段通配、非末尾通配、双星号或空格 |
 | 文件内含 `\0` 字节或 > 256 条 | 整份拒绝（`count = 0`） | 防止截断注入或超限配置 |
 
 ---
@@ -197,11 +206,12 @@ Offset  Size (bytes)  Field                 Value
 | `status` | 无参 | 返回模块版本/启用态、Zygisk 实现与版本（Zygisk Next / ReZygisk / NeoZygisk / Magisk）、活跃 `classes.dex` 字节数与 SHA-256 前 12 位、作用域条数及各目标进程 `pid` 与 `/proc/<pid>/maps` 的 `resident_so_maps` 计数 |
 | `packages [user\|all]` | 白名单 `user`（默认）或 `all` | 调用 `pm list packages [-3]` 列出包名，标注 `in_scope`、`has_subprocesses`、`running` 与 `pid` |
 | `scope-get` | 无参 | 读取活跃 `scope.conf` 原文 `raw`、同构校验态 `valid`/`error` 及解析条目 `entries` |
-| `scope-set <base64>` | 仅 `[A-Za-z0-9+/=]`，解码后 ≤ 64 KiB | 解码到同目录临时文件后执行与 `scope.hpp` 完全同构的校验（≤ 64 KiB、无 `\0`、单行 ≤ 255 B、≤ 256 条、精确进程名正则），全部通过后 `chmod 0600 + mv -f` 原子替换；校验失败直接删除临时文件不改写现网配置 |
+| `scope-set <base64>` | 仅 `[A-Za-z0-9+/=]`，解码后 ≤ 64 KiB | 解码到同目录临时文件后执行与 `scope.hpp` 完全同构的校验（≤ 64 KiB、无 `\0`、单行 ≤ 255 B、≤ 256 条、支持精确进程名与 `:prefix*` / `:*` 末尾通配），全部通过后 `chmod 0600 + mv -f` 原子替换；校验失败直接删除临时文件不改写现网配置 |
 | `restart <pkg>` | 严格纯包名 | 执行 `am force-stop <pkg>` 使新作用域或热更 DEX 在下次冷启动生效 |
+| `bridge-info [pkg]` | 可选纯包名 | 扫描 `<captureDir>/.bridge_endpoints/*.json`（兼容旧 `.bridge_endpoint`），返回各进程桥接端口、`pid`、`process`、`sub_app_ids` 与存活态（不暴露 `token`） |
 | `captures` | 无参 | 扫描作用域内全部包名在外部与内部私有目录（`aha_captures/`）的 `capture-*.jsonl` 分片统计、当前 `capture_mode`（`full`/`auth_only`/`errors_only`）、`dedup_mode` 及跨重启完整/不完整接口数 `captured_unique_endpoints`/`captured_partial_endpoints` |
 | `capture-mode <pkg> [get\|full\|auth_only\|errors_only]` | 纯包名与模式白名单 | 查询或原子切换单应用采集模式（写入 `settled_endpoints.txt` 的 `# mode=...` 保留现有已沉淀规则并自动对齐 FUSE/SELinux 权限） |
-| `capture-policy <pkg> <show\|set\|include\|exclude\|remove-rule\|clear-rules> [...]` | 纯包名与规则白名单 | 查询或原子管理 `<captureDir>/capture_policy.conf`（`dedup_mode`、`upgrade_on_new_params`、主机/路径 `include`/`exclude` 规则）并对齐权限 |
+| `capture-policy <pkg> <show\|set\|include\|exclude\|allow-binary\|remove-rule\|clear-rules> [...]` | 纯包名与规则白名单 | 查询或原子管理 `<captureDir>/capture_policy.conf`（`dedup_mode`、`upgrade_on_new_params`、`allow_protobuf`、主机/路径 `include`/`exclude`/`allow_binary_pattern` 规则）并对齐权限 |
 | `capture-index <pkg> <list\|reset\|lock> [endpoint_key]` | 纯包名与端点键白名单 | 查看 `captured_endpoints.idx`（v1/v2 完整度状态、得分、已见参数键与手动锁）、重置全部或单条端点、或手动锁定单条端点 |
 | `sync-settled [pkg]` | 可选纯包名 | 从契约目录同步全部或单应用的 `settled_endpoints.txt`（保留已有的 `# mode=auth_only`/`errors_only` 指令） |
 | `capture-tail <pkg> [limit]` | 纯包名；`limit` 默认 `20`、上限 `50` | 读取最新分片的最近 `limit` 条原始 NDJSON 行字符串返回给前端逐条解析展示 |

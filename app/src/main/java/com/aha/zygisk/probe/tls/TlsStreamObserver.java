@@ -41,6 +41,10 @@ public final class TlsStreamObserver {
             return false;
         }
 
+        default boolean isBinaryAllowed(String method, String url, String contentType) {
+            return false;
+        }
+
         default void onAuthHeadersObserved(
                 String url,
                 Map<String, String> requestHeaders,

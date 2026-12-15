@@ -146,6 +146,16 @@ is_valid_process_name() {
   '
 }
 
+# Strict scope.conf entry validation (com.pkg, com.pkg:suffix, com.pkg:*, or com.pkg:prefix*, <= 255 bytes).
+is_valid_scope_entry() {
+  _entry="$1"
+  [ -n "$_entry" ] && [ "${#_entry}" -le 255 ] || return 1
+  printf '%s\n' "$_entry" | LC_ALL=C awk '
+    NR == 1 && /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+(:([a-zA-Z0-9_][a-zA-Z0-9_.]*\*?|\*))?$/ { ok = 1 }
+    END { exit (ok ? 0 : 1) }
+  '
+}
+
 # Strict positive integer check.
 is_uint() {
   case "$1" in
@@ -216,7 +226,7 @@ parse_scope_file() {
         err = "Line " line_no " exceeds 255 bytes"
         exit 1
       }
-      if (line !~ /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+(:[a-zA-Z0-9_][a-zA-Z0-9_.]*)?$/) {
+      if (line !~ /^[a-zA-Z][a-zA-Z0-9_]*([.][a-zA-Z][a-zA-Z0-9_]*)+(:([a-zA-Z0-9_][a-zA-Z0-9_.]*\*?|\*))?$/) {
         err = "Invalid process name at line " line_no ": " line
         exit 1
       }
@@ -401,11 +411,31 @@ cmd_status() {
     _old_ifs="$IFS"
     IFS='
 '
+    set -f
     for _proc in $_scope_entries; do
       [ -n "$_proc" ] || continue
       _scope_count=$((_scope_count + 1))
       _pkg="${_proc%%:*}"
-      _pid=$(pidof "$_proc" 2>/dev/null | awk '{print $1}')
+      case "$_proc" in
+        *\*)
+          _prefix="${_proc%\*}"
+          _pid=$(ps -A -o PID,ARGS 2>/dev/null | LC_ALL=C awk -v p="$_prefix" '
+            $1 ~ /^[0-9]+$/ && $2 != "" {
+              proc = $2
+              sub(/^\[/, "", proc)
+              sub(/\]$/, "", proc)
+              if (substr(proc, 1, length(p)) == p) {
+                if (substr(p, length(p), 1) == ":" && length(proc) <= length(p)) next
+                print $1
+                exit
+              }
+            }
+          ')
+          ;;
+        *)
+          _pid=$(pidof "$_proc" 2>/dev/null | awk '{print $1}')
+          ;;
+      esac
       if [ -n "$_pid" ] && is_uint "$_pid"; then
         _running="true"
         _running_count=$((_running_count + 1))
@@ -419,6 +449,7 @@ cmd_status() {
       _first_proc="0"
       _procs_json="$_procs_json{\"process\":$(json_str "$_proc"),\"package\":$(json_str "$_pkg"),\"running\":$_running,\"pid\":$_pid,\"resident_so_maps\":$_rmaps}"
     done
+    set +f
     IFS="$_old_ifs"
   fi
   _procs_json="$_procs_json]"
@@ -622,7 +653,7 @@ cmd_scope_set() {
 # ---------------- Subcommand: scope-add <process_or_pkg> ----------------
 cmd_scope_add() {
   _entry="$1"
-  is_valid_process_name "$_entry" || emit_error "Invalid process or package name"
+  is_valid_scope_entry "$_entry" || emit_error "Invalid process or package name"
   [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || emit_error "Active module directory unavailable"
   [ ! -L "$SCOPE_FILE" ] && [ ! -d "$SCOPE_FILE" ] || emit_error "Target scope.conf is invalid"
 
@@ -668,7 +699,7 @@ cmd_scope_add() {
 # ---------------- Subcommand: scope-remove <process_or_pkg> ----------------
 cmd_scope_remove() {
   _entry="$1"
-  is_valid_process_name "$_entry" || emit_error "Invalid process or package name"
+  is_valid_scope_entry "$_entry" || emit_error "Invalid process or package name"
   [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || emit_error "Active module directory unavailable"
   [ ! -L "$SCOPE_FILE" ] && [ ! -d "$SCOPE_FILE" ] || emit_error "Target scope.conf is invalid"
 
@@ -873,6 +904,34 @@ read_policy_upgrade_params() {
       }
     }
     END { printf "%s", u }
+  ' "$_pf"
+}
+
+# Read allow_protobuf ("true" | "false") from capture_policy.conf.
+read_policy_allow_protobuf() {
+  _pf="$1"
+  if [ ! -f "$_pf" ] || [ -L "$_pf" ]; then
+    printf 'false'
+    return 0
+  fi
+  LC_ALL=C awk '
+    BEGIN { ap = "false" }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    {
+      line = $0
+      sub(/#.*/, "", line)
+      idx = index(line, "=")
+      if (idx <= 1) next
+      k = tolower(substr(line, 1, idx - 1))
+      v = tolower(substr(line, idx + 1))
+      gsub(/^[ \t]+|[ \t]+$/, "", k)
+      gsub(/^[ \t]+|[ \t]+$/, "", v)
+      if (k == "allow_protobuf") {
+        if (v == "true" || v == "1" || v == "on" || v == "yes") ap = "true"
+        else if (v == "false" || v == "0" || v == "off" || v == "no") ap = "false"
+      }
+    }
+    END { printf "%s", ap }
   ' "$_pf"
 }
 
@@ -1445,6 +1504,7 @@ emit_capture_policy_summary() {
   _ext_mode=$(raw_mode_to_external "$_raw_mode")
   _dedup_mode=$(read_policy_dedup_mode "$_policy")
   _upgrade_params=$(read_policy_upgrade_params "$_policy")
+  _allow_protobuf=$(read_policy_allow_protobuf "$_policy")
 
   _settled_cnt=0
   if [ -f "$_manifest" ] && [ ! -L "$_manifest" ]; then
@@ -1458,6 +1518,7 @@ emit_capture_policy_summary() {
 
   _inc_json="[]"
   _exc_json="[]"
+  _bin_json="[]"
   if [ -f "$_policy" ] && [ ! -L "$_policy" ]; then
     _inc_lines=$(LC_ALL=C awk '
       /^[ \t]*#/ || /^[ \t]*$/ { next }
@@ -1487,9 +1548,23 @@ emit_capture_policy_summary() {
     if [ -n "$_exc_lines" ]; then
       _exc_json=$(printf '%s\n' "$_exc_lines" | lines_to_json_array)
     fi
+    _bin_lines=$(LC_ALL=C awk '
+      /^[ \t]*#/ || /^[ \t]*$/ { next }
+      {
+        line = $0; sub(/#.*/, "", line)
+        idx = index(line, "=")
+        if (idx <= 1) next
+        k = tolower(substr(line, 1, idx - 1)); gsub(/^[ \t]+|[ \t]+$/, "", k)
+        v = substr(line, idx + 1); gsub(/^[ \t]+|[ \t]+$/, "", v)
+        if (k == "allow_binary_pattern" && v != "") print v
+      }
+    ' "$_policy")
+    if [ -n "$_bin_lines" ]; then
+      _bin_json=$(printf '%s\n' "$_bin_lines" | lines_to_json_array)
+    fi
   fi
 
-  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"capture_mode\":$(json_str "$_ext_mode"),\"dedup_mode\":$(json_str "$_dedup_mode"),\"upgrade_on_new_params\":$_upgrade_params,\"include\":$_inc_json,\"exclude\":$_exc_json,\"settled_rules\":$_settled_cnt,\"captured_complete\":$_cap_comp,\"captured_partial\":$_cap_part,\"policy_path\":$(json_str "$_policy")}"
+  emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"capture_mode\":$(json_str "$_ext_mode"),\"dedup_mode\":$(json_str "$_dedup_mode"),\"upgrade_on_new_params\":$_upgrade_params,\"allow_protobuf\":$_allow_protobuf,\"include\":$_inc_json,\"exclude\":$_exc_json,\"allow_binary_pattern\":$_bin_json,\"settled_rules\":$_settled_cnt,\"captured_complete\":$_cap_comp,\"captured_partial\":$_cap_part,\"policy_path\":$(json_str "$_policy")}"
 }
 
 # ---------------- Subcommand: capture-policy <pkg> <action> [args...] ----------------
@@ -1498,6 +1573,7 @@ cmd_capture_policy() {
   _action="${2:-show}"
   _arg1="${3:-}"
   _arg2="${4:-}"
+  _arg3="${5:-}"
   is_valid_package "$_pkg" || emit_error "Invalid package name"
 
   _dst_dir=$(resolve_pkg_capture_dir "$_pkg")
@@ -1511,10 +1587,13 @@ cmd_capture_policy() {
 
   _cur_dedup=$(read_policy_dedup_mode "$_policy")
   _cur_upgrade=$(read_policy_upgrade_params "$_policy")
+  _cur_allow_pb=$(read_policy_allow_protobuf "$_policy")
   _new_dedup="$_cur_dedup"
   _new_upgrade="$_cur_upgrade"
+  _new_allow_pb="$_cur_allow_pb"
   _add_inc=""
   _add_exc=""
+  _add_bin=""
   _rm_pat=""
   _clear_rules="0"
 
@@ -1533,6 +1612,13 @@ cmd_capture_policy() {
           *) emit_error "Invalid upgrade_on_new_params: must be true, false, on, off, or -" ;;
         esac
       fi
+      if [ -n "$_arg3" ] && [ "$_arg3" != "-" ]; then
+        case "$_arg3" in
+          true|on|1) _new_allow_pb="true" ;;
+          false|off|0) _new_allow_pb="false" ;;
+          *) emit_error "Invalid allow_protobuf: must be true, false, on, off, or -" ;;
+        esac
+      fi
       ;;
     include)
       is_valid_policy_pattern "$_arg1" || emit_error "Invalid include pattern"
@@ -1541,6 +1627,10 @@ cmd_capture_policy() {
     exclude)
       is_valid_policy_pattern "$_arg1" || emit_error "Invalid exclude pattern"
       _add_exc="$_arg1"
+      ;;
+    allow-binary)
+      is_valid_policy_pattern "$_arg1" || emit_error "Invalid allow-binary pattern"
+      _add_bin="$_arg1"
       ;;
     remove-rule)
       is_valid_policy_pattern "$_arg1" || emit_error "Invalid rule pattern"
@@ -1560,8 +1650,9 @@ cmd_capture_policy() {
     printf '%s\n' "# AHA per-app capture policy"
     printf 'dedup_mode=%s\n' "$_new_dedup"
     printf 'upgrade_on_new_params=%s\n' "$_new_upgrade"
+    printf 'allow_protobuf=%s\n' "$_new_allow_pb"
     if [ "$_clear_rules" = "0" ] && [ -f "$_policy" ]; then
-      LC_ALL=C awk -v rm_pat="$_rm_pat" -v add_inc="$_add_inc" -v add_exc="$_add_exc" '
+      LC_ALL=C awk -v rm_pat="$_rm_pat" -v add_inc="$_add_inc" -v add_exc="$_add_exc" -v add_bin="$_add_bin" '
         /^[ \t]*#/ || /^[ \t]*$/ { next }
         {
           line = $0; sub(/#.*/, "", line)
@@ -1569,10 +1660,11 @@ cmd_capture_policy() {
           if (idx <= 1) next
           k = tolower(substr(line, 1, idx - 1)); gsub(/^[ \t]+|[ \t]+$/, "", k)
           v = substr(line, idx + 1); gsub(/^[ \t]+|[ \t]+$/, "", v)
-          if ((k == "include" || k == "exclude") && v != "") {
+          if ((k == "include" || k == "exclude" || k == "allow_binary_pattern") && v != "") {
             if (rm_pat != "" && v == rm_pat) next
             if (k == "include" && v == add_inc) seen_inc = 1
             if (k == "exclude" && v == add_exc) seen_exc = 1
+            if (k == "allow_binary_pattern" && v == add_bin) seen_bin = 1
             key = k "=" v
             if (!(key in emitted)) {
               emitted[key] = 1
@@ -1583,11 +1675,13 @@ cmd_capture_policy() {
         END {
           if (add_inc != "" && !seen_inc) print "include=" add_inc
           if (add_exc != "" && !seen_exc) print "exclude=" add_exc
+          if (add_bin != "" && !seen_bin) print "allow_binary_pattern=" add_bin
         }
       ' "$_policy"
     else
       [ -n "$_add_inc" ] && printf 'include=%s\n' "$_add_inc"
       [ -n "$_add_exc" ] && printf 'exclude=%s\n' "$_add_exc"
+      [ -n "$_add_bin" ] && printf 'allow_binary_pattern=%s\n' "$_add_bin"
     fi
   } > "$_stage"
   chmod 0644 "$_stage" 2>/dev/null || true
@@ -1781,6 +1875,42 @@ cmd_capture_index() {
   esac
 }
 
+# Parse non-secret fields from a bridge endpoint JSON file.
+# Prints: "<port>\t<pid>\t<process>\t<alive>\t<sub_app_ids_json>"
+parse_bridge_endpoint_meta() {
+  _ef="$1"
+  _fallback_proc="$2"
+  _port=$(LC_ALL=C awk 'match($0, /"port"[ \t]*:[ \t]*([0-9]+)/) { s=substr($0, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[ \t]/, "", s); print s; exit }' "$_ef")
+  _pid=$(LC_ALL=C awk 'match($0, /"pid"[ \t]*:[ \t]*([0-9]+)/) { s=substr($0, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[ \t]/, "", s); print s; exit }' "$_ef")
+  _proc=$(LC_ALL=C awk 'match($0, /"process"[ \t]*:[ \t]*"[^"\\]*"/) { s=substr($0, RSTART, RLENGTH); sub(/.*:[ \t]*"/, "", s); sub(/"$/, "", s); print s; exit }' "$_ef")
+  _sub_arr=$(LC_ALL=C awk '
+    { buf = buf " " $0 }
+    END {
+      if (match(buf, /"sub_app_ids"[ \t]*:[ \t]*\[[^]]*\]/)) {
+        s = substr(buf, RSTART, RLENGTH)
+        sub(/^"sub_app_ids"[ \t]*:[ \t]*/, "", s)
+        gsub(/[\r\n]/, "", s)
+        print s
+      } else {
+        print "[]"
+      }
+    }
+  ' "$_ef")
+  is_uint "$_port" || _port=0
+  is_uint "$_pid" || _pid=0
+  [ -n "$_proc" ] || _proc="$_fallback_proc"
+  [ -n "$_sub_arr" ] || _sub_arr="[]"
+  _alive="false"
+  if [ "$_port" -gt 0 ]; then
+    if [ "$_pid" -gt 0 ] && [ -d "$PROC_ROOT/$_pid" ]; then
+      _alive="true"
+    elif [ "$_pid" -eq 0 ]; then
+      _alive="true"
+    fi
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$_port" "$_pid" "$_proc" "$_alive" "$_sub_arr"
+}
+
 # ---------------- Subcommand: bridge-info [pkg] ----------------
 cmd_bridge_info() {
   _target_pkg="$1"
@@ -1804,41 +1934,89 @@ cmd_bridge_info() {
 '
     for _pkg in $_pkgs; do
       is_valid_package "$_pkg" || continue
-      _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures/.bridge_endpoint"
+      _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures"
       _int_dir=$(resolve_internal_capture_dir "$_pkg")
-      _int_ep="$_int_dir/.bridge_endpoint"
-      _ep_file=""
-      if [ -f "$_ext_ep" ] && [ ! -L "$_ext_ep" ]; then
-        _ep_file="$_ext_ep"
-      elif [ -f "$_int_ep" ] && [ ! -L "$_int_ep" ]; then
-        _ep_file="$_int_ep"
-      fi
 
       _has="false"
       _port="0"
       _pid="0"
       _alive="false"
-      if [ -n "$_ep_file" ]; then
-        _has="true"
-        _port=$(LC_ALL=C awk 'match($0, /"port"[ \t]*:[ \t]*([0-9]+)/) { s=substr($0, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[ \t]/, "", s); print s; exit }' "$_ep_file")
-        _pid=$(LC_ALL=C awk 'match($0, /"pid"[ \t]*:[ \t]*([0-9]+)/) { s=substr($0, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[ \t]/, "", s); print s; exit }' "$_ep_file")
-        is_uint "$_port" || _port=0
-        is_uint "$_pid" || _pid=0
-        if [ "$_port" -gt 0 ]; then
-          if [ "$_pid" -gt 0 ] && [ -d "$PROC_ROOT/$_pid" ]; then
-            _alive="true"
-          elif [ "$_pid" -eq 0 ]; then
-            _alive="true"
+      _ep_file=""
+      _primary_proc="$_pkg"
+      _primary_sub_apps="[]"
+      _proc_eps_json="["
+      _first_pe="1"
+      _seen_pe=""
+
+      # Collect per-process endpoints first from .bridge_endpoints/*.json, then legacy .bridge_endpoint
+      for _cdir in "$_ext_dir" "$_int_dir"; do
+        [ -d "$_cdir" ] && [ ! -L "$_cdir" ] || continue
+        _ep_dir="$_cdir/.bridge_endpoints"
+        if [ -d "$_ep_dir" ] && [ ! -L "$_ep_dir" ]; then
+          for _pef in "$_ep_dir"/*.json; do
+            [ -f "$_pef" ] && [ ! -L "$_pef" ] || continue
+            _meta=$(parse_bridge_endpoint_meta "$_pef" "$_pkg")
+            _p_port=$(printf '%s' "$_meta" | awk -F '\t' '{print $1}')
+            _p_pid=$(printf '%s' "$_meta" | awk -F '\t' '{print $2}')
+            _p_proc=$(printf '%s' "$_meta" | awk -F '\t' '{print $3}')
+            _p_alive=$(printf '%s' "$_meta" | awk -F '\t' '{print $4}')
+            _p_subs=$(printf '%s' "$_meta" | awk -F '\t' '{print $5}')
+            _dedup_k="|$_p_proc:$_p_port:$_p_pid|"
+            case "$_seen_pe" in
+              *"$_dedup_k"*) continue ;;
+            esac
+            _seen_pe="$_seen_pe$_dedup_k"
+            [ "$_first_pe" = "1" ] || _proc_eps_json="$_proc_eps_json,"
+            _first_pe="0"
+            _proc_eps_json="$_proc_eps_json{\"process\":$(json_str "$_p_proc"),\"port\":$_p_port,\"pid\":$_p_pid,\"alive\":$_p_alive,\"sub_app_ids\":$_p_subs,\"path\":$(json_str "$_pef")}"
+            if [ "$_has" = "false" ] || [ "$_p_proc" = "$_pkg" ] || { [ "$_alive" = "false" ] && [ "$_p_alive" = "true" ]; }; then
+              _has="true"
+              _port="$_p_port"
+              _pid="$_p_pid"
+              _alive="$_p_alive"
+              _ep_file="$_pef"
+              _primary_proc="$_p_proc"
+              _primary_sub_apps="$_p_subs"
+            fi
+          done
+        fi
+        _leg_ep="$_cdir/.bridge_endpoint"
+        if [ -f "$_leg_ep" ] && [ ! -L "$_leg_ep" ]; then
+          _meta=$(parse_bridge_endpoint_meta "$_leg_ep" "$_pkg")
+          _p_port=$(printf '%s' "$_meta" | awk -F '\t' '{print $1}')
+          _p_pid=$(printf '%s' "$_meta" | awk -F '\t' '{print $2}')
+          _p_proc=$(printf '%s' "$_meta" | awk -F '\t' '{print $3}')
+          _p_alive=$(printf '%s' "$_meta" | awk -F '\t' '{print $4}')
+          _p_subs=$(printf '%s' "$_meta" | awk -F '\t' '{print $5}')
+          _dedup_k="|$_p_proc:$_p_port:$_p_pid|"
+          case "$_seen_pe" in
+            *"$_dedup_k"*) ;;
+            *)
+              _seen_pe="$_seen_pe$_dedup_k"
+              [ "$_first_pe" = "1" ] || _proc_eps_json="$_proc_eps_json,"
+              _first_pe="0"
+              _proc_eps_json="$_proc_eps_json{\"process\":$(json_str "$_p_proc"),\"port\":$_p_port,\"pid\":$_p_pid,\"alive\":$_p_alive,\"sub_app_ids\":$_p_subs,\"path\":$(json_str "$_leg_ep")}"
+              ;;
+          esac
+          if [ "$_has" = "false" ] || { [ "$_alive" = "false" ] && [ "$_p_alive" = "true" ]; }; then
+            _has="true"
+            _port="$_p_port"
+            _pid="$_p_pid"
+            _alive="$_p_alive"
+            _ep_file="$_leg_ep"
+            _primary_proc="$_p_proc"
+            _primary_sub_apps="$_p_subs"
           fi
         fi
-      fi
+      done
+      _proc_eps_json="$_proc_eps_json]"
 
       _cap_dir_mode=$(read_settled_raw_mode "$(resolve_pkg_capture_dir "$_pkg")/settled_endpoints.txt")
       _cap_ext=$(raw_mode_to_external "$_cap_dir_mode")
 
       [ "$_first" = "1" ] || _arr="$_arr,"
       _first="0"
-      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"has_endpoint\":$_has,\"port\":$_port,\"pid\":$_pid,\"alive\":$_alive,\"capture_mode\":$(json_str "$_cap_ext"),\"path\":$(json_str "$_ep_file")}"
+      _arr="$_arr{\"package\":$(json_str "$_pkg"),\"process\":$(json_str "$_primary_proc"),\"has_endpoint\":$_has,\"port\":$_port,\"pid\":$_pid,\"alive\":$_alive,\"sub_app_ids\":$_primary_sub_apps,\"processes\":$_proc_eps_json,\"capture_mode\":$(json_str "$_cap_ext"),\"path\":$(json_str "$_ep_file")}"
     done
     IFS="$_old_ifs"
   fi
@@ -2050,11 +2228,17 @@ cmd_stop_headless() {
   command -v am >/dev/null 2>&1 || emit_error "am command unavailable"
   am force-stop "$_pkg" >/dev/null 2>&1 || emit_error "am force-stop failed"
 
-  _ext_ep="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures/.bridge_endpoint"
+  _ext_dir="$SDCARD_ROOT/Android/data/$_pkg/files/aha_captures"
   _int_dir=$(resolve_internal_capture_dir "$_pkg")
-  _int_ep="$_int_dir/.bridge_endpoint"
-  [ -f "$_ext_ep" ] && [ ! -L "$_ext_ep" ] && rm -f -- "$_ext_ep" 2>/dev/null || true
-  [ -f "$_int_ep" ] && [ ! -L "$_int_ep" ] && rm -f -- "$_int_ep" 2>/dev/null || true
+  for _cdir in "$_ext_dir" "$_int_dir"; do
+    _ep="$_cdir/.bridge_endpoint"
+    [ -f "$_ep" ] && [ ! -L "$_ep" ] && rm -f -- "$_ep" 2>/dev/null || true
+    if [ -d "$_cdir/.bridge_endpoints" ] && [ ! -L "$_cdir/.bridge_endpoints" ]; then
+      for _pef in "$_cdir/.bridge_endpoints"/*.json; do
+        [ -f "$_pef" ] && [ ! -L "$_pef" ] && rm -f -- "$_pef" 2>/dev/null || true
+      done
+    fi
+  done
 
   emit_b64 "{\"ok\":true,\"package\":$(json_str "$_pkg"),\"stopped\":true}"
 }
@@ -2155,8 +2339,8 @@ case "$CMD" in
     cmd_capture_mode "$2" "${3:-get}"
     ;;
   capture-policy)
-    [ "$#" -ge 2 ] && [ "$#" -le 5 ] || emit_error "Usage: webui.sh capture-policy <pkg> <show|set|include|exclude|remove-rule|clear-rules> [args...]"
-    cmd_capture_policy "$2" "${3:-show}" "${4:-}" "${5:-}"
+    [ "$#" -ge 2 ] && [ "$#" -le 6 ] || emit_error "Usage: webui.sh capture-policy <pkg> <show|set|include|exclude|allow-binary|remove-rule|clear-rules> [args...]"
+    cmd_capture_policy "$2" "${3:-show}" "${4:-}" "${5:-}" "${6:-}"
     ;;
   capture-index)
     [ "$#" -ge 2 ] && [ "$#" -le 4 ] || emit_error "Usage: webui.sh capture-index <pkg> <list|reset|lock> [endpoint_key]"

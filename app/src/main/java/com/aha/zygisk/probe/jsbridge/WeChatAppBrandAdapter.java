@@ -546,6 +546,9 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
         if (findInterceptorSlot(obj) != null) {
             return true;
         }
+        if (AppBrandJsRuntimeObserver.isRenderingLayerObject(obj)) {
+            return false;
+        }
         Class<?> cls = obj.getClass();
         return AppRuntimeContext.findMethodOrNull(cls, "getAppId") != null
                 && AppBrandJsRuntimeObserver.hasJsRuntimeGetter(cls);
@@ -601,8 +604,9 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
         if (findInterceptorSlot(candidate) != null) {
             return true;
         }
-        // Structural V8 JsRuntime component match: getAppId() + getJsRuntime()
-        if (AppRuntimeContext.findMethodOrNull(cls, "getAppId") != null
+        // Structural V8 JsRuntime component match: getAppId() + getJsRuntime() (logic layer only)
+        if (!AppBrandJsRuntimeObserver.isRenderingLayerObject(candidate)
+                && AppRuntimeContext.findMethodOrNull(cls, "getAppId") != null
                 && AppBrandJsRuntimeObserver.hasJsRuntimeGetter(cls)) {
             return true;
         }
@@ -814,7 +818,8 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
             Object[] args,
             EventReporter reporter
     ) {
-        if (component != null && reporter != null) {
+        if (component != null && reporter != null
+                && !AppBrandJsRuntimeObserver.isRenderingLayerObject(component)) {
             try {
                 ensureJsRuntimeAttached(component, fallbackIdentity, reporter);
             } catch (Throwable ignored) {
@@ -1043,7 +1048,8 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
             SubAppIdentity fallbackIdentity,
             EventReporter reporter
     ) {
-        if (component == null || reporter == null) {
+        if (component == null || reporter == null
+                || AppBrandJsRuntimeObserver.isRenderingLayerObject(component)) {
             return false;
         }
         return jsRuntimeObserver.ensureAttached(

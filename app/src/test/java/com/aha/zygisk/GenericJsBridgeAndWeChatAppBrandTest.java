@@ -1,5 +1,6 @@
 package com.aha.zygisk;
 
+import android.util.SparseArray;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 
@@ -11,6 +12,7 @@ import com.aha.zygisk.capture.CaptureRecordProcessor;
 import com.aha.zygisk.capture.CaptureSink;
 import com.aha.zygisk.capture.PreciseRedundancySampler;
 import com.aha.zygisk.capture.TrafficNoiseFilter;
+import com.aha.zygisk.page.FakeAppBrandPageDoubles;
 import com.aha.zygisk.probe.GenericJsBridgeProbe;
 import com.aha.zygisk.probe.NetworkProbe;
 import com.aha.zygisk.probe.jsbridge.AppBrandJsRuntimeObserver;
@@ -304,7 +306,7 @@ public class GenericJsBridgeAndWeChatAppBrandTest {
     public static final class ObfRuntimeContainerHost {
         private final ObfInitConfig initConfig;
 
-        ObfRuntimeContainerHost(String appId, String brandName) {
+        public ObfRuntimeContainerHost(String appId, String brandName) {
             this.initConfig = new ObfInitConfig(appId, brandName);
         }
 
@@ -628,7 +630,7 @@ public class GenericJsBridgeAndWeChatAppBrandTest {
 
     // ---- WeChat 8.0.79 V8 JsRuntime (addJavascriptInterface + evaluateJavascript) doubles ----
 
-    public static final class FakeJsRuntime implements ObfJsRuntimeB0 {
+    public static class FakeJsRuntime implements ObfJsRuntimeB0 {
         private final Map<String, Object> interfaces = new LinkedHashMap<>();
         private final AtomicInteger addInterfaceCalls = new AtomicInteger(0);
         private final AtomicInteger evaluateCalls = new AtomicInteger(0);
@@ -679,9 +681,9 @@ public class GenericJsBridgeAndWeChatAppBrandTest {
         private volatile String appId;
         private final ObfRuntimeContainerHost runtime;
         private ObfInterceptorK interceptor;
-        private volatile FakeJsRuntime jsRuntime;
+        private volatile Object jsRuntime;
 
-        FakeAppBrandService(String appId, String brandName, FakeJsRuntime jsRuntime) {
+        FakeAppBrandService(String appId, String brandName, Object jsRuntime) {
             this.appId = appId;
             this.runtime = new ObfRuntimeContainerHost(appId, brandName);
             this.jsRuntime = jsRuntime;
@@ -703,11 +705,11 @@ public class GenericJsBridgeAndWeChatAppBrandTest {
             this.interceptor = interceptor;
         }
 
-        public FakeJsRuntime getJsRuntime() {
+        public Object getJsRuntime() {
             return jsRuntime;
         }
 
-        public void setJsRuntime(FakeJsRuntime jsRuntime) {
+        public void setJsRuntime(Object jsRuntime) {
             this.jsRuntime = jsRuntime;
         }
 
@@ -985,6 +987,346 @@ public class GenericJsBridgeAndWeChatAppBrandTest {
         assertEquals(1, captured.size());
         assertEquals("wx8079late00000001", captured.get(0).subAppId);
         assertEquals("LateV8Mini", captured.get(0).subAppName);
+    }
+
+    /**
+     * In-memory {@link SparseArray} subclass functional under JVM unit tests where
+     * {@code android.jar} stubs return default values.
+     */
+    public static final class TestSparseArray<E> extends SparseArray<E> {
+        private final List<Integer> keys = new ArrayList<>();
+        private final List<E> values = new ArrayList<>();
+
+        @Override
+        public void put(int key, E value) {
+            int idx = keys.indexOf(key);
+            if (idx >= 0) {
+                values.set(idx, value);
+            } else {
+                keys.add(key);
+                values.add(value);
+            }
+        }
+
+        @Override
+        public int size() {
+            return values.size();
+        }
+
+        @Override
+        public int keyAt(int index) {
+            return keys.get(index);
+        }
+
+        @Override
+        public E valueAt(int index) {
+            return values.get(index);
+        }
+    }
+
+    /**
+     * Mirrors WeChat 8.0.79 {@code com.tencent.mm.plugin.appbrand.jsruntime.o} holding live V8
+     * sub-contexts inside {@code android.util.SparseArray c}.
+     */
+    public static final class FakeSubContextManagerO {
+        private final SparseArray<Object> c = new TestSparseArray<>();
+
+        void putContext(int id, Object ctx) {
+            c.put(id, ctx);
+        }
+    }
+
+    /**
+     * Mirrors WeChat 8.0.79 {@code jsruntime.b} base class owning sub-context manager {@code h}.
+     */
+    public static class FakeBaseJsRuntimeB extends FakeJsRuntime {
+        private final FakeSubContextManagerO h = new FakeSubContextManagerO();
+
+        FakeBaseJsRuntimeB(String evalReturnValue, boolean destroyed) {
+            super(evalReturnValue, destroyed);
+        }
+
+        void addSubContext(int id, Object ctx) {
+            h.putContext(id, ctx);
+        }
+    }
+
+    /**
+     * Mirrors WeChat 8.0.79 {@code jsruntime.n0} main V8 runtime subclassing {@code jsruntime.b}.
+     */
+    public static final class FakeMainJsRuntime extends FakeBaseJsRuntimeB {
+        FakeMainJsRuntime(String evalReturnValue, boolean destroyed) {
+            super(evalReturnValue, destroyed);
+        }
+    }
+
+    /**
+     * Fallback runtime without a direct container field, exposing only a read-only
+     * {@code (boolean) -> List} sub-context getter (like {@code jsruntime.b.v0(boolean)}).
+     */
+    public static final class FakeMethodFallbackJsRuntime extends FakeJsRuntime {
+        private final Object[] backing;
+
+        FakeMethodFallbackJsRuntime(String evalReturnValue, Object... contexts) {
+            super(evalReturnValue, false);
+            this.backing = contexts;
+        }
+
+        public List<Object> v0(boolean includeMain) {
+            List<Object> out = new ArrayList<>();
+            if (includeMain) {
+                out.add(this);
+            }
+            if (backing != null) {
+                for (Object obj : backing) {
+                    out.add(obj);
+                }
+            }
+            return out;
+        }
+    }
+
+    @Test
+    public void discoversAndAttachesMultiV8SubContextsIncludingDynamicSubPackageAndStaysIdempotent() throws Exception {
+        List<CaptureRecord> captured = new CopyOnWriteArrayList<>();
+        CaptureSink memSink = new CaptureSink() {
+            @Override
+            public boolean offer(CaptureRecord record) {
+                captured.add(record);
+                return true;
+            }
+
+            @Override
+            public void flush(long timeoutMs) {}
+
+            @Override
+            public void close() {}
+        };
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(),
+                new PreciseRedundancySampler(),
+                null,
+                CaptureRecordProcessor.PASSTHROUGH,
+                memSink
+        );
+
+        WeChatAppBrandAdapter adapter = new WeChatAppBrandAdapter(true);
+        GenericJsBridgeProbe probe = new GenericJsBridgeProbe(Collections.singletonList(adapter));
+
+        FakeMainJsRuntime mainRt = new FakeMainJsRuntime("\"installed:native\"", false);
+        FakeJsRuntime sub1 = new FakeJsRuntime("\"installed:wx\"", false);
+        FakeJsRuntime destroyedSub = new FakeJsRuntime("\"installed:wx\"", true);
+        mainRt.addSubContext(1, mainRt);       // self-reference must be deduplicated
+        mainRt.addSubContext(2, sub1);         // active business sub-context
+        mainRt.addSubContext(3, destroyedSub); // destroyed sub-context must be skipped
+
+        List<Object> discovered = AppBrandJsRuntimeObserver.discoverAllJsContexts(mainRt);
+        assertEquals(2, discovered.size());
+        assertTrue(discovered.contains(mainRt));
+        assertTrue(discovered.contains(sub1));
+        assertFalse(discovered.contains(destroyedSub));
+
+        FakeAppBrandService service = new FakeAppBrandService(
+                "wx53552447d55d6a2d", "BikeMini8079", mainRt);
+        probe.addRootProvider(ctx -> Collections.singletonList(
+                new ObjectGraphScanner.NamedRoot("v8-multi", service)));
+
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.tencent.mm:appbrand0", "com.tencent.mm");
+        NetworkProbe.AttachResult res1 = probe.scanAndAttach(ctx, pipeline, new HostClientRegistry());
+        assertEquals(1, res1.discoveredClients);
+        assertEquals(1, res1.newlyAttachedClients);
+        assertEquals(1, mainRt.getAddInterfaceCalls());
+        assertEquals(1, mainRt.getEvaluateCalls());
+        assertEquals(1, sub1.getAddInterfaceCalls());
+        assertEquals(1, sub1.getEvaluateCalls());
+        assertEquals(0, destroyedSub.getAddInterfaceCalls());
+        assertEquals(0, destroyedSub.getEvaluateCalls());
+        assertEquals(2, adapter.getJsRuntimeAttachedCount());
+        assertTrue(probe.getLastScanSummary().contains("jsRuntimeAttached=2/jsCaptured=0"));
+
+        // Immediate rescan with unchanged contexts must remain strictly idempotent
+        NetworkProbe.AttachResult res2 = probe.scanAndAttach(ctx, pipeline, new HostClientRegistry());
+        assertEquals(0, res2.newlyAttachedClients);
+        assertEquals(1, mainRt.getAddInterfaceCalls());
+        assertEquals(1, sub1.getAddInterfaceCalls());
+
+        // Dynamically add a second sub-package V8 context after main context is already installed
+        FakeJsRuntime sub2 = new FakeJsRuntime("\"installed:wx\"", false);
+        mainRt.addSubContext(4, sub2);
+
+        // preInvoke must NOT short-circuit because mainRt is already installed; it attaches sub2 immediately
+        ObfProceedCbJ noopProceed = new ObfProceedCbJ() {
+            @Override
+            public void a() {}
+
+            @Override
+            public void b(String err) {}
+        };
+        assertFalse(service.invokeJsApi(
+                new ObfJsApiL0("getSystemInfo"), "{}", 31, "{\"errMsg\":\"getSystemInfo:ok\"}", noopProceed));
+        assertEquals("sub2 must be attached immediately on preInvoke", 1, sub2.getAddInterfaceCalls());
+        assertEquals(1, sub2.getEvaluateCalls());
+        assertEquals(1, mainRt.getAddInterfaceCalls());
+        assertEquals(1, sub1.getAddInterfaceCalls());
+        assertEquals(3, adapter.getJsRuntimeAttachedCount());
+
+        // Dynamically add a third sub-context and verify rescan attaches it immediately as well
+        FakeJsRuntime sub3 = new FakeJsRuntime("\"installed:wx\"", false);
+        mainRt.addSubContext(5, sub3);
+        NetworkProbe.AttachResult res3 = probe.scanAndAttach(ctx, pipeline, new HostClientRegistry());
+        assertEquals(1, res3.newlyAttachedClients);
+        assertEquals(1, sub3.getAddInterfaceCalls());
+        assertEquals(1, sub3.getEvaluateCalls());
+        assertEquals(4, adapter.getJsRuntimeAttachedCount());
+
+        // Further rescan and preInvoke remain strictly idempotent across all 4 contexts
+        assertEquals(0, probe.scanAndAttach(ctx, pipeline, new HostClientRegistry()).newlyAttachedClients);
+        service.invokeJsApi(new ObfJsApiL0("getNetworkType"), "{}", 32, "{}", noopProceed);
+        assertEquals(1, mainRt.getAddInterfaceCalls());
+        assertEquals(1, sub1.getAddInterfaceCalls());
+        assertEquals(1, sub2.getAddInterfaceCalls());
+        assertEquals(1, sub3.getAddInterfaceCalls());
+
+        // Cross-context deduplication: mainRt (native.RequestTask) + sub2 (wx.request) for same request -> 1 capture
+        Object mainBridge = mainRt.getRegisteredInterface(AppBrandJsRuntimeObserver.JS_BRIDGE_NAME);
+        Object sub2Bridge = sub2.getRegisteredInterface(AppBrandJsRuntimeObserver.JS_BRIDGE_NAME);
+        assertNotNull(mainBridge);
+        assertNotNull(sub2Bridge);
+        Method onExchange = mainBridge.getClass().getMethod("onExchange", String.class);
+
+        String sharedUrl = "https://api.bike.test/v1/nearby";
+        onExchange.invoke(mainBridge, new JSONObject()
+                .put("source", "native.RequestTask")
+                .put("url", sharedUrl)
+                .put("method", "POST")
+                .put("statusCode", 200)
+                .put("responseBody", "{\"bikes\":4}")
+                .toString());
+        onExchange.invoke(sub2Bridge, new JSONObject()
+                .put("source", "wx.request")
+                .put("url", sharedUrl)
+                .put("method", "POST")
+                .put("statusCode", 200)
+                .put("responseBody", "{\"bikes\":4}")
+                .toString());
+        assertEquals("Cross-context native + wx pair for same request must emit only once", 1, captured.size());
+        assertEquals("wx53552447d55d6a2d", captured.get(0).subAppId);
+
+        // A distinct request on sub2 emits normally
+        onExchange.invoke(sub2Bridge, new JSONObject()
+                .put("source", "wx.request")
+                .put("url", "https://api.bike.test/v1/unlock")
+                .put("method", "POST")
+                .put("statusCode", 200)
+                .put("responseBody", "{\"unlocked\":true}")
+                .toString());
+        assertEquals(2, captured.size());
+
+        // Verify read-only (boolean) -> List fallback discovery when no container field exists
+        FakeJsRuntime fallbackSub = new FakeJsRuntime("\"installed:wx\"", false);
+        FakeMethodFallbackJsRuntime fallbackMain = new FakeMethodFallbackJsRuntime("\"installed:native\"", fallbackSub);
+        List<Object> fallbackDiscovered = AppBrandJsRuntimeObserver.discoverAllJsContexts(fallbackMain);
+        assertEquals(2, fallbackDiscovered.size());
+        assertTrue(fallbackDiscovered.contains(fallbackMain));
+        assertTrue(fallbackDiscovered.contains(fallbackSub));
+    }
+
+    @Test
+    public void skipsRenderingLayerPageComponentsAndMarksNoBridgeRuntimeTerminal() throws Exception {
+        List<CaptureRecord> captured = new CopyOnWriteArrayList<>();
+        CaptureSink memSink = new CaptureSink() {
+            @Override
+            public boolean offer(CaptureRecord record) {
+                captured.add(record);
+                return true;
+            }
+
+            @Override
+            public void flush(long timeoutMs) {}
+
+            @Override
+            public void close() {}
+        };
+        CapturePipeline pipeline = new CapturePipeline(
+                new TrafficNoiseFilter(),
+                new PreciseRedundancySampler(),
+                null,
+                CaptureRecordProcessor.PASSTHROUGH,
+                memSink
+        );
+
+        WeChatAppBrandAdapter adapter = new WeChatAppBrandAdapter(true);
+        GenericJsBridgeProbe probe = new GenericJsBridgeProbe(Collections.singletonList(adapter));
+
+        // 1. Rendering-layer .page. component (mirrors page.n7): keeps Interceptor proxy, skips V8 completely
+        FakeJsRuntime pageInnerRt = new FakeJsRuntime("\"installed:wx\"", false);
+        FakeAppBrandPageDoubles.FakePageComponentN7 pageComp = new FakeAppBrandPageDoubles.FakePageComponentN7(
+                "wx53552447d55d6a2d",
+                new ObfRuntimeContainerHost("wx53552447d55d6a2d", "PageRenderMini"),
+                pageInnerRt
+        );
+
+        // 2. Logic component backed by a .page. WebView runtime (mirrors page.ed): skips V8 completely
+        FakeAppBrandPageDoubles.FakePageWebViewRuntimeEd edRuntime =
+                new FakeAppBrandPageDoubles.FakePageWebViewRuntimeEd();
+        FakeAppBrandService edService = new FakeAppBrandService(
+                "wx53552447d55d6a2d", "EdHostMini", edRuntime);
+
+        // 3. Non-.page. runtime whose evaluateJavascript returns "no-bridge": tries once and becomes terminal
+        FakeJsRuntime noBridgeRt = new FakeJsRuntime("\"no-bridge\"", false);
+        FakeAppBrandService noBridgeService = new FakeAppBrandService(
+                "wx53552447d55d6a2d", "NoBridgeMini", noBridgeRt);
+
+        List<Object> holder = new ArrayList<>();
+        holder.add(pageComp);
+        holder.add(edService);
+        holder.add(noBridgeService);
+        probe.addRootProvider(ctx -> Collections.singletonList(
+                new ObjectGraphScanner.NamedRoot("v8-rendering-and-nobridge", holder)));
+
+        AppRuntimeContext ctx = new AppRuntimeContext(
+                null, getClass().getClassLoader(), "com.tencent.mm:appbrand0", "com.tencent.mm");
+        NetworkProbe.AttachResult res1 = probe.scanAndAttach(ctx, pipeline, new HostClientRegistry());
+        assertEquals(3, res1.discoveredClients);
+        assertEquals(3, res1.newlyAttachedClients);
+
+        // .page. component still has its 4-method Interceptor proxy attached, but 0 V8 injection calls
+        assertNotNull("Rendering-layer page component must retain Interceptor proxy", pageComp.getInterceptor());
+        assertEquals(0, pageInnerRt.getAddInterfaceCalls());
+        assertEquals(0, pageInnerRt.getEvaluateCalls());
+
+        // .page. runtime (ed) must receive 0 V8 injection calls
+        assertEquals(0, edRuntime.getAddInterfaceCalls());
+        assertEquals(0, edRuntime.getEvaluateCalls());
+
+        // "no-bridge" runtime attempted exactly once, then marked terminal and excluded from attached count
+        assertEquals(1, noBridgeRt.getAddInterfaceCalls());
+        assertEquals(1, noBridgeRt.getEvaluateCalls());
+        assertEquals(0, adapter.getJsRuntimeAttachedCount());
+
+        // Repeated rescans and preInvoke calls must NEVER retry no-bridge or inject into .page. targets
+        assertEquals(0, probe.scanAndAttach(ctx, pipeline, new HostClientRegistry()).newlyAttachedClients);
+        assertEquals(0, probe.scanAndAttach(ctx, pipeline, new HostClientRegistry()).newlyAttachedClients);
+
+        ObfProceedCbJ noopProceed = new ObfProceedCbJ() {
+            @Override
+            public void a() {}
+
+            @Override
+            public void b(String err) {}
+        };
+        assertFalse(pageComp.invokeJsApi(new ObfJsApiL0("getSystemInfo"), "{}", 41, "{}", noopProceed));
+        assertFalse(edService.invokeJsApi(new ObfJsApiL0("getSystemInfo"), "{}", 42, "{}", noopProceed));
+        assertFalse(noBridgeService.invokeJsApi(new ObfJsApiL0("getSystemInfo"), "{}", 43, "{}", noopProceed));
+
+        assertEquals(0, pageInnerRt.getAddInterfaceCalls());
+        assertEquals(0, pageInnerRt.getEvaluateCalls());
+        assertEquals(0, edRuntime.getAddInterfaceCalls());
+        assertEquals(0, edRuntime.getEvaluateCalls());
+        assertEquals("no-bridge runtime must stay terminal after 1 attempt", 1, noBridgeRt.getAddInterfaceCalls());
+        assertEquals("no-bridge runtime must never re-evaluate", 1, noBridgeRt.getEvaluateCalls());
+        assertEquals(0, adapter.getJsRuntimeAttachedCount());
     }
 
     private static String readFileUtf8(File file) throws Exception {

@@ -111,9 +111,8 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
 
         List<ObjectGraphScanner.NamedRoot> roots = new ArrayList<>();
         Set<Object> seenRoots = Collections.newSetFromMap(new IdentityHashMap<>());
-        if (context.getApplication() != null && seenRoots.add(context.getApplication())) {
-            roots.add(new ObjectGraphScanner.NamedRoot("app", context.getApplication()));
-        }
+        // Adapter-supplied high-priority roots go FIRST so BFS visits MiniApp runtimes/components
+        // before spending the node budget on Application/Activity generic object graphs!
         for (JsBridgeAdapter adapter : activeAdapters) {
             try {
                 List<ObjectGraphScanner.NamedRoot> extra = adapter.collectExtraRoots(context);
@@ -126,6 +125,9 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
                 }
             } catch (Throwable ignored) {
             }
+        }
+        if (context.getApplication() != null && seenRoots.add(context.getApplication())) {
+            roots.add(new ObjectGraphScanner.NamedRoot("app", context.getApplication()));
         }
         for (ObjectGraphScanner.RootProvider provider : rootProviders) {
             try {
@@ -158,6 +160,7 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
                 budget
         );
 
+        StringBuilder matchedTypes = new StringBuilder();
         int matchedCount = 0;
         int newlyAttached = 0;
         Set<Object> seenMatches = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -166,6 +169,10 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
                 continue;
             }
             matchedCount++;
+            if (matchedTypes.length() < 160) {
+                if (matchedTypes.length() > 0) matchedTypes.append(',');
+                matchedTypes.append(match.value.getClass().getSimpleName());
+            }
             if (attachTargetWithAdapters(match.value, activeAdapters, context, pipeline)) {
                 newlyAttached++;
             }
@@ -175,7 +182,9 @@ public final class GenericJsBridgeProbe implements NetworkProbe {
                 + "/roots=" + roots.size()
                 + "/visited=" + scan.visitedNodes
                 + "/matched=" + matchedCount
-                + "/attached=" + newlyAttached;
+                + "/attached=" + newlyAttached
+                + "/totalAttached=" + attachedTargets.size()
+                + (matchedTypes.length() > 0 ? "/types=[" + matchedTypes + "]" : "");
         return new AttachResult(matchedCount, newlyAttached, lastScanSummary);
     }
 

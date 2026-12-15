@@ -276,6 +276,25 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
                     if (val != null && seen.add(val)) {
                         roots.add(new ObjectGraphScanner.NamedRoot(
                                 "appbrand:" + cls.getSimpleName() + "." + f.getName(), val));
+                        // If this static Map/Collection holds AppBrandRuntime instances (e.g. l.a / g2.b),
+                        // promote their direct AppBrandService/Component children right to the front!
+                        if (val instanceof Map) {
+                            List<Object> vals;
+                            synchronized (val) {
+                                vals = new ArrayList<>(((Map<?, ?>) val).values());
+                            }
+                            int checked = 0;
+                            for (Object rt : vals) {
+                                if (++checked > 32) break;
+                                if (rt != null && looksLikeAppBrandRuntimeOrComponent(rt)) {
+                                    if (seen.add(rt)) {
+                                        roots.add(0, new ObjectGraphScanner.NamedRoot(
+                                                "appbrand:static-rt:" + rt.getClass().getSimpleName(), rt));
+                                    }
+                                    extractDirectComponentChildren(rt, roots, seen);
+                                }
+                            }
+                        }
                     }
                 }
             } catch (Throwable ignored) {
@@ -413,6 +432,52 @@ public final class WeChatAppBrandAdapter implements JsBridgeAdapter {
             if (rt != null && seen.add(rt)) {
                 roots.add(new ObjectGraphScanner.NamedRoot(
                         "appbrand:runtime:" + rt.getClass().getSimpleName(), rt));
+                // Promote direct AppBrandComponent / AppBrandService children of AppBrandRuntime
+                // to depth-0 roots (e.g. AppBrandRuntime.q -> AppBrandService z9 extending jsapi/m)
+                // so they are always attached even under tight BFS node budgets.
+                extractDirectComponentChildren(rt, roots, seen);
+            }
+        }
+    }
+
+    private static void extractDirectComponentChildren(
+            Object runtime,
+            List<ObjectGraphScanner.NamedRoot> roots,
+            Set<Object> seen
+    ) {
+        if (runtime == null) {
+            return;
+        }
+        for (Field f : collectInstanceFields(runtime.getClass())) {
+            try {
+                if (f.getType().isPrimitive() || isFrameworkClass(f.getType().getName())) {
+                    continue;
+                }
+                f.setAccessible(true);
+                Object val = f.get(runtime);
+                if (val == null || val == runtime) {
+                    continue;
+                }
+                if (findInterceptorSlot(val) != null) {
+                    if (seen.add(val)) {
+                        roots.add(0, new ObjectGraphScanner.NamedRoot(
+                                "appbrand:component:" + val.getClass().getSimpleName(), val));
+                    }
+                } else if (val instanceof Collection) {
+                    List<Object> snap;
+                    synchronized (val) {
+                        snap = new ArrayList<>((Collection<?>) val);
+                    }
+                    int checked = 0;
+                    for (Object item : snap) {
+                        if (++checked > 32) break;
+                        if (item != null && findInterceptorSlot(item) != null && seen.add(item)) {
+                            roots.add(0, new ObjectGraphScanner.NamedRoot(
+                                    "appbrand:component:" + item.getClass().getSimpleName(), item));
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
             }
         }
     }

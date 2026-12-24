@@ -2,7 +2,9 @@
 import { ref } from 'vue'
 import { detectBridge } from './bridge.js'
 import Console from './Console.vue'
+import { provideAppearance } from './useAppearance.js'
 
+provideAppearance()
 const bridge = detectBridge()
 const demo = ref(false)
 </script>

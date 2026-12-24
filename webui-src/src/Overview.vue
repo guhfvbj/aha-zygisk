@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { useSession, onPage } from './session.js'
 import { size } from './model.js'
 import Icon from './Icon.vue'
+import Ribbon from './Ribbon.vue'
 import AppIcon from './AppIcon.vue'
 import Skeleton from './Skeleton.vue'
 
@@ -59,11 +60,24 @@ function restart(pkg) {
 </script>
 <template>
   <div class="card overview">
-    <Skeleton v-if="loading" :count="1" kind="state" />
-    <div v-else class="row state reveal">
-      <h2 class="badge" :class="state.tone"><i class="dot"></i>{{ state.text }}</h2>
-      <span class="version">{{ mod?.version || 'v0.2.0' }}{{ mod?.version_code ? ' (' + mod.version_code + ')' : '' }}</span>
-      <span class="grow runtime">{{ zyg?.implementation || 'Zygisk' }} {{ zyg?.version }}</span>
+    <div class="runtime-cover">
+      <Ribbon />
+      <div class="row wordmark">
+        <svg width="31" height="29" viewBox="0 0 34 31" aria-hidden="true">
+          <path d="M1 27 13 4q4-7 8 0l12 23q1 2-2 2h-5q-2 0-3-2L17 15l-6 12q-1 2-3 2H3q-3 0-2-2Z" fill="currentColor"/>
+          <path d="m13 4 4 11-6 12q-1 2-3 2H3q-3 0-2-2Z" fill="#69bcff"/>
+          <circle cx="17" cy="26" r="3" fill="currentColor"/>
+        </svg>
+        AHA Runtime
+      </div>
+      <Skeleton v-if="loading" :count="1" kind="state" />
+      <div v-else class="state reveal">
+        <div class="row">
+          <h2 class="badge" :class="state.tone"><i class="dot"></i>{{ state.text }}</h2>
+          <span class="version">{{ mod?.version || 'v0.2.0' }}{{ mod?.version_code ? ' (' + mod.version_code + ')' : '' }}</span>
+        </div>
+        <div class="runtime">{{ zyg?.implementation || 'Zygisk' }} {{ zyg?.version }}</div>
+      </div>
     </div>
     <div class="metrics">
       <div v-for="(metric, i) in metrics" :key="metric.name" class="tile" :class="metric.tone">
@@ -104,6 +118,9 @@ function restart(pkg) {
         </button>
       </div>
     </template>
-    <div v-else class="empty">暂无数据</div>
+    <div v-else class="empty">
+      <Icon name="layers" :size="28" />
+      {{ connected ? '暂无进程' : '连接 WebUI 或加载演示数据以查看进程' }}
+    </div>
   </div>
 </template>

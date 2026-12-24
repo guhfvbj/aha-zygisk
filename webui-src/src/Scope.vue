@@ -11,6 +11,7 @@ import Skeleton from './Skeleton.vue'
 
 const { run, connected, bridge, metadata, label, resolve, action, pending, notify, status } = useSession()
 const props = defineProps({ pane: Number })
+const emit = defineEmits(['scopeCount'])
 const pane = toRef(props, 'pane')
 const filter = ref('user')
 const kind = computed(() => filter.value === 'all' ? 'all' : 'user')
@@ -45,6 +46,7 @@ async function reloadScope() {
   await scope.load()
   if (!scope.error && scope.data) {
     text.value = saved.value = scope.data.raw || ''
+    if (!problem.value) emit('scopeCount', validation.value.entries.length)
     resolve([...selected.value, ...children.value])
   }
 }
@@ -87,6 +89,7 @@ function save() {
     await run('scope-set', encode(text.value))
     saved.value = text.value
     scope.data = { raw: text.value, valid: true }
+    emit('scopeCount', validation.value.entries.length)
     notify('已保存')
   })
 }

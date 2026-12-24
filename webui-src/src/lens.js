@@ -8,7 +8,8 @@ export function refractionMap(width, height) {
   if (!ctx) return ''
   const map = ctx.createImageData(width, height)
   const r = height / 2
-  const straight = width / 2 - r
+  const straight = Math.max(0, width / 2 - r)
+  const zoom = Math.min(.83, 70 / width)
   for (let y = 0; y < height; y++) {
     const dy = y + .5 - r
     for (let x = 0; x < width; x++) {
@@ -19,8 +20,8 @@ export function refractionMap(width, height) {
       const bend = Math.sin(edge * Math.PI * .83) ** 2
       const offset = 4 * (y * width + x)
       // At scale=20 the center magnifies by ~1.07 and the shoulders by ~1.24.
-      map.data[offset] = 127.5 - .83 * dx - 65 * bend * nx / r
-      map.data[offset + 1] = 127.5 - .83 * dy - 65 * bend * dy / r
+      map.data[offset] = 127.5 - zoom * dx - 65 * bend * nx / r
+      map.data[offset + 1] = 127.5 - zoom * dy - 65 * bend * dy / r
       map.data[offset + 3] = 255
     }
   }

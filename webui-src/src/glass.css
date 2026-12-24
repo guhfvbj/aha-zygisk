@@ -1,38 +1,42 @@
-/* The base, edge highlights and moving lens have independent optical layers. */
-:root {
-  --glass-tint: rgba(255, 255, 255, .19);
-  --glass-shadow: #191e2719;
-  --glass-text: #414548;
-  --rim: #ffffffed;
-  --reflection: #ffffffa8;
-  --gleam: #fff9;
-  --lens-tint: #15242309;
-  --lens-edge: #0a24221c;
-  --lens-light: #ffffff65;
+/* Background tint, refraction, labels and the moving lens render separately. */
+body {
+  --glass-tint: rgba(255, 255, 255, var(--opacity));
+  --glass-shadow: #112b5529;
+  --glass-text: #35425a;
+  --rim: rgba(255, 255, 255, var(--shine-power));
+  --reflection: rgba(255, 255, 255, calc(var(--shine-power) * .72));
+  --gleam: rgba(255, 255, 255, calc(var(--shine-power) * .74));
+  --lens-tint: #248bff20;
+  --lens-edge: #437fbd2b;
+  --lens-light: var(--reflection);
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --glass-tint: rgba(40, 41, 43, .17);
-    --glass-shadow: #00000052;
-    --glass-text: #e3e5e7;
-    --rim: #ffffff54;
-    --reflection: #ffffff33;
-    --gleam: #ffffff17;
-    --lens-tint: #ffffff0c;
-    --lens-edge: #ffffff1f;
-    --lens-light: #ffffff15;
-  }
+body[data-theme=dark] {
+  --glass-tint: rgba(29, 36, 49, var(--opacity));
+  --glass-shadow: #0007;
+  --glass-text: #d6deed;
+  --rim: rgba(225, 239, 255, calc(var(--shine-power) * .55));
+  --reflection: rgba(221, 238, 255, calc(var(--shine-power) * .32));
+  --gleam: rgba(193, 216, 255, calc(var(--shine-power) * .21));
+  --lens-tint: #398dff40;
+  --lens-edge: #96c6ff30;
+  --lens-light: var(--gleam);
 }
 .filter-defs { position: fixed; pointer-events: none; }
 .bar-scrim {
   position: fixed;
+  z-index: 4;
   inset: auto 0 0;
   height: calc(104px + var(--inset-bottom));
   pointer-events: none;
-  background: linear-gradient(transparent 22%, var(--canvas));
-  opacity: .48;
+  background: linear-gradient(transparent, var(--canvas) 98%);
+}
+.progressive .bar-scrim, .progressive header::after, .progressive .sample-stage::before {
+  -webkit-backdrop-filter: blur(var(--fog));
+  backdrop-filter: blur(var(--fog));
+  -webkit-mask-image: linear-gradient(transparent, #0005 48%, #000 90%);
 }
 .floating-bar {
+  --blur: 0px;
   position: fixed;
   z-index: 5;
   left: 20px;
@@ -45,32 +49,42 @@
   border-radius: 9999px;
   touch-action: none;
   user-select: none;
-  transform: translate3d(var(--nudge, 0), 0, 0);
-  box-shadow: inset 0 1.2px 1px var(--rim), inset 0 -1px 1.5px var(--reflection),
+  transform: translate3d(var(--nudge, 0), 0, 0) scale(calc(1 + var(--press, 0) * .32));
+  box-shadow: inset 0 1px 1px var(--rim), inset 0 -1px 1.5px var(--reflection),
               0 10px 28px var(--glass-shadow), 0 2px 6px #0a0d120d;
+}
+.blur-on .floating-bar { --blur: var(--fog); }
+.floating-bar:not(.sample):not(.flat) {
+  left: max(20px, var(--inset-left));
+  right: max(20px, var(--inset-right));
 }
 .floating-bar::before {
   content: '';
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: radial-gradient(ellipse 30% 85% at var(--shine, 12.5%) -12%, var(--gleam), transparent), var(--glass-tint);
-  -webkit-backdrop-filter: blur(17px) saturate(190%);
-  backdrop-filter: blur(17px) saturate(190%);
-  box-shadow: inset 0 1px 1.5px var(--rim), inset 0 -1px 1px var(--reflection), inset 0 -4px 10px #18192207;
+  background: radial-gradient(ellipse 32% 92% at var(--shine, 12.5%) -12%, var(--gleam), transparent),
+              linear-gradient(155deg, var(--reflection), transparent 32%, transparent 69%, var(--gleam)),
+              var(--glass-tint);
+  -webkit-backdrop-filter: blur(var(--blur)) saturate(190%);
+  backdrop-filter: blur(var(--blur)) saturate(190%);
+  box-shadow: inset 0 1.5px 1px var(--rim), inset 0 -1.25px 1px var(--reflection), inset 0 -4px 10px #17385e0c;
 }
-/* Leave more of the original backdrop for the moving optical layer. */
-.floating-bar.pressed::before {
-  -webkit-mask-image: radial-gradient(ellipse 14% 57% at var(--shine, 12.5%) 50%, transparent 42%, #000 100%);
+.floating-bar.refract::before {
+  backdrop-filter: url(#glass-optics-base) blur(var(--blur)) saturate(190%);
 }
-.floating-bar::after, .liquid-lens::before {
+.sample.refract::before { backdrop-filter: url(#sample-optics-base) blur(var(--blur)) saturate(190%); }
+.glass.pressed::before {
+  -webkit-mask-image: radial-gradient(ellipse 15% 60% at var(--shine, 12.5%) 50%, #0003 40%, #000 100%);
+}
+.glass::after, .glass .liquid-lens::before {
   content: '';
   position: absolute;
   inset: 0;
   padding: 1px;
   border-radius: inherit;
   pointer-events: none;
-  background: linear-gradient(169deg, var(--rim) 10%, var(--lens-edge) 36%, transparent 54%, var(--reflection) 82%, var(--rim));
+  background: linear-gradient(163deg, var(--rim) 14%, var(--lens-edge) 36%, transparent 54%, var(--reflection) 82%, var(--rim));
   -webkit-mask: linear-gradient(white 0 0) content-box, linear-gradient(white 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
@@ -92,14 +106,30 @@
   min-width: 0;
   border-radius: 9999px;
   font-size: 11px;
-  font-weight: 510;
+  font-weight: 520;
   color: var(--glass-text);
   transition: color .21s, transform .31s var(--settle);
 }
-.bar-track button.active { color: var(--accent-text); font-weight: 640; }
+.bar-track button.active { color: var(--ink-blue); font-weight: 670; }
 .bar-track .active:first-child svg { fill: currentColor; stroke-width: 1.4; }
 .bar-track .active > * { animation: select-tab .38s var(--settle); }
 .bar-track button:not(:disabled):active { opacity: 1; }
+.glass .bar-track button { text-shadow: 0 0 5px var(--card); }
+.nav-icon { position: relative; display: grid; place-items: center; }
+.glass .nav-icon svg { filter: drop-shadow(0 0 3px var(--bar-fill)); }
+.nav-icon img, .icon-choices img { height: 23px; width: 23px; object-fit: contain; }
+.nav-count {
+  position: absolute;
+  top: -5px;
+  left: 76%;
+  border-radius: 10px;
+  padding: 0 4px;
+  min-width: 16px;
+  font: 600 10px/16px system-ui, sans-serif;
+  color: white;
+  background: var(--solid-blue);
+  box-shadow: 0 0 0 1.5px var(--card);
+}
 .liquid-lens {
   position: absolute;
   pointer-events: none;
@@ -107,24 +137,42 @@
   height: 56px;
   border-radius: 9999px;
   transform: translate3d(var(--x, 0%), 0, 0) scale(var(--sx, 1), var(--sy, 1));
-  background: radial-gradient(ellipse 65% 23% at var(--glint, 50%) 0%, var(--lens-light), transparent) var(--lens-tint);
-  box-shadow: inset 0 1.2px 1px var(--rim), inset 0 -1.2px 1px var(--reflection),
-              inset 0 -4px 9px #151d2107, 0 0 0 .5px var(--lens-edge), 0 1px 4px #1014150a;
+  background: radial-gradient(ellipse 68% 30% at var(--glint, 50%) 0%, var(--reflection), transparent) var(--lens-tint);
+  box-shadow: inset 0 1.5px 1px var(--rim), inset 0 -1.5px 1px var(--reflection),
+              inset 0 -5px 10px #2378c91c, 0 0 0 .5px var(--lens-edge), 0 2px 5px #0827510e;
   transition: box-shadow .26s var(--ease), background-color .24s;
   will-change: transform;
 }
-.pressed .liquid-lens {
-  background-color: transparent;
-  -webkit-backdrop-filter: blur(7px) saturate(165%);
-  backdrop-filter: blur(7px) saturate(165%);
+.glass.pressed .liquid-lens {
+  background-color: var(--glass-tint);
+  -webkit-backdrop-filter: blur(calc(var(--blur) * .24)) saturate(165%);
+  backdrop-filter: blur(calc(var(--blur) * .24)) saturate(165%);
   box-shadow: inset 0 2px 1.5px var(--rim), inset 0 -2px 1px var(--reflection),
-              inset 1px 0 1px #abebff77, inset -1px 0 1px #ffcfeb77, inset 0 -5px 12px #19232919,
-              0 0 0 .5px var(--lens-edge), 0 4px 14px var(--glass-shadow);
+              inset 1px 0 1px var(--lens-light), inset -1px 0 1px var(--lens-light), inset 0 -6px 12px #26538626,
+              0 0 0 .5px var(--lens-edge), 0 5px 16px var(--glass-shadow);
 }
+.refract.pressed .liquid-lens { backdrop-filter: url(#glass-optics) blur(calc(var(--blur) * .24)) saturate(165%); }
+.sample.refract.pressed .liquid-lens { backdrop-filter: url(#sample-optics) blur(calc(var(--blur) * .24)) saturate(165%); }
 @media (prefers-reduced-motion: no-preference) {
-  .pressed .bar-track button.active { transform: scale(1.09); }
-  .refract.pressed .liquid-lens { backdrop-filter: blur(7px) saturate(165%) url(#glass-optics); }
+  .glass.pressed .bar-track button.active { transform: scale(1.09); }
 }
+.floating-bar:not(.glass)::before { background: var(--bar-fill); box-shadow: none; }
+.floating-bar:not(.glass) .liquid-lens { background: var(--selection); box-shadow: none; }
+.floating-bar.flat {
+  max-width: none;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(68px + var(--inset-bottom));
+  padding: 6px var(--inset-right) calc(6px + var(--inset-bottom)) var(--inset-left);
+  box-shadow: 0 -1px var(--line);
+  border-radius: 0;
+}
+.flat .bar-track { max-width: 550px; margin: 0 auto; }
+.flat .liquid-lens { transform: translateX(var(--x, 0%)) scale(.76, .89); }
+.docked .bar-scrim { height: calc(84px + var(--inset-bottom)); }
+body:not(.blur-on) .bar-scrim { background: linear-gradient(transparent, var(--canvas) 45%); }
+body:not(.blur-on) .floating-bar:not(.glass)::before { background: var(--card); }
 @supports not (backdrop-filter: blur(1px)) {
   .floating-bar { background: var(--card); }
 }

@@ -86,13 +86,26 @@ python3 -B -m unittest discover -s tools/tests -v
 3. **重启一次设备**，让 Zygisk 注册 `zygisk/<abi>.so` 与 Companion。
 
 ### 3.2 使用 AHA Console（SukiSU Ultra / KernelSU / APatch 内置 WebUI）管理模块
-模块内置完全离线的 **AHA Console**（由 `webui-src/` 构建输出至 `zygisk-module/webroot/`，配合 `webui.sh`），自动继承 `/internal/colors.css` 动态配色与 `/internal/insets.css` 窗口安全区。在 Root 管理器的模块列表中点击 **AHA Runtime** 旁的 **WebUI / 打开** 图标即可进入：
+模块内置完全离线的 **AHA Console**（由 `webui-src/` 构建输出至 `zygisk-module/webroot/`，配合 `webui.sh`），保留管理器的 `/internal/colors.css` 与 `/internal/insets.css` 入口，沿用宿主窗口安全区，控件使用内置双色主题。在 Root 管理器的模块列表中点击 **AHA Runtime** 旁的 **WebUI / 打开** 图标即可进入：
 1. **概览（运行 / 日志）**：查看模块版本、启用态、Zygisk 实现与版本、活跃 DEX 体积与 SHA-256 前 12 位、白名单计数，监控运行中托管进程的 PID 与 `resident_so_maps=0` 卸载状态，支持一键强停目标应用；切换至「日志」分段可查看 `action.sh` 只读诊断摘要与 `AhaRuntime` 近期 Logcat，支持按等级与关键词筛选及一键复制。
 2. **作用域（应用 / 配置文件）**：支持**应用勾选模式**（优先调用 SukiSU / KernelSU 原生 `getPackagesInfo` 与 `ksu://icon/<pkg>` 展示应用图标、应用名称与版本号，支持搜索与筛选、保留现有 `:suffix` 子进程与注释批量保存）与**原始 `scope.conf` 文本模式**（实时执行与 `scope.hpp` 同构校验并原子替换），免重启并在应用下次冷启动生效。
 3. **捕获**：展示白名单各应用的 `aha_captures/capture-*.jsonl` 分片统计（自动兼容 `/proc/1/root/data/user/0/<pkg>` 挂载命名空间回退），支持切换单应用采集模式（`full` / `auth_only` / `errors_only`），展开预览最近捕获记录并在抽屉弹窗查看完整原始请求/响应头与正文，支持一键**导出到 `/sdcard/Download/AhaCaptures/<pkg>/`** 与带二次确认的**清空分片**。
 4. **工具**：按应用分组展示已蒸馏沉淀的结构化协议工具契约（同时扫描 `/data/adb/modules/aha_zygisk/tools/` 与 `/data/adb/aha/tools/`，兼容 AHA Distiller 的 `aha.contract.draft.v1` 输出及单应用工具注册表 JSON），支持一键同步去重规则、查看参数与输入/输出 Schema、复制单个工具契约 JSON 以及复制外部 Agent 读取命令（`AHA_RAW_JSON=1 sh /data/adb/modules/aha_zygisk/webui.sh tools`、`tools/aha_cli.py`、`tools/aha_mcp.py`）。
 
 > 若在普通桌面/手机浏览器直接打开 `zygisk-module/webroot/index.html`，页面会提示未连接 WebUI，并提供可选「加载演示数据」便于离线预览界面交互。
+
+#### 外观与导航
+
+点击右上角的双滑杆图标打开外观面板。顶部预览可点按或横向拖动，切换预览不会离开当前页面。设置即时生效，点「完成」或下滑面板顶部的短横条即可返回。
+
+- 主题可跟随系统，也可固定为浅色或深色。常规界面使用蓝色和中性色，警告与危险操作保留独立提示色。
+- 「悬浮底栏」在悬浮胶囊和贴底导航间切换。「液态玻璃」只用于悬浮胶囊。长按并横向拖动可观察选中块的折射、色散和回弹，松手后切换页面。
+- 「背景模糊」与「渐进式背景模糊」分别控制顶栏、底栏的模糊与边缘渐变。可调模糊半径、玻璃不透明度、边缘折射、色散和高光强度。关闭界面动效或系统启用减少动态效果时，导航直接跟手定位。
+- 可隐藏底栏文字、显示白名单条数和工具数量角标，或逐项更换图标。支持 4 MB 以内的 PNG、JPEG、WebP，依赖管理器提供文件选择器。图片在本地缩放为 88 × 88 像素的 PNG。恢复默认外观会保留自定义图标，图标可单独恢复。
+
+外观偏好保存在当前 WebView 的本地存储中（键名 `aha.console.appearance.v1`），不写入模块配置。存储受限时只在当前会话生效。滤镜效果取决于 WebView 的合成能力，缺少 SVG 折射支持时保留高光与阴影，缺少背景模糊时使用实色背景。
+
+设计参考 [SukiSU Nova 悬浮导航](https://github.com/SukiSU-Nova/SukiSU-Nova/blob/main/manager/app/src/main/java/com/sukisu/nova/ui/component/FloatingBottomBar.kt) 和 [ColorUI](https://github.com/weilanwl/coloruicss)。WebUI 采用本地 CSS、SVG 滤镜和指针事件实现，无需外部样式库或在线资源。
 
 ### 3.3 命令行配置目标进程白名单（`scope.conf`）
 也可直接通过 `tools/aha scope add <pkg>` 或 Root Shell 编辑活跃配置（**无需重启**）：
